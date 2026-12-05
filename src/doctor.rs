@@ -25,7 +25,7 @@ fn check(name: &str, ok: bool, detail: impl Into<String>, fix: Option<String>) -
 }
 
 /// Directories a non-login, non-interactive shell searches (no ~/.profile).
-pub const MINIMAL_PATH: &[&str] = &[
+const MINIMAL_PATH: &[&str] = &[
     "/usr/local/sbin",
     "/usr/local/bin",
     "/usr/sbin",
@@ -34,8 +34,13 @@ pub const MINIMAL_PATH: &[&str] = &[
     "/bin",
 ];
 
-pub fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| is_executable(p))
+}
+
+pub fn on_minimal_path(name: &str) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = MINIMAL_PATH.iter().map(PathBuf::from).collect();
+    find_in(&dirs, name)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -96,14 +101,11 @@ pub async fn run(ctx: &Ctx) -> i32 {
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    let minimal: Vec<PathBuf> = MINIMAL_PATH.iter().map(PathBuf::from).collect();
-    let exe = std::env::current_exe().ok();
     let in_path = find_in(&path_dirs, "lb");
-    let in_min = find_in(&minimal, "lb");
-    let exe_s = exe
-        .as_ref()
+    let in_min = on_minimal_path("lb");
+    let exe_s = std::env::current_exe()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.local/bin/lb".into());
+        .unwrap_or_else(|_| "~/.local/bin/lb".into());
     checks.push(check(
         "path",
         in_path.is_some() && in_min.is_some(),
@@ -165,7 +167,7 @@ pub async fn run(ctx: &Ctx) -> i32 {
                     )),
                 }
             }
-            Err(e) => {
+            Err(_) => {
                 let fix = if unit_path().exists() {
                     "systemctl --user start loadbearer && journalctl --user -u loadbearer -n 30"
                         .to_string()
@@ -178,7 +180,6 @@ pub async fn run(ctx: &Ctx) -> i32 {
                     format!("not reachable at {}", c.base()),
                     Some(fix),
                 ));
-                let _ = e;
             }
         },
         Err(f) => checks.push(check("daemon", false, f.msg.clone(), None)),

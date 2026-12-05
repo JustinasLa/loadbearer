@@ -11,40 +11,28 @@ pub const BLOCK_BODY: &str = include_str!("../agent/instructions-block.md");
 pub const START: &str = "<!-- loadbearer:start -->";
 pub const END: &str = "<!-- loadbearer:end -->";
 
-/// A config directory an agent reads. `*` matches any one directory name.
-pub struct Root {
-    pub path: &'static str,
-    /// Create it when missing (otherwise a missing root is skipped).
-    pub create: bool,
-}
-
 /// One agent. To support another agent, add one entry to [`TARGETS`].
 pub struct AgentTarget {
     pub name: &'static str,
-    /// Config roots, relative to $HOME.
-    pub roots: &'static [Root],
-    /// Where the skill goes, relative to each root.
+    /// The agent's config directory, relative to $HOME. `*` matches any one
+    /// directory name. An agent whose directory is missing is skipped.
+    pub root: &'static str,
+    /// Where the skill goes, relative to the root.
     pub skill_dir: &'static str,
-    /// Global instructions file, relative to each root.
+    /// Global instructions file, relative to the root.
     pub instructions: &'static str,
 }
 
 pub const TARGETS: &[AgentTarget] = &[
     AgentTarget {
         name: "claude",
-        roots: &[Root {
-            path: ".claude",
-            create: false,
-        }],
+        root: ".claude",
         skill_dir: "skills/loadbearer",
         instructions: "CLAUDE.md",
     },
     AgentTarget {
         name: "codex",
-        roots: &[Root {
-            path: ".codex",
-            create: false,
-        }],
+        root: ".codex",
         skill_dir: "skills/loadbearer",
         instructions: "AGENTS.md",
     },
@@ -54,10 +42,7 @@ pub const TARGETS: &[AgentTarget] = &[
         // <root>/skills and rules from <root>/AGENTS.md there; ~/.gemini/config
         // and ~/.gemini/antigravity/skills are not read.
         name: "antigravity",
-        roots: &[Root {
-            path: ".t3/userdata/providers/antigravity/*/config",
-            create: false,
-        }],
+        root: ".t3/userdata/providers/antigravity/*/config",
         skill_dir: "skills/loadbearer",
         instructions: "AGENTS.md",
     },
@@ -79,15 +64,12 @@ pub struct Action {
     pub change: Change,
     #[serde(skip)]
     pub content: String,
-    /// The agent's config dir already existed (so the agent is installed).
-    #[serde(skip)]
-    pub root_existed: bool,
 }
 
-/// Expand a root pattern under `home`. Single `*` components match directories.
-pub fn expand_root(home: &Path, root: &Root) -> Vec<PathBuf> {
+/// The existing directories a root pattern matches under `home`.
+pub fn expand_root(home: &Path, root: &str) -> Vec<PathBuf> {
     let mut paths = vec![home.to_path_buf()];
-    for comp in root.path.split('/') {
+    for comp in root.split('/') {
         let mut next = Vec::new();
         for p in paths {
             if comp == "*" {
@@ -106,11 +88,8 @@ pub fn expand_root(home: &Path, root: &Root) -> Vec<PathBuf> {
         }
         paths = next;
     }
-    let has_glob = root.path.contains('*');
+    paths.retain(|p| p.is_dir());
     paths
-        .into_iter()
-        .filter(|p| p.is_dir() || (root.create && !has_glob))
-        .collect()
 }
 
 /// Insert or replace the marked loadbearer block, leaving everything else alone.
@@ -149,30 +128,25 @@ pub fn plan(home: &Path, only: &[String]) -> Vec<Action> {
         if !only.is_empty() && !only.iter().any(|o| o == t.name) {
             continue;
         }
-        for root in t.roots {
-            for dir in expand_root(home, root) {
-                let root_existed = dir.is_dir();
-                let skill = dir.join(t.skill_dir).join("SKILL.md");
-                actions.push(Action {
-                    target: t.name,
-                    kind: "skill",
-                    change: change_for(&skill, SKILL_MD),
-                    path: skill,
-                    content: SKILL_MD.to_string(),
-                    root_existed,
-                });
-                let instr = dir.join(t.instructions);
-                let old = std::fs::read_to_string(&instr).unwrap_or_default();
-                let new = upsert_block(&old, BLOCK_BODY);
-                actions.push(Action {
-                    target: t.name,
-                    kind: "instructions",
-                    change: change_for(&instr, &new),
-                    path: instr,
-                    content: new,
-                    root_existed,
-                });
-            }
+        for dir in expand_root(home, t.root) {
+            let skill = dir.join(t.skill_dir).join("SKILL.md");
+            actions.push(Action {
+                target: t.name,
+                kind: "skill",
+                change: change_for(&skill, SKILL_MD),
+                path: skill,
+                content: SKILL_MD.to_string(),
+            });
+            let instr = dir.join(t.instructions);
+            let old = std::fs::read_to_string(&instr).unwrap_or_default();
+            let new = upsert_block(&old, BLOCK_BODY);
+            actions.push(Action {
+                target: t.name,
+                kind: "instructions",
+                change: change_for(&instr, &new),
+                path: instr,
+                content: new,
+            });
         }
     }
     actions
@@ -193,13 +167,11 @@ pub fn apply(actions: &[Action]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Targets with something missing or outdated (for `lb doctor`). Roots that
-/// would only be created are ignored: their agent isn't installed.
+/// Targets with something missing or outdated (for `lb doctor`).
 pub fn missing_installs() -> Vec<String> {
-    let home = home_dir();
-    let mut out: Vec<String> = plan(&home, &[])
+    let mut out: Vec<String> = plan(&home_dir(), &[])
         .into_iter()
-        .filter(|a| a.change != Change::Unchanged && a.root_existed)
+        .filter(|a| a.change != Change::Unchanged)
         .map(|a| format!("{} {}", a.target, a.kind))
         .collect();
     out.dedup();
@@ -207,8 +179,7 @@ pub fn missing_installs() -> Vec<String> {
 }
 
 fn tilde(p: &Path) -> String {
-    let home = home_dir();
-    match p.strip_prefix(&home) {
+    match p.strip_prefix(home_dir()) {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => p.display().to_string(),
     }
@@ -221,7 +192,7 @@ pub fn run(ctx: &Ctx, a: SetupArgs) -> Result<i32, Fail> {
             .map(|t| {
                 serde_json::json!({
                     "name": t.name,
-                    "roots": t.roots.iter().map(|r| format!("~/{}", r.path)).collect::<Vec<_>>(),
+                    "roots": [format!("~/{}", t.root)],
                     "skill": format!("<root>/{}/SKILL.md", t.skill_dir),
                     "instructions": format!("<root>/{}", t.instructions),
                 })
@@ -231,13 +202,9 @@ pub fn run(ctx: &Ctx, a: SetupArgs) -> Result<i32, Fail> {
             print_json(&list);
         } else {
             for t in TARGETS {
-                let roots: Vec<String> = t.roots.iter().map(|r| format!("~/{}", r.path)).collect();
                 println!(
-                    "{:<12} roots: {}  skill: <root>/{}/SKILL.md  instructions: <root>/{}",
-                    t.name,
-                    roots.join(", "),
-                    t.skill_dir,
-                    t.instructions
+                    "{:<12} roots: ~/{}  skill: <root>/{}/SKILL.md  instructions: <root>/{}",
+                    t.name, t.root, t.skill_dir, t.instructions
                 );
             }
         }
@@ -252,16 +219,11 @@ pub fn run(ctx: &Ctx, a: SetupArgs) -> Result<i32, Fail> {
             ));
         }
     }
-    let home = home_dir();
-    let actions = plan(&home, &a.target);
+    let actions = plan(&home_dir(), &a.target);
     if !a.dry_run {
         apply(&actions).map_err(|e| Fail::new(exit::FAILED, format!("cannot write: {e}")))?;
     }
-    let minimal: Vec<PathBuf> = crate::doctor::MINIMAL_PATH
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    let on_path = crate::doctor::find_in(&minimal, "lb").is_some();
+    let on_path = crate::doctor::on_minimal_path("lb").is_some();
     if ctx.json {
         print_json(&serde_json::json!({
             "dry_run": a.dry_run,
