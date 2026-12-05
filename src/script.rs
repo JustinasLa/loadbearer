@@ -185,21 +185,30 @@ main </dev/null 2>&1
     s
 }
 
-/// Script that cancels a job: drops a cancel flag (in case the job hasn't
-/// started its command yet) and kills the command's process tree.
-pub fn cancel_script(os: Os, base_dir: &str, job_id: &str) -> String {
+/// Script that cancels a job and kills the command's process tree.
+///
+/// With `keep_flag`, it also leaves a cancel flag so a job that hasn't started
+/// its command yet won't. Without it (cleanup after an attempt ended without
+/// an exit marker), it removes the flag so nothing is left behind.
+pub fn cancel_script(os: Os, base_dir: &str, job_id: &str, keep_flag: bool) -> String {
+    let (flag, after) = if keep_flag {
+        (format!(": > \"$lb_run/{job_id}.cancel\""), String::new())
+    } else {
+        (String::new(), format!("rm -f \"$lb_run/{job_id}.cancel\""))
+    };
     format!(
         r#"main() {{
 lb_run={base}/run
 mkdir -p "$lb_run"
-: > "$lb_run/{id}.cancel"
+{flag}
 {kill}
 if [ -s "$lb_run/{id}.pid" ]; then
   lb_kill "$(cat "$lb_run/{id}.pid")"
   echo "lb-cancel signalled"
 else
-  echo "lb-cancel pending"
+  echo "lb-cancel nothing running"
 fi
+{after}
 }}
 main </dev/null 2>&1
 "#,
@@ -333,8 +342,8 @@ mod tests {
     fn pending_cancel_skips_command() {
         let dir = tempfile::tempdir().unwrap();
         let b = base(&dir);
-        let out = run_bash(&cancel_script(Os::Linux, &b, "c1"));
-        assert!(out.contains("lb-cancel pending"));
+        let out = run_bash(&cancel_script(Os::Linux, &b, "c1", true));
+        assert!(out.contains("lb-cancel nothing running"));
         let out = run_bash(&job_script(&JobScript {
             job_id: "c1",
             host: "h",
@@ -345,6 +354,9 @@ mod tests {
         assert!(!out.contains("ran"));
         assert_eq!(exit_code(&out), Some(143));
         assert!(!dir.path().join("run/c1.cancel").exists());
+        // Cleanup mode leaves no flag behind.
+        run_bash(&cancel_script(Os::Linux, &b, "c2", false));
+        assert!(!dir.path().join("run/c2.cancel").exists());
     }
 
     #[test]
@@ -362,7 +374,7 @@ mod tests {
         let canceller = std::thread::spawn(move || {
             let pid = dir_wait(&format!("{b2}/run/k1.pid"));
             assert!(!pid.is_empty());
-            run_bash(&cancel_script(Os::Linux, &b2, "k1"))
+            run_bash(&cancel_script(Os::Linux, &b2, "k1", true))
         });
         let start = std::time::Instant::now();
         let out = run_bash(&script);

@@ -22,27 +22,86 @@ pub enum Mux {
     Job(usize),
 }
 
-pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
+fn control_path(mux_dir: &Path, mux: Mux) -> String {
     let tag = match mux {
         Mux::Control => "ctl".to_string(),
         Mux::Job(n) => format!("j{n}"),
     };
-    let mut args: Vec<String> = vec!["-T".into()];
+    format!("ControlPath={}/%C-{tag}", mux_dir.display())
+}
+
+fn common_opts(mux_dir: &Path, mux: Mux, master: &str) -> Vec<String> {
+    let mut args = Vec::new();
     for o in [
         "BatchMode=yes".to_string(),
         "ConnectTimeout=10".to_string(),
         "ServerAliveInterval=15".to_string(),
         "ServerAliveCountMax=4".to_string(),
-        "ControlMaster=auto".to_string(),
-        format!("ControlPath={}/%C-{tag}", mux_dir.display()),
+        format!("ControlMaster={master}"),
+        control_path(mux_dir, mux),
         "ControlPersist=120".to_string(),
     ] {
         args.push("-o".into());
         args.push(o);
     }
+    args
+}
+
+pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-T".into()];
+    args.extend(common_opts(mux_dir, mux, "auto"));
     args.push(alias.to_string());
     args.push(shell.to_string());
     args
+}
+
+/// Make sure the control master for `mux` is up, so the jobs that follow only
+/// open channels on it. Without this, many jobs starting at once each open
+/// their own connection and trip sshd's MaxStartups (connection resets).
+/// Call it with a per-pool lock held. A no-op for local hosts.
+pub async fn ensure_master(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Result<()> {
+    let Some(alias) = &host.ssh else {
+        return Ok(());
+    };
+    let check = Command::new("ssh")
+        .args(["-o", &control_path(mux_dir, mux), "-O", "check", alias])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    if check.map(|s| s.success()).unwrap_or(false) {
+        return Ok(());
+    }
+    // -f: background once authenticated; -N: no remote command.
+    let err_file = mux_dir.join(format!("master-{}.err", host.name));
+    let err = std::fs::File::create(&err_file)?;
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-f", "-N"])
+        .args(common_opts(mux_dir, mux, "yes"))
+        .arg(alias)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err)
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(25), cmd.status()).await;
+    let detail = std::fs::read_to_string(&err_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&err_file);
+    match status {
+        Ok(Ok(s)) if s.success() => Ok(()),
+        Ok(Ok(s)) => Err(anyhow!(
+            "ssh {alias} failed (exit {}): {}",
+            s.code().unwrap_or(-1),
+            detail
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+        )),
+        Ok(Err(e)) => Err(anyhow!("cannot run ssh: {e}")),
+        Err(_) => Err(anyhow!("ssh {alias} timed out")),
+    }
 }
 
 /// A command that reads a bash script on stdin and runs it on `host`.
