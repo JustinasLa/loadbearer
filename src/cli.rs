@@ -789,7 +789,8 @@ async fn submit_and_wait(
             offsets[i] = chunk.next_offset;
             if !chunk.data.is_empty() {
                 got = true;
-                if jobs[i].host.is_none() {
+                // The host changes when a job is retried elsewhere.
+                if jobs[i].host.is_none() || chunk.data.windows(5).any(|w| w == b"[lb] ") {
                     jobs[i] = c.job(&jobs[i].id).await?;
                 }
                 outputs[i].extend_from_slice(&chunk.data);
@@ -799,11 +800,7 @@ async fn submit_and_wait(
                 }
                 if !quiet {
                     partial[i].extend_from_slice(&chunk.data);
-                    let prefix = format!(
-                        "[{}@{}] ",
-                        label(i, &jobs[i]),
-                        jobs[i].host.as_deref().unwrap_or("?")
-                    );
+                    let prefix = line_prefix(&label(i, &jobs[i]), jobs[i].host.as_deref());
                     emit_lines(ctx.json, &prefix, &mut partial[i], false);
                 }
             }
@@ -811,11 +808,7 @@ async fn submit_and_wait(
                 done[i] = true;
                 jobs[i] = c.job(&jobs[i].id).await?;
                 if !quiet {
-                    let prefix = format!(
-                        "[{}@{}] ",
-                        label(i, &jobs[i]),
-                        jobs[i].host.as_deref().unwrap_or("?")
-                    );
+                    let prefix = line_prefix(&label(i, &jobs[i]), jobs[i].host.as_deref());
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
                 }
             }
@@ -894,6 +887,15 @@ async fn submit_and_wait(
         println!("{succeeded}/{n} succeeded; per host: {}", spread.join(" "));
     }
     Ok(if ok { exit::OK } else { exit::FAILED })
+}
+
+/// `[shard 3@pc] ` or just `[pc] ` when the label is the host.
+fn line_prefix(label: &str, host: Option<&str>) -> String {
+    match host {
+        Some(h) if h == label => format!("[{h}] "),
+        Some(h) => format!("[{label}@{h}] "),
+        None => format!("[{label}] "),
+    }
 }
 
 fn emit_lines(json: bool, prefix: &str, buf: &mut Vec<u8>, flush_all: bool) {
@@ -1044,7 +1046,8 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             note.push("suspect".to_string());
         }
         if h.external > 0 {
-            note.push(format!("{} cores busy with other work", h.external));
+            let s = if h.external == 1 { "" } else { "s" };
+            note.push(format!("{} core{s} busy with other work", h.external));
         }
         if let Some(e) = &h.last_error {
             note.push(truncate(e, 70));
