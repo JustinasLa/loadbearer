@@ -1,0 +1,276 @@
+//! `lb doctor`: check everything an agent or human needs and print exact fixes.
+
+use crate::api::HostStatus;
+use crate::cli::{Ctx, print_json};
+use crate::config::Config;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+fn check(name: &str, ok: bool, detail: impl Into<String>, fix: Option<String>) -> Check {
+    Check {
+        name: name.to_string(),
+        ok,
+        detail: detail.into(),
+        fix: if ok { None } else { fix },
+    }
+}
+
+/// Directories a non-login, non-interactive shell searches (no ~/.profile).
+pub const MINIMAL_PATH: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+pub fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(name)).find(|p| is_executable(p))
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn unit_path() -> PathBuf {
+    crate::config::home_dir().join(".config/systemd/user/loadbearer.service")
+}
+
+pub async fn run(ctx: &Ctx) -> i32 {
+    let mut checks = Vec::new();
+
+    // Config
+    let cfg: Option<Config> = match ctx.load_config() {
+        Ok(Some(c)) => {
+            checks.push(check(
+                "config",
+                true,
+                format!(
+                    "{} ({} hosts, listen {})",
+                    ctx.config_path.display(),
+                    c.hosts.len(),
+                    c.listen
+                ),
+                None,
+            ));
+            Some(c)
+        }
+        Ok(None) => {
+            checks.push(check(
+                "config",
+                ctx.url.is_some(),
+                format!("no config at {}", ctx.config_path.display()),
+                Some(format!(
+                    "mkdir -p {dir} && cp <loadbearer repo>/examples/config.toml {path}  # then edit the hosts",
+                    dir = ctx.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                    path = ctx.config_path.display()
+                )),
+            ));
+            None
+        }
+        Err(f) => {
+            checks.push(check(
+                "config",
+                false,
+                f.msg.lines().next().unwrap_or("").to_string(),
+                Some(format!("fix the TOML in {}", ctx.config_path.display())),
+            ));
+            None
+        }
+    };
+
+    // PATH
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let minimal: Vec<PathBuf> = MINIMAL_PATH.iter().map(PathBuf::from).collect();
+    let exe = std::env::current_exe().ok();
+    let in_path = find_in(&path_dirs, "lb");
+    let in_min = find_in(&minimal, "lb");
+    let exe_s = exe
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.local/bin/lb".into());
+    checks.push(check(
+        "path",
+        in_path.is_some() && in_min.is_some(),
+        match (&in_path, &in_min) {
+            (Some(p), Some(m)) => format!("{} (minimal PATH: {})", p.display(), m.display()),
+            (Some(p), None) => format!(
+                "{} is on this PATH but not on the minimal PATH that non-login shells and agents get",
+                p.display()
+            ),
+            _ => "lb is not on PATH".to_string(),
+        },
+        Some(format!("sudo ln -sf {exe_s} /usr/local/bin/lb")),
+    ));
+
+    // ssh
+    let ssh_ok = std::process::Command::new("ssh")
+        .arg("-V")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    checks.push(check(
+        "ssh",
+        ssh_ok,
+        if ssh_ok {
+            "ssh client found"
+        } else {
+            "ssh not found"
+        },
+        Some("sudo apt install openssh-client".into()),
+    ));
+
+    // Daemon
+    let client = ctx.client();
+    let mut hosts = None;
+    match &client {
+        Ok(c) => match c.health().await {
+            Ok(h) => {
+                let v = h["version"].as_str().unwrap_or("?").to_string();
+                checks.push(check(
+                    "daemon",
+                    true,
+                    format!("{} (version {v})", c.base()),
+                    None,
+                ));
+                let mine = env!("CARGO_PKG_VERSION");
+                checks.push(check(
+                    "version",
+                    v == mine,
+                    format!("cli {mine}, daemon {v}"),
+                    Some("systemctl --user restart loadbearer".into()),
+                ));
+                match c.hosts().await {
+                    Ok(hs) => hosts = Some(hs),
+                    Err(e) => checks.push(check(
+                        "auth",
+                        false,
+                        e.to_string().lines().next().unwrap_or("").to_string(),
+                        Some("pass --token or set LB_TOKEN to the daemon's token".into()),
+                    )),
+                }
+            }
+            Err(e) => {
+                let fix = if unit_path().exists() {
+                    "systemctl --user start loadbearer && journalctl --user -u loadbearer -n 30"
+                        .to_string()
+                } else {
+                    "install the systemd user unit from the loadbearer README (deploy/loadbearer.service), or run `lb serve` in a terminal".to_string()
+                };
+                checks.push(check(
+                    "daemon",
+                    false,
+                    format!("not reachable at {}", c.base()),
+                    Some(fix),
+                ));
+                let _ = e;
+            }
+        },
+        Err(f) => checks.push(check("daemon", false, f.msg.clone(), None)),
+    }
+
+    // Hosts
+    if let Some(hs) = &hosts {
+        for h in hs {
+            let alias = h.ssh.clone();
+            let ok = h.status == HostStatus::Online && h.enabled && !h.suspect;
+            let detail = match h.status {
+                HostStatus::Online => format!(
+                    "online, {} cores, {} free{}{}",
+                    h.cores.unwrap_or(0),
+                    h.free,
+                    if h.enabled { "" } else { ", drained" },
+                    if h.suspect {
+                        ", suspect after a lost connection"
+                    } else {
+                        ""
+                    }
+                ),
+                HostStatus::Unknown => "not probed yet".to_string(),
+                HostStatus::Offline => format!(
+                    "offline: {}",
+                    h.last_error.as_deref().unwrap_or("no answer")
+                ),
+            };
+            let fix = if !h.enabled {
+                format!("lb enable {}", h.name)
+            } else if h.status == HostStatus::Unknown {
+                "wait a few seconds for the first probe, then rerun `lb doctor`".into()
+            } else {
+                match (alias, h.os.as_str()) {
+                    (Some(a), "windows") => format!(
+                        "check the machine is awake and on Tailscale, then: ssh -o BatchMode=yes {a} 'C:\\PROGRA~1\\Git\\bin\\bash.exe -c \"nproc\"'"
+                    ),
+                    (Some(a), _) => format!(
+                        "check the machine is up, then: ssh -o BatchMode=yes {a} 'bash -c nproc'"
+                    ),
+                    (None, _) => "check that bash works locally: bash -c nproc".into(),
+                }
+            };
+            checks.push(check(&format!("host:{}", h.name), ok, detail, Some(fix)));
+        }
+    } else if let Some(c) = &cfg {
+        for h in &c.hosts {
+            checks.push(check(
+                &format!("host:{}", h.name),
+                false,
+                "unknown (daemon not reachable)",
+                Some("start the daemon first".into()),
+            ));
+        }
+    }
+
+    // Agents
+    let missing = crate::agents::missing_installs();
+    checks.push(check(
+        "agents",
+        missing.is_empty(),
+        if missing.is_empty() {
+            "loadbearer skill and instructions are installed for every agent found".to_string()
+        } else {
+            format!("missing or outdated: {}", missing.join(", "))
+        },
+        Some("lb setup-agents".into()),
+    ));
+
+    let ok = checks.iter().all(|c| c.ok);
+    if ctx.json {
+        print_json(&serde_json::json!({ "ok": ok, "checks": checks }));
+    } else {
+        for c in &checks {
+            println!(
+                "{} {}: {}",
+                if c.ok { "ok  " } else { "FAIL" },
+                c.name,
+                c.detail
+            );
+            if let Some(f) = &c.fix {
+                println!("     fix: {f}");
+            }
+        }
+        println!(
+            "{}",
+            if ok {
+                "all good"
+            } else {
+                "some checks failed; run the fixes above"
+            }
+        );
+    }
+    if ok { 0 } else { 1 }
+}
