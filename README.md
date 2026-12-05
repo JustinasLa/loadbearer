@@ -33,10 +33,10 @@ The 24 jobs were split 4 / 10 / 10. The server keeps a core free for its other w
 
 ## What you can do with it
 
-| | |
-|---|---|
-| 🧪 **Run tests and builds** on the least busy machine, from your terminal or from CI. | 🧮 **Split a simulation** into 64 pieces and run them on every core you own. |
-| 🖥️ **Run something on every machine** at once, e.g. check updates or disk space. | 🤖 **Let AI coding agents** (Claude Code, Codex, Antigravity) offload heavy work for you. |
+- **Run tests and builds** on the least busy machine, from your terminal or from CI.
+- **Split a simulation** into 64 pieces and run them on every core you own.
+- **Run something on every machine** at once, e.g. check updates or disk space.
+- **Let AI coding agents** (Claude Code, Codex, Antigravity) offload heavy work for you.
 
 ## What makes it nice
 
