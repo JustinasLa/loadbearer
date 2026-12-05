@@ -11,6 +11,7 @@ probe_interval_secs = 10
 # offline_after = 3            # failed probes before an online host goes offline
 # max_retries = 2              # requeues after an ssh/transport failure
 # state_dir = "~/.local/state/loadbearer"   # logs, job history, ssh sockets
+# max_log_mb = 100            # largest log one job may write; keeps its first and last output
 
 # This box: always on, runs the daemon. No ssh, jobs run locally.
 [[host]]

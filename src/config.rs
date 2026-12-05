@@ -215,6 +215,10 @@ pub struct Config {
     pub max_retries: u32,
     #[serde(default)]
     pub state_dir: Option<String>,
+    /// Largest log a job may write on the daemon, in MB (0: no cap). Past
+    /// it the log keeps the job's first and last output.
+    #[serde(default = "default_max_log_mb")]
+    pub max_log_mb: u64,
     /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
     #[serde(default)]
     pub colab_dir: Option<String>,
@@ -252,6 +256,9 @@ fn default_offline_after() -> u32 {
 }
 fn default_max_retries() -> u32 {
     2
+}
+fn default_max_log_mb() -> u64 {
+    100
 }
 
 impl Default for Config {

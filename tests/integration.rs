@@ -437,6 +437,60 @@ async fn log_requests_wait_for_output() {
     assert_eq!(state, "succeeded");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_huge_log_is_cut_and_followers_keep_up() {
+    let f = start(
+        tempfile::tempdir().unwrap(),
+        &[("h", 1, bash())],
+        "max_log_mb = 1",
+    )
+    .await;
+    // About 6 MB of long numbered lines, then a failing exit code.
+    let j = f
+        .client
+        .submit(&spec(
+            "pad=$(printf '%02000d' 0); for i in $(seq 1 3000); do echo \"line $i $pad\"; done; echo done-printing; exit 3",
+        ))
+        .await
+        .unwrap();
+    let mut off = 0;
+    let mut followed = Vec::new();
+    loop {
+        let c = f.client.log_wait(&j.id, off, 10_000, None).await.unwrap();
+        followed.extend_from_slice(&c.data);
+        off = c.next_offset;
+        if c.done {
+            break;
+        }
+    }
+    let job = wait_done(&f.client, &j.id, 60).await;
+    assert_eq!(job.exit_code, Some(3), "{job:?}");
+    let path = f._dir.path().join(format!("state/logs/{}.log", j.id));
+    let file = std::fs::read(&path).unwrap();
+    assert_eq!(followed, file, "a follower read exactly the file");
+    assert!(file.len() <= (1 << 20) + 4096, "{} bytes", file.len());
+    let text = String::from_utf8(file).unwrap();
+    assert!(text.starts_with("line 1 000"));
+    assert!(text.contains("output is cut here"));
+    assert!(
+        text.ends_with("000\ndone-printing\n") && text.contains("\nline 3000 0"),
+        "{}",
+        &text[text.len() - 80..]
+    );
+    let logs = f._dir.path().join("state/logs");
+    let tails = std::fs::read_dir(logs)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "tail")
+        })
+        .count();
+    assert_eq!(tails, 0, "the tail file is removed");
+}
+
 /// A host whose `nvidia-smi` reports two idle GPUs.
 fn gpu_shell(dir: &Path) -> String {
     let bin = dir.join("fakebin");

@@ -51,6 +51,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Jobs run at low CPU priority (nice 10; below-normal on Windows; unrelated to `--priority`, which orders the queue) so the machines stay usable; a busy machine gives them less CPU. Timing-sensitive benchmarks: ask the user to set `low_cpu_priority = false` for that host.
 - Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
+- A job's log is capped (100 MB by default): past it, the log keeps the first and the last output and says `[lb] ... output cut`. Pipe chatty commands through `tail -n 200`, or save big output somewhere that lasts.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
