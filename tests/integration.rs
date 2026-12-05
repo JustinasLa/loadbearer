@@ -107,7 +107,8 @@ async fn splits_jobs_two_to_one_and_all_succeed() {
             .iter()
             .flat_map(|h| std::fs::read_dir(f._dir.path().join(h).join("work")).unwrap())
             .map(|d| d.unwrap().path())
-            .filter(|d| std::fs::read_dir(d).unwrap().count() > 0)
+            // A worker may delete a dir between the listing and this read.
+            .filter(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()))
             .collect();
         if left.is_empty() {
             break;
