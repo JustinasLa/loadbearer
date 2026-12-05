@@ -1,9 +1,26 @@
-# loadbearer: working rules
+# loadbearer: notes for agents
+
+## Using lb
+
+`lb` runs shell commands over SSH on the user's machines (contabo, pc, laptop), split by free CPU. Run `lb guide` for the cheat sheet: recipes, flags, exit codes and JSON shapes. `lb doctor` says what's wrong and how to fix it.
+
+## Developing lb
+
+Layout:
+- `src/config.rs` TOML config · `src/probe.rs` probe scripts and parser · `src/scheduler.rs` pure placement logic.
+- `src/script.rs` job/cancel bash scripts and markers · `src/transport.rs` ssh/local execution and control masters.
+- `src/daemon.rs` probe loop, dispatcher, runner, retries, persistence · `src/server.rs` axum API · `src/client.rs` HTTP client.
+- `src/cli.rs` the `lb` CLI · `src/doctor.rs` `lb doctor` · `src/agents.rs` `lb setup-agents` (targets table).
+- `docs/AGENT_GUIDE.md` is compiled into `lb guide`; `agent/skills/loadbearer/SKILL.md` and `agent/instructions-block.md` are compiled into `lb setup-agents`. `.agents/skills/loadbearer/SKILL.md` links to the same skill.
+- `tests/integration.rs` runs the daemon in-process with local fake hosts; `tests/docs.rs` checks the guide covers every subcommand and that its examples parse.
+- `deploy/loadbearer.service` is the systemd user unit.
+
+Test: `cargo test`. Rust is in `~/.cargo` (`source ~/.cargo/env` first).
+
+## Rules
 
 - Commit as often as possible: small, focused commits.
-- Small PRs, squash-merged as soon as they're green. Work on a feature branch,
-  open a PR and always **squash merge** into `main`. The repo only allows
-  squash merges.
+- Small PRs, squash-merged as soon as they're green. Branch from fresh `main`, open a PR, and always **squash merge** (`gh pr merge --squash --delete-branch`). The repo only allows squash merges.
 - Before pushing: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
-- Never commit a `CLAUDE.md`. This file (`AGENTS.md`) is the only agent
-  instructions file in the repo; `CLAUDE.md` is gitignored.
+- When you add or rename a subcommand, update `docs/AGENT_GUIDE.md` (a test enforces it).
+- Never commit a `CLAUDE.md`; it is gitignored. This file is the only agent instructions file in the repo.
