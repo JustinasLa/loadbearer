@@ -1,6 +1,9 @@
 //! HTTP JSON API served by `lb serve`.
 
-use crate::api::{ApiError, HDR_DONE, HDR_NEXT_OFFSET, JobSpec};
+use crate::api::{
+    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, JobSpec, MAX_WAIT_MS, WatchRequest,
+    WatchResponse, WatchUpdate,
+};
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
 use anyhow::{Context, Result};
@@ -10,9 +13,16 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Most log bytes in one `/watch` answer.
+const WATCH_BYTES: usize = 2 * 1024 * 1024;
 
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
@@ -31,6 +41,8 @@ pub fn router(d: Arc<Daemon>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/jobs", post(submit).get(list_jobs))
+        .route("/jobs/batch", post(submit_batch))
+        .route("/watch", post(watch))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_log))
         .route("/jobs/{id}/cancel", post(cancel))
@@ -86,14 +98,45 @@ async fn submit(State(d): D, Json(spec): Json<JobSpec>) -> Response {
     }
 }
 
+async fn submit_batch(State(d): D, Json(specs): Json<Vec<JobSpec>>) -> Response {
+    match d.submit_many(specs) {
+        Ok(jobs) => (StatusCode::CREATED, Json(jobs)).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 async fn list_jobs(State(d): D) -> Response {
     Json(d.jobs()).into_response()
 }
 
-async fn get_job(State(d): D, Path(id): Path<String>) -> Response {
-    match d.job(&id) {
-        Ok(j) => Json(j).into_response(),
-        Err(e) => e.into_response(),
+fn deadline(wait_ms: u64) -> Instant {
+    Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS))
+}
+
+#[derive(Deserialize)]
+struct JobQuery {
+    /// Wait this long for the job to finish before answering.
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+async fn get_job(State(d): D, Path(id): Path<String>, Query(q): Query<JobQuery>) -> Response {
+    let mut news = d.subscribe();
+    let until = deadline(q.wait_ms);
+    loop {
+        news.borrow_and_update();
+        match d.job(&id) {
+            Ok(j) if j.state.is_done() || q.wait_ms == 0 => return Json(j).into_response(),
+            Ok(j) => {
+                if tokio::time::timeout_at(until, news.changed())
+                    .await
+                    .is_err()
+                {
+                    return Json(j).into_response();
+                }
+            }
+            Err(e) => return e.into_response(),
+        }
     }
 }
 
@@ -101,25 +144,95 @@ async fn get_job(State(d): D, Path(id): Path<String>) -> Response {
 struct LogQuery {
     #[serde(default)]
     offset: u64,
+    /// With nothing new to send, wait this long for output, the end of the
+    /// job, or a state other than `state`.
+    #[serde(default)]
+    wait_ms: u64,
+    state: Option<String>,
 }
 
 async fn get_log(State(d): D, Path(id): Path<String>, Query(q): Query<LogQuery>) -> Response {
-    match d.read_log(&id, q.offset) {
-        Ok((bytes, next, done)) => {
-            let mut resp = bytes.into_response();
-            let h = resp.headers_mut();
-            h.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-            h.insert(HDR_NEXT_OFFSET, HeaderValue::from(next));
-            h.insert(
-                HDR_DONE,
-                HeaderValue::from_static(if done { "true" } else { "false" }),
-            );
-            resp
+    let mut news = d.subscribe();
+    let until = deadline(q.wait_ms);
+    let read = loop {
+        news.borrow_and_update();
+        let fresh = match d.changed(&[(&id, q.offset)]) {
+            Ok(c) => !c.is_empty(),
+            Err(e) => return e.into_response(),
+        };
+        let read = match d.read_log(&id, q.offset) {
+            Ok(r) => r,
+            Err(e) => return e.into_response(),
+        };
+        let moved = q.state.as_deref().is_some_and(|s| s != read.state.as_str());
+        if fresh || moved || q.wait_ms == 0 {
+            break read;
         }
-        Err(e) => e.into_response(),
+        if tokio::time::timeout_at(until, news.changed())
+            .await
+            .is_err()
+        {
+            break read;
+        }
+    };
+    let mut resp = read.data.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(HDR_NEXT_OFFSET, HeaderValue::from(read.next));
+    h.insert(
+        HDR_DONE,
+        HeaderValue::from_static(if read.done { "true" } else { "false" }),
+    );
+    h.insert(HDR_STATE, HeaderValue::from_static(read.state.as_str()));
+    if let Some(Ok(host)) = read.host.as_deref().map(HeaderValue::from_str) {
+        h.insert(HDR_HOST, host);
+    }
+    resp
+}
+
+async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Response {
+    let mut news = d.subscribe();
+    let until = deadline(req.wait_ms);
+    let items: Vec<(&str, u64)> = req.jobs.iter().map(|j| (j.id.as_str(), j.offset)).collect();
+    loop {
+        news.borrow_and_update();
+        let fresh = match d.changed(&items) {
+            Ok(f) => f,
+            Err(e) => return e.into_response(),
+        };
+        if !fresh.is_empty() {
+            let mut updates = Vec::with_capacity(fresh.len());
+            let mut bytes = 0;
+            for i in fresh {
+                let (id, offset) = items[i];
+                let (read, job) = match d.read_log(id, offset).and_then(|r| Ok((r, d.job(id)?))) {
+                    Ok(x) => x,
+                    Err(e) => return e.into_response(),
+                };
+                bytes += read.data.len();
+                updates.push(WatchUpdate {
+                    id: id.to_string(),
+                    data: B64.encode(&read.data),
+                    next_offset: read.next,
+                    done: read.done,
+                    job,
+                });
+                if bytes > WATCH_BYTES {
+                    break; // the caller asks again for the rest
+                }
+            }
+            return Json(WatchResponse { updates }).into_response();
+        }
+        if req.wait_ms == 0
+            || tokio::time::timeout_at(until, news.changed())
+                .await
+                .is_err()
+        {
+            return Json(WatchResponse::default()).into_response();
+        }
     }
 }
 

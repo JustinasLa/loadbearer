@@ -150,6 +150,14 @@ pub struct HostInfo {
     pub tags: Vec<String>,
     pub last_error: Option<String>,
     pub last_probe_secs_ago: Option<u64>,
+    /// Worker shells open on the host and waiting for a job.
+    #[serde(default)]
+    pub idle_workers: u32,
+    /// How jobs reach the host: "worker" (a shell that stays open),
+    /// "worker-powershell" (the same, started through PowerShell) or
+    /// "per-job" (a new ssh session for every job). None until first used.
+    #[serde(default)]
+    pub session_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +169,43 @@ pub struct ApiError {
 
 pub const HDR_NEXT_OFFSET: &str = "x-lb-next-offset";
 pub const HDR_DONE: &str = "x-lb-done";
+pub const HDR_STATE: &str = "x-lb-state";
+pub const HDR_HOST: &str = "x-lb-host";
+/// Longest a request may ask the daemon to wait for news.
+pub const MAX_WAIT_MS: u64 = 25_000;
+
+/// A job and how much of its log the caller already has.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchItem {
+    pub id: String,
+    pub offset: u64,
+}
+
+/// `POST /watch`: wait until any of the jobs has new output or finishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchRequest {
+    pub jobs: Vec<WatchItem>,
+    /// How long to wait if there is nothing new yet.
+    #[serde(default)]
+    pub wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchUpdate {
+    pub id: String,
+    /// New log bytes, base64.
+    pub data: String,
+    pub next_offset: u64,
+    /// The job is finished and all of its log has been sent.
+    pub done: bool,
+    pub job: Job,
+}
+
+/// Only the jobs with news; empty if the wait ran out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WatchResponse {
+    pub updates: Vec<WatchUpdate>,
+}
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()

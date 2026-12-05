@@ -12,3 +12,4 @@ pub mod scheduler;
 pub mod script;
 pub mod server;
 pub mod transport;
+pub mod worker;

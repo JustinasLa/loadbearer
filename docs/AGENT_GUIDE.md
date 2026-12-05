@@ -33,13 +33,13 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
 - `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","duration_secs","output","spec":{"command",...}}`
 - `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output"}]}`
-- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","last_error"}]`
+- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","last_error","session_mode"}]`
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
 - `state` is one of queued, running, succeeded, failed, cancelled, timed_out, error. `output` keeps the last 64 KB.
 
 ## Gotchas
 - Single-quote the command (`lb run -- 'echo $LB_HOST'`) or your local shell expands it first.
-- Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere.
+- Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
