@@ -11,6 +11,8 @@ lb batch jobs.txt                                  # 2. fan out: one command per
 lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation over all free slots
 lb shard -n 40 --timeout 2h -- 'python sim.py --seed $LB_SHARD'
 lb run --gpus 1 -- 'blender -b scene.blend -f 1'   #    GPU job: waits for a free GPU, gets CUDA_VISIBLE_DEVICES
+lb run --priority high -- 'cargo check'           #    quick check jumps the queue ahead of normal/low jobs
+lb shard -n 400 --priority low -- './sim $LB_SHARD'   #  big background sweep: yields to everyone else
 lb shard --auto --gpus 1 -- './render --part $LB_SHARD'  #  one shard per free GPU
 lb run --requires colab --gpus 1 -- 'nvidia-smi'   #    on a Google Colab runtime (only while its notebook runs)
 lb hosts                                           # 4. machines, status, free slots
@@ -24,6 +26,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and host names (`contabo`, `pc`, `laptop`) are tags.
 - `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with an NVIDIA GPU have the tag `gpu`.
 - `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
+- `--priority low|normal|high` (default normal, also for batch/shard): queued jobs start highest priority first, then oldest first. Running jobs are never stopped. A waiting job keeps lower-priority jobs off the room it needs, so a wide `--cpus 8` job still gets its turn. Use `low` for big sweeps, `high` only for short jobs someone is waiting on.
 - `--repo URL --rev REV` check out code into the job dir first · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
@@ -36,7 +39,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost on every retry
 
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
-- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","duration_secs","gpu_ids","output","spec":{"command",...}}`
+- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","spec":{"command",...}}` (`priority`: low, normal or high)
 - `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output"}]}`
 - `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy)
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
