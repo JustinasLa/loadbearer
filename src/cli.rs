@@ -215,7 +215,7 @@ pub struct JobOpts {
     /// Job name shown in listings.
     #[arg(long)]
     pub name: Option<String>,
-    /// Requeues after a lost connection [default: config max_retries].
+    /// Reruns after a lost connection or a daemon restart [default: config max_retries].
     #[arg(long, value_name = "N")]
     pub retries: Option<u32>,
     /// Queue priority: higher-priority jobs start first [default: normal].

@@ -432,7 +432,12 @@ pub fn gc_line() -> String {
 ///
 /// With `keep_flag`, it also leaves a cancel flag so a job that hasn't started
 /// its command yet won't. Without it (cleanup after an attempt ended without
-/// an exit marker), it removes the flag so nothing is left behind.
+/// an exit marker, or after a daemon restart), it removes the flag so nothing
+/// is left behind.
+///
+/// A pidfile older than the host's last boot names a process that is gone,
+/// and maybe a reused pid: it is ignored. (Cleanup after a daemon restart can
+/// run long after the attempt started.)
 pub fn cancel_script(os: Os, base_dir: &str, job_id: &str, keep_flag: bool) -> String {
     let (flag, after) = if keep_flag {
         (format!(": > \"$lb_run/{job_id}.cancel\""), String::new())
@@ -445,7 +450,8 @@ lb_run={base}/run
 mkdir -p "$lb_run"
 {flag}
 {kill}
-if [ -s "$lb_run/{id}.pid" ]; then
+lb_boot=$(awk '/^btime/ {{print $2}}' /proc/stat 2>/dev/null)
+if [ -s "$lb_run/{id}.pid" ] && [ "$(stat -c %Y "$lb_run/{id}.pid" 2>/dev/null || echo 0)" -ge "${{lb_boot:-0}}" ]; then
   lb_kill "$(cat "$lb_run/{id}.pid")"
   echo "lb-cancel signalled"
 else
@@ -877,6 +883,35 @@ mod tests {
         assert!(start.elapsed().as_secs() < 15);
         assert!(!out.contains("survived") && out.contains("after"), "{out}");
         assert_eq!(exit_codes(&out), vec![143, 0]);
+    }
+
+    #[test]
+    fn cancel_ignores_a_pidfile_from_before_the_last_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let sleep = format!("sleep 44.{}", std::process::id());
+        let pidfile = format!("{b}/run/old.pid");
+        std::fs::create_dir_all(format!("{b}/run")).unwrap();
+        let out = run_bash(&format!(
+            "set -m; {sleep} </dev/null >/dev/null 2>&1 & echo $! > {pidfile}; touch -d @1000 {pidfile}"
+        ));
+        assert!(out.is_empty(), "{out}");
+        let out = run_bash(&cancel_script(Os::Linux, &b, "old", false));
+        assert!(out.contains("lb-cancel nothing running"), "{out}");
+        let alive = |p: &str| {
+            !Command::new("pgrep")
+                .args(["-f", p])
+                .output()
+                .unwrap()
+                .stdout
+                .is_empty()
+        };
+        assert!(alive(&sleep), "killed a process from a stale pidfile");
+        // The same pidfile written since boot is trusted.
+        run_bash(&format!("touch {pidfile}"));
+        let out = run_bash(&cancel_script(Os::Linux, &b, "old", false));
+        assert!(out.contains("lb-cancel signalled"), "{out}");
+        assert!(!alive(&sleep));
     }
 
     fn dir_wait(path: &str) -> String {

@@ -14,9 +14,11 @@ RestartSec=3
 Environment=RUST_LOG=info
 # Jobs on the local host inherit this PATH (cargo lives in ~/.cargo/bin).
 Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-# Stop running local jobs and ssh sessions with the daemon.
-KillMode=control-group
-TimeoutStopSec=20
+# SIGTERM goes to lb alone: it stops its running jobs on every host (they run
+# again after the restart) and saves its state, within 15 s. Then systemd
+# kills whatever is left (ssh sessions, local job shells).
+KillMode=mixed
+TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target

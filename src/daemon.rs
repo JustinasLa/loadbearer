@@ -85,6 +85,9 @@ struct Assignment {
 enum Stop {
     Cancel,
     Timeout,
+    /// The daemon is shutting down: stop the attempt and run the job again
+    /// after the restart.
+    Shutdown,
 }
 
 /// Error returned to API callers.
@@ -357,6 +360,13 @@ struct Inner {
     /// `--secret` values of unfinished jobs, by job id. Only ever in memory:
     /// the jobs themselves hold `SECRET_MASK`.
     secrets: HashMap<String, BTreeMap<String, String>>,
+    /// Jobs that were running when the last daemon stopped and whose old
+    /// attempt hasn't been killed yet. Each one is queued again after that.
+    interrupted: Vec<String>,
+    /// Shutting down: start nothing new.
+    stopping: bool,
+    /// Shut down: jobs.json has its final state and is not written again.
+    stopped: bool,
 }
 
 impl Inner {
@@ -484,8 +494,11 @@ impl Daemon {
             log_len: HashMap::new(),
             expiry_checked: 0,
             secrets: HashMap::new(),
+            interrupted: Vec::new(),
+            stopping: false,
+            stopped: false,
         };
-        load_jobs(&state_dir, &mut inner);
+        load_jobs(&state_dir, &mut inner, cfg.max_retries);
         Ok(Arc::new(Daemon {
             cfg,
             state_dir,
@@ -515,8 +528,14 @@ impl Daemon {
             .open(self.log_path(id))
     }
 
-    /// Start the probe loop, dispatcher and persister.
+    /// Start the probe loop, dispatcher and persister, and recover the jobs
+    /// the last daemon left running.
     pub fn start(self: &Arc<Self>) {
+        let interrupted = self.lock().interrupted.clone();
+        for id in interrupted {
+            let d = self.clone();
+            tokio::spawn(async move { d.recover(id).await });
+        }
         let d = self.clone();
         tokio::spawn(async move { d.probe_loop().await });
         let d = self.clone();
@@ -841,7 +860,7 @@ impl Daemon {
     fn dispatch_once(self: &Arc<Self>) {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        if inner.queue.is_empty() {
+        if inner.queue.is_empty() || inner.stopping {
             return;
         }
         let now = now_ms();
@@ -1082,6 +1101,9 @@ impl Daemon {
     /// Bring a host's idle workers up to its `warm_sessions`.
     fn refill(self: &Arc<Self>, hi: usize) {
         let mut inner = self.lock();
+        if inner.stopping {
+            return;
+        }
         let h = &mut inner.hosts[hi];
         if !h.schedulable() || h.mode == Some(Mode::Oneshot) {
             return;
@@ -1410,8 +1432,14 @@ impl Daemon {
                             let s = *stop_rx.borrow();
                             if let Some(s) = s {
                                 stop = Some(s);
-                                self.note(&id, "[lb] cancel requested\n");
-                                self.remote_cancel(hi, &id, true);
+                                // A restart reruns the job, maybe on this host,
+                                // so it must not leave a cancel flag behind.
+                                let (msg, keep_flag) = match s {
+                                    Stop::Shutdown => ("[lb] the daemon is stopping; stopping this attempt\n", false),
+                                    _ => ("[lb] cancel requested\n", true),
+                                };
+                                self.note(&id, msg);
+                                self.remote_cancel(hi, &id, keep_flag);
                                 kill_at = Some(Instant::now() + KILL_GRACE);
                             }
                         }
@@ -1517,15 +1545,45 @@ impl Daemon {
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
             host.gpus_held.retain(|i| !job.gpu_ids.contains(i));
+            if inner.stopping && o.exit.is_none() {
+                // The attempt may still be running there. The job stays
+                // `running` in jobs.json, so the next daemon kills the
+                // attempt before it runs the job again.
+                let note = format!(
+                    "[lb] lost the attempt on {} while the daemon was stopping\n",
+                    host.cfg.name
+                );
+                self.note_locked(inner, id, &note);
+                drop(guard);
+                self.bump();
+                return;
+            }
             job.exit_code = o.exit;
             let mut notes = String::new();
             let mut requeue = false;
             let state = match (o.stop, o.exit) {
                 (Some(Stop::Cancel), _) => JobState::Cancelled,
                 (Some(Stop::Timeout), _) => JobState::TimedOut,
-                (None, Some(0)) => JobState::Succeeded,
+                (None | Some(Stop::Shutdown), Some(0)) => JobState::Succeeded,
                 (None, Some(_)) => JobState::Failed,
-                (None, None) => {
+                (Some(Stop::Shutdown), Some(_)) => {
+                    // Stopped by us, so its exit code means nothing.
+                    job.exit_code = None;
+                    match restart_blocker(job, retries_default) {
+                        None => {
+                            notes += "[lb] attempt stopped for a daemon restart; the job runs again when the daemon is back\n";
+                            requeue = true;
+                            JobState::Queued
+                        }
+                        Some((kind, why)) => {
+                            notes += &format!("[lb] {why}\n");
+                            job.error_kind = Some(kind.into());
+                            job.error = Some(why);
+                            JobState::Error
+                        }
+                    }
+                }
+                (None | Some(Stop::Shutdown), None) => {
                     let why = match last_line(o.stderr.trim()) {
                         "" => format!("exit {}", fmt_code(o.transport_code)),
                         s => format!("exit {}: {s}", fmt_code(o.transport_code)),
@@ -1536,8 +1594,7 @@ impl Daemon {
                     host.idle.clear();
                     host.last_error = Some(msg.clone());
                     reprobe = true;
-                    let retries = job.spec.retries.unwrap_or(retries_default);
-                    if job.attempts <= retries {
+                    if may_retry(job, retries_default) {
                         notes += "[lb] requeued on another host\n";
                         requeue = true;
                         JobState::Queued
@@ -1580,7 +1637,7 @@ impl Daemon {
     fn persist(&self) {
         let (jobs, dropped) = {
             let mut inner = self.lock();
-            if !inner.dirty {
+            if !inner.dirty || inner.stopped {
                 return;
             }
             inner.dirty = false;
@@ -1604,7 +1661,15 @@ impl Daemon {
             } = &mut *inner;
             order.retain(|id| jobs.contains_key(id));
             secrets.retain(|id, _| jobs.get(id).is_some_and(|j| !j.state.is_done()));
-            (inner.all_jobs(), dropped)
+            let mut all = inner.all_jobs();
+            for j in &mut all {
+                if j.state == JobState::Queued && inner.interrupted.contains(&j.id) {
+                    // Its old attempt hasn't been killed yet: whichever
+                    // daemon loads this must do that before running it.
+                    j.state = JobState::Running;
+                }
+            }
+            (all, dropped)
         };
         for id in dropped {
             let _ = std::fs::remove_file(self.log_path(&id));
@@ -1624,6 +1689,150 @@ impl Daemon {
     pub fn flush(&self) {
         self.lock().dirty = true;
         self.persist();
+    }
+
+    // ---------- restarts ----------
+
+    /// Stop for a restart: start nothing new, stop the running attempts
+    /// (they run again after the restart), save jobs.json and stop writing it.
+    /// Attempts that don't confirm they ended within `grace` stay `running`
+    /// in jobs.json, and the next daemon kills them before rerunning the job.
+    pub async fn shutdown(self: &Arc<Self>, grace: Duration) {
+        let mut events = self.subscribe();
+        let running: Vec<String> = {
+            let mut inner = self.lock();
+            inner.stopping = true;
+            for h in &mut inner.hosts {
+                // Idle workers delete their dirs and exit.
+                h.idle.clear();
+            }
+            for tx in inner.stops.values() {
+                let _ = tx.send(Some(Stop::Shutdown));
+            }
+            inner.stops.keys().cloned().collect()
+        };
+        if !running.is_empty() {
+            info!(
+                jobs = running.len(),
+                "stopping running jobs for the restart"
+            );
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            let left = {
+                let inner = self.lock();
+                running
+                    .iter()
+                    .filter(|id| inner.stops.contains_key(*id))
+                    .count()
+            };
+            if left == 0 {
+                break;
+            }
+            let changed = tokio::time::timeout_at(deadline.into(), events.changed()).await;
+            if !matches!(changed, Ok(Ok(()))) {
+                warn!(
+                    jobs = left,
+                    "attempts still running at exit; the next start stops them"
+                );
+                break;
+            }
+        }
+        self.flush();
+        self.lock().stopped = true;
+    }
+
+    /// A job that was running when the last daemon stopped: kill what is
+    /// left of that attempt on its host (the same cleanup as after a lost
+    /// connection), then queue it again. Waits as long as the host is
+    /// unreachable, since the attempt may still be running there.
+    async fn recover(self: Arc<Self>, id: String) {
+        let (hi, host_name, rerun) = {
+            let mut inner = self.lock();
+            let Some(job) = inner.jobs.get(&id) else {
+                return;
+            };
+            let host_name = job.host.clone().unwrap_or_default();
+            let hi = inner.hosts.iter().position(|h| h.cfg.name == host_name);
+            let rerun = job.state == JobState::Queued;
+            let note = match &job.error {
+                Some(why) if !rerun => format!("[lb] {why}\n"),
+                _ => format!(
+                    "[lb] the daemon restarted during attempt {} on {host_name}; stopping that attempt before the job runs again\n",
+                    job.attempts
+                ),
+            };
+            self.note_locked(&mut inner, &id, &note);
+            (hi, host_name, rerun)
+        };
+        self.bump();
+        let Some(hi) = hi else {
+            self.note(
+                &id,
+                &format!("[lb] host {host_name:?} is no longer configured; cannot stop the old attempt there\n"),
+            );
+            self.requeue_recovered(&id);
+            return;
+        };
+        let host = self.lock().hosts[hi].cfg.clone();
+        let script = script::cancel_script(host.os, &host.base_dir(), &id, false);
+        let mut waiting = false;
+        loop {
+            let res = self.ctl_script(hi, &script, Duration::from_secs(30)).await;
+            match res {
+                Ok(o) if o.stdout.contains("lb-cancel ") => {
+                    let line = format!("[lb] {} on {}\n", o.stdout.trim(), host.name);
+                    self.note(&id, &line);
+                    break;
+                }
+                res => {
+                    if !waiting {
+                        waiting = true;
+                        let why = match res {
+                            Ok(o) => last_line(o.stderr.trim()).to_string(),
+                            Err(e) => format!("{e:#}"),
+                        };
+                        let then = if rerun {
+                            format!("the job waits for it (`lb cancel {id}` gives up)")
+                        } else {
+                            "retrying".to_string()
+                        };
+                        self.note(
+                            &id,
+                            &format!(
+                                "[lb] cannot reach {} to stop the old attempt ({why}); {then}\n",
+                                host.name
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_secs(self.cfg.probe_interval_secs)).await;
+                }
+            }
+        }
+        self.requeue_recovered(&id);
+    }
+
+    /// Queue a recovered job, unless it was cancelled while it waited (or
+    /// had no retries left and is already finished).
+    fn requeue_recovered(self: &Arc<Self>, id: &str) {
+        let mut inner = self.lock();
+        if inner.stopping {
+            return; // stays in `interrupted` for the next daemon
+        }
+        inner.interrupted.retain(|i| i != id);
+        let queued = inner
+            .jobs
+            .get(id)
+            .is_some_and(|j| j.state == JobState::Queued);
+        if !queued || inner.queue.iter().any(|q| q == id) {
+            return;
+        }
+        self.note_locked(&mut inner, id, "[lb] requeued after the daemon restart\n");
+        inner.enqueue(id.to_string());
+        inner.dirty = true;
+        drop(inner);
+        self.bump();
+        self.wake.notify_one();
     }
 }
 
@@ -1717,7 +1926,36 @@ pub fn exposed_state_paths(state_dir: &Path) -> Vec<PathBuf> {
     }
 }
 
-fn load_jobs(state_dir: &Path, inner: &mut Inner) {
+/// Whether a job whose attempt was cut short (lost connection, daemon
+/// restart) may run again. Every attempt counts against its retries, so a
+/// job that keeps killing the daemon can't loop forever.
+fn may_retry(job: &Job, default_retries: u32) -> bool {
+    job.attempts <= job.spec.retries.unwrap_or(default_retries)
+}
+
+/// The `secrets_lost` error for a job the daemon can't run after a restart.
+const SECRETS_LOST: &str = "the daemon restarted before this job finished and --secret values are never saved; submit it again";
+
+/// Why a job interrupted by a daemon restart can't run again, if it can't:
+/// `(error_kind, error)`.
+fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, String)> {
+    if !job.spec.secrets.is_empty() {
+        // Its --secret values were never written down.
+        return Some(("secrets_lost", SECRETS_LOST.into()));
+    }
+    if !may_retry(job, default_retries) {
+        return Some((
+            "daemon_restart",
+            format!(
+                "the daemon restarted during attempt {} and the job has no retries left",
+                job.attempts
+            ),
+        ));
+    }
+    None
+}
+
+fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
     let Ok(bytes) = std::fs::read(state_dir.join("jobs.json")) else {
         return;
     };
@@ -1726,22 +1964,29 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner) {
         return;
     };
     for mut job in jobs {
-        if !job.state.is_done() && !job.spec.secrets.is_empty() {
-            // Its --secret values were never written down, so it can't run.
-            job.state = JobState::Error;
-            job.error_kind = Some("secrets_lost".into());
-            job.error = Some(
-                "the daemon restarted before this job finished and --secret values are never saved; submit it again".into(),
-            );
-            job.finished_at = Some(now_ms());
-        }
         match job.state {
+            JobState::Queued if !job.spec.secrets.is_empty() => {
+                // Its --secret values were never written down, so it can't run.
+                job.state = JobState::Error;
+                job.error_kind = Some("secrets_lost".into());
+                job.error = Some(SECRETS_LOST.into());
+                job.finished_at = Some(now_ms());
+            }
             JobState::Queued => inner.queue.push_back(job.id.clone()),
             JobState::Running => {
-                job.state = JobState::Error;
-                job.error_kind = Some("daemon_restart".into());
-                job.error = Some("the daemon restarted while this job was running".into());
-                job.finished_at = Some(now_ms());
+                // Its old attempt may still be running: `recover` kills it,
+                // then queues the job again if it may run again.
+                inner.interrupted.push(job.id.clone());
+                inner.dirty = true;
+                match restart_blocker(&job, default_retries) {
+                    None => job.state = JobState::Queued,
+                    Some((kind, why)) => {
+                        job.state = JobState::Error;
+                        job.error_kind = Some(kind.into());
+                        job.error = Some(why);
+                        job.finished_at = Some(now_ms());
+                    }
+                }
             }
             _ => {}
         }
