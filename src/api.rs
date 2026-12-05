@@ -43,6 +43,9 @@ pub struct JobSpec {
     /// Free-form label shared by jobs submitted together (batch/shard).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Queue priority (default normal). Higher-priority jobs are tried first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
 }
 
 impl JobSpec {
@@ -51,6 +54,43 @@ impl JobSpec {
     }
     pub fn gpus(&self) -> u32 {
         self.gpus.unwrap_or(0)
+    }
+    pub fn priority(&self) -> Priority {
+        self.priority.unwrap_or_default()
+    }
+}
+
+/// Queue priority. Ordered low < normal < high.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 3] = [Priority::Low, Priority::Normal, Priority::High];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        }
     }
 }
 
@@ -259,6 +299,10 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(json, r#"{"command":"make test"}"#);
         assert!(serde_json::from_str::<JobSpec>(r#"{"command":"x","bogus":1}"#).is_err());
+        assert_eq!(s.priority(), Priority::Normal);
+        let s: JobSpec = serde_json::from_str(r#"{"command":"x","priority":"high"}"#).unwrap();
+        assert_eq!(s.priority(), Priority::High);
+        assert!(Priority::Low < Priority::Normal && Priority::Normal < Priority::High);
     }
 
     #[test]
