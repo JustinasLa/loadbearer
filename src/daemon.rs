@@ -32,8 +32,6 @@ const WORKER_PONG: Duration = Duration::from_secs(6);
 /// Pause before that ping, so the worker is already waiting on an empty stdin
 /// (the case that fails under a PowerShell default shell).
 const PING_SETTLE: Duration = Duration::from_millis(300);
-/// How long a worker may tidy up after a job before we stop reusing it.
-const READY_AFTER_JOB: Duration = Duration::from_secs(120);
 /// An idle worker deletes the work dirs of its finished jobs after this long.
 const GC_AFTER_IDLE: Duration = Duration::from_millis(200);
 /// Idle workers beyond a host's `warm_sessions` close after this long.
@@ -282,7 +280,7 @@ pub struct LogRead {
 }
 
 enum Detect {
-    Stream(Launch, Session),
+    Stream(Launch, Box<Session>),
     Oneshot,
     /// The host can't be reached at all, so nothing was learned.
     Unreachable(Outcome),
@@ -961,7 +959,7 @@ impl Daemon {
                 None => {
                     let found = match self.detect(&cfg, mux, &prelude).await {
                         Detect::Stream(launch, s) => {
-                            sess = Some(s);
+                            sess = Some(*s);
                             ready = true;
                             Mode::Stream(launch)
                         }
@@ -991,7 +989,8 @@ impl Daemon {
                 let text = format!("{prelude}{}", a.line);
                 let sent = s.send(&text).await.is_ok();
                 s.close_stdin();
-                self.run_job(hi, &mut s, a, sent).await;
+                let (outcome, reply, _) = self.run_job(hi, &mut s, a, sent).await;
+                let _ = reply.send(outcome);
                 let _ =
                     tokio::time::timeout(WORKER_EXIT, async { while s.next().await != Ev::Eof {} })
                         .await;
@@ -1001,7 +1000,18 @@ impl Daemon {
         let mut sess = match sess {
             Some(s) => s,
             None => {
-                let Ok(mut s) = spawn(launch) else { return };
+                let mut s = match spawn(launch) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(a) = next.take() {
+                            let _ = a.reply.send(Outcome {
+                                stderr: format!("cannot start transport: {e}"),
+                                ..Default::default()
+                            });
+                        }
+                        return;
+                    }
+                };
                 if s.send(&prelude).await.is_err() && next.is_none() {
                     return;
                 }
@@ -1015,28 +1025,40 @@ impl Daemon {
         // Jobs left dirs behind that an idle worker should delete.
         let mut dirty = false;
         'life: loop {
+            let mut report = None;
             if let Some(a) = next.take() {
                 let sent = sess.send(&a.line).await.is_ok();
-                if !self.run_job(hi, &mut sess, a, sent).await {
+                let (outcome, reply, reusable) = self.run_job(hi, &mut sess, a, sent).await;
+                if !reusable {
+                    let _ = reply.send(outcome);
                     break;
                 }
                 dirty = true;
-                if sess.wait_marker(READY_AFTER_JOB).await != Some(Marker::Ready) {
-                    break;
-                }
+                report = Some((reply, outcome));
             }
+            // Go on the idle list before reporting the job: its slot is free
+            // the moment it is reported, and the next job should find this
+            // worker instead of starting a new one. (The shell reads lines in
+            // order, so it may still be tidying up when the next one arrives.)
             let (tx, mut rx) = mpsc::channel::<Assignment>(1);
-            {
+            let listed = {
                 let mut inner = self.lock();
                 let h = &mut inner.hosts[hi];
                 if *warming {
                     *warming = false;
                     h.warming = h.warming.saturating_sub(1);
                 }
-                if !h.schedulable() {
-                    break;
+                let ok = h.schedulable();
+                if ok {
+                    h.idle.push(IdleWorker { id: wid, tx });
                 }
-                h.idle.push(IdleWorker { id: wid, tx });
+                ok
+            };
+            if let Some((reply, outcome)) = report {
+                let _ = reply.send(outcome);
+            }
+            if !listed {
+                break;
             }
             let mut idle_until = Instant::now() + IDLE_TTL;
             loop {
@@ -1047,20 +1069,12 @@ impl Daemon {
                     },
                     ev = sess.next() => if ev == Ev::Eof { break 'life },
                     _ = tokio::time::sleep(GC_AFTER_IDLE), if dirty => {
-                        if !self.unlist(hi, wid) {
-                            // Claimed in the meantime: the job comes first.
-                            match rx.recv().await {
-                                Some(a) => { next = Some(a); break; }
-                                None => break 'life,
-                            }
-                        }
-                        if sess.send(&script::gc_line()).await.is_err()
-                            || sess.wait_marker(READY_AFTER_JOB).await != Some(Marker::Ready)
-                        {
+                        // Stays listed: a job that arrives meanwhile just
+                        // waits for the delete, which beats a new session.
+                        if sess.send(&script::gc_line()).await.is_err() {
                             break 'life;
                         }
                         dirty = false;
-                        break; // and go back on the idle list
                     }
                     _ = tokio::time::sleep_until(idle_until.into()) => {
                         let surplus = {
@@ -1073,6 +1087,7 @@ impl Daemon {
                         } else if self.unlist(hi, wid) {
                             break 'life;
                         } else {
+                            // Claimed in the meantime: the job comes first.
                             match rx.recv().await {
                                 Some(a) => { next = Some(a); break; }
                                 None => break 'life,
@@ -1118,7 +1133,7 @@ impl Daemon {
                 }
                 && s.wait_marker(WORKER_PONG).await == Some(Marker::Pong(nonce));
             if passed {
-                return Detect::Stream(launch, s);
+                return Detect::Stream(launch, Box::new(s));
             }
             // ssh exits with 255 when the connection itself failed.
             let code = s.exit_code().await;
@@ -1134,16 +1149,16 @@ impl Daemon {
         Detect::Oneshot
     }
 
-    /// Run one job on a worker that has been sent its line (`sent`), copy
-    /// its output to the log and report the outcome. True if the worker can
-    /// take another job afterwards.
+    /// Run one job on a worker that has been sent its line (`sent`) and copy
+    /// its output to the log. Returns the outcome, where to report it, and
+    /// whether the worker can take another job afterwards.
     async fn run_job(
         self: &Arc<Self>,
         hi: usize,
         sess: &mut Session,
         a: Assignment,
         sent: bool,
-    ) -> bool {
+    ) -> (Outcome, oneshot::Sender<Outcome>, bool) {
         let Assignment {
             job_id: id,
             mut log,
@@ -1159,7 +1174,10 @@ impl Daemon {
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
         let mut watching = true;
-        while sent {
+        loop {
+            if !sent {
+                break; // without its line the worker has nothing to run
+            }
             tokio::select! {
                 ev = sess.next() => match ev {
                     Ev::Out(bytes) => {
@@ -1207,14 +1225,14 @@ impl Daemon {
             None => (sess.exit_code().await, sess.stderr()),
         };
         let reusable = exit.is_some() && stop.is_none();
-        let _ = reply.send(Outcome {
+        let outcome = Outcome {
             exit,
             stop,
             transport_code,
             stderr,
             started,
-        });
-        reusable
+        };
+        (outcome, reply, reusable)
     }
 
     /// Bring up the ssh control master for a pool, one connection at a time.

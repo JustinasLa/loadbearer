@@ -241,3 +241,170 @@ async fn drain_stops_new_work() {
     let h = f.client.set_host("a", true).await.unwrap();
     assert!(h.enabled);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_are_reused_and_replaced_when_they_die() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
+    // `$$` in a job is its worker's shell; the cwd is `work/<worker>.<n>`.
+    let mut shells = Vec::new();
+    for _ in 0..12 {
+        let j = f.client.submit(&spec("echo $$; pwd")).await.unwrap();
+        let done = wait_done(&f.client, &j.id, 20).await;
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        let text = log(&f.client, &j.id).await;
+        let mut lines = text.lines();
+        shells.push(lines.next().unwrap().to_string());
+        let dir = lines.next().unwrap();
+        assert!(dir.contains("/h/work/w"), "{dir}");
+    }
+    let mut distinct = shells.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert!(
+        distinct.len() <= 3,
+        "12 jobs should share a few workers: {shells:?}"
+    );
+
+    // Kill every worker shell seen so far, then run more jobs right away:
+    // they must succeed on the first attempt, on new workers.
+    for pid in &distinct {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    for _ in 0..3 {
+        let j = f.client.submit(&spec("echo $$")).await.unwrap();
+        let done = wait_done(&f.client, &j.id, 30).await;
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        assert_eq!(done.attempts, 1, "{done:?}");
+        let pid = log(&f.client, &j.id).await.trim().to_string();
+        assert!(!distinct.contains(&pid), "ran on a killed worker");
+    }
+    let h = &f.client.hosts().await.unwrap()[0];
+    assert_eq!(h.session_mode.as_deref(), Some("worker"));
+    assert!(!h.suspect, "{h:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_that_needs_eof_gets_one_session_per_job() {
+    let dir = tempfile::tempdir().unwrap();
+    // Reads all of stdin before running any of it (giving up after a
+    // second), so it can never take a second job.
+    let p = dir.path().join("eof-shell.sh");
+    std::fs::write(
+        &p,
+        "script=$(timeout 1 cat)\nprintf '%s\\n' \"$script\" | bash -s\n",
+    )
+    .unwrap();
+    let shell = format!("bash {}", p.display());
+    let f = start(dir, &[("h", 2, shell)], "").await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let j = f
+            .client
+            .submit(&spec(&format!("echo job {i} on $LB_HOST; exit {i}")))
+            .await
+            .unwrap();
+        ids.push(j.id);
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let done = wait_done(&f.client, id, 40).await;
+        assert_eq!(done.exit_code, Some(i as i32), "{done:?}");
+        assert_eq!(log(&f.client, id).await, format!("job {i} on h\n"));
+    }
+    let h = &f.client.hosts().await.unwrap()[0];
+    assert_eq!(h.session_mode.as_deref(), Some("per-job"));
+    assert_eq!(h.idle_workers, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_submit_and_watch() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 2, bash())], "").await;
+    // One bad job rejects the whole batch.
+    let mut bad = spec("true");
+    bad.requires = vec!["nope".into()];
+    let before = f.client.jobs().await.unwrap().len();
+    assert!(f.client.submit_many(&[spec("true"), bad]).await.is_err());
+    assert_eq!(f.client.jobs().await.unwrap().len(), before);
+
+    let specs: Vec<JobSpec> = (0..5)
+        .map(|i| spec(&format!("printf 'part one '; sleep 0.2; echo of {i}")))
+        .collect();
+    let jobs = f.client.submit_many(&specs).await.unwrap();
+    assert_eq!(jobs.len(), 5);
+    let mut offsets: HashMap<String, u64> = jobs.iter().map(|j| (j.id.clone(), 0)).collect();
+    let mut out: HashMap<String, Vec<u8>> = HashMap::new();
+    let t = Instant::now();
+    while !offsets.is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "watch never finished"
+        );
+        let items = offsets
+            .iter()
+            .map(|(id, offset)| loadbearer::api::WatchItem {
+                id: id.clone(),
+                offset: *offset,
+            })
+            .collect();
+        for u in f.client.watch(items, 5_000).await.unwrap().updates {
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&u.data)
+                .unwrap();
+            out.entry(u.id.clone()).or_default().extend(data);
+            offsets.insert(u.id.clone(), u.next_offset);
+            if u.done {
+                assert_eq!(u.job.state, JobState::Succeeded);
+                offsets.remove(&u.id);
+            }
+        }
+    }
+    for (i, j) in jobs.iter().enumerate() {
+        assert_eq!(
+            String::from_utf8_lossy(&out[&j.id]),
+            format!("part one of {i}\n")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_requests_wait_for_output() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
+    let j = f
+        .client
+        .submit(&spec("sleep 0.4; echo hi; sleep 0.4; echo bye"))
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let mut off = 0;
+    let mut state = "queued".to_string();
+    let mut chunks = Vec::new();
+    loop {
+        let c = f
+            .client
+            .log_wait(&j.id, off, 10_000, Some(&state))
+            .await
+            .unwrap();
+        off = c.next_offset;
+        state = c.state.clone().unwrap();
+        if !c.data.is_empty() {
+            chunks.push((
+                String::from_utf8_lossy(&c.data).into_owned(),
+                t.elapsed(),
+                c.done,
+            ));
+        }
+        if c.done {
+            assert_eq!(c.host.as_deref(), Some("h"));
+            break;
+        }
+    }
+    // Each line arrived by itself, when it was printed, not at the end.
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    assert_eq!(chunks[0].0, "hi\n");
+    assert_eq!(chunks[1].0, "bye\n");
+    assert!(chunks[0].1 < Duration::from_millis(750), "{chunks:?}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!(state, "succeeded");
+}
