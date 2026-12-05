@@ -181,7 +181,7 @@ pub struct JobOpts {
     /// Host tag the job needs (repeatable or comma-separated). OS and host names are tags.
     #[arg(long, value_delimiter = ',', value_name = "TAG")]
     pub requires: Vec<String>,
-    /// Slots each job needs.
+    /// Slots each job needs (the job sees the number in LB_CPUS).
     #[arg(long, value_name = "N")]
     pub cpus: Option<u32>,
     /// Whole GPUs each job needs to itself (sets CUDA_VISIBLE_DEVICES).

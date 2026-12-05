@@ -936,6 +936,7 @@ impl Daemon {
             env: &env,
             shard: job.spec.shard.unwrap_or(0),
             shards: job.spec.shards.unwrap_or(1),
+            cpus: job.spec.cpus(),
             repo: job.spec.repo.as_deref(),
             rev: job.spec.rev.as_deref(),
         });

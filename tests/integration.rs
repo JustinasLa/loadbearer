@@ -166,6 +166,18 @@ async fn timeout_kills_the_job() {
     assert!(log(&f.client, &j.id).await.contains("timed out"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_see_their_cpu_count() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 4, bash())], "").await;
+    for (cpus, want) in [(None, "1"), (Some(3), "3")] {
+        let mut s = spec("echo \"cpus=$LB_CPUS\"");
+        s.cpus = cpus;
+        let j = f.client.submit(&s).await.unwrap();
+        assert_eq!(wait_done(&f.client, &j.id, 20).await.exit_code, Some(0));
+        assert_eq!(log(&f.client, &j.id).await, format!("cpus={want}\n"));
+    }
+}
+
 /// A shell that answers probes but drops every worker with ssh's exit code
 /// for a failed connection.
 fn broken_shell(dir: &Path) -> String {

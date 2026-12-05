@@ -5,6 +5,7 @@
 ## Recipes
 ```sh
 lb run -- 'cargo test --release'                   # 1. CI step: streams output, exits with the job's code
+lb run --cpus 4 -- 'make -j$LB_CPUS'               #    multi-core job: tell the tool how many cores it got
 lb run --repo https://github.com/me/app.git --rev main --requires linux -- 'make test'
 lb batch jobs.txt                                  # 2. fan out: one command per line, summary at the end
 lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation over all free slots
@@ -22,11 +23,11 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ## Job flags (run, batch, shard, each)
 - `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and host names (`contabo`, `pc`, `laptop`) are tags.
 - `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with an NVIDIA GPU have the tag `gpu`.
-- `--cpus N` slots per job (default 1) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
+- `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
 - `--repo URL --rev REV` check out code into the job dir first · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
-- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
+- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
 - Other commands: `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
 
 ## Exit codes
@@ -43,6 +44,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 
 ## Gotchas
 - Single-quote the command (`lb run -- 'echo $LB_HOST'`) or your local shell expands it first.
+- A job holds `--cpus` slots but nothing stops it using every core: pass `$LB_CPUS` to parallel tools (`make -j$LB_CPUS`, `cargo build -j $LB_CPUS`, `cargo test -j $LB_CPUS -- --test-threads=$LB_CPUS`, `pytest -n $LB_CPUS`) and ask for as many `--cpus` as it will use.
 - Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.

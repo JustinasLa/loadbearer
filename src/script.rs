@@ -38,6 +38,8 @@ pub struct JobLine<'a> {
     pub env: &'a [(String, String)],
     pub shard: u32,
     pub shards: u32,
+    /// Slots the job holds (`--cpus`), exported as `LB_CPUS`.
+    pub cpus: u32,
     pub repo: Option<&'a str>,
     pub rev: Option<&'a str>,
 }
@@ -216,7 +218,7 @@ lb_job() {
   set -m
   (
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
-    export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards"
+    export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus"
     eval "$lb_env"
     eval "$lb_cmd"
   ) </dev/null &
@@ -268,10 +270,11 @@ pub fn job_line(p: &JobLine) -> String {
     }
     let key = p.repo.map(repo_key).unwrap_or_default(); // path-safe by construction
     line(&format!(
-        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_cmd={}",
+        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_cmd={}",
         ansi_quote(p.job_id),
         p.shard,
         p.shards.max(1),
+        p.cpus.max(1),
         ansi_quote(&env),
         ansi_quote(p.repo.unwrap_or("")),
         ansi_quote(p.rev.unwrap_or("HEAD")),
@@ -494,15 +497,16 @@ mod tests {
             &b,
             &[job_line(&JobLine {
                 job_id: "t1",
-                command: "echo \"$LB_HOST $LB_JOB_ID $LB_SHARD/$LB_SHARDS $GREETING\"; pwd; read x && echo stdin-leak; touch made-here; exit 7",
+                command: "echo \"$LB_HOST $LB_JOB_ID $LB_SHARD/$LB_SHARDS cpus=$LB_CPUS $GREETING\"; pwd; read x && echo stdin-leak; touch made-here; exit 7",
                 env: &env,
                 shard: 2,
                 shards: 5,
+                cpus: 3,
                 ..Default::default()
             })],
         );
         assert!(
-            out.contains("h1 t1 2/5 it's \"quoted\" $HOME \u{e9}\nline2"),
+            out.contains("h1 t1 2/5 cpus=3 it's \"quoted\" $HOME \u{e9}\nline2"),
             "{out}"
         );
         assert!(out.contains(&format!("{b}/work/w1.1\n")), "{out}");
