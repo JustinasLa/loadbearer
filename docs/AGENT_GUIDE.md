@@ -48,6 +48,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ## Gotchas
 - Single-quote the command (`lb run -- 'echo $LB_HOST'`) or your local shell expands it first.
 - A job holds `--cpus` slots but nothing stops it using every core: pass `$LB_CPUS` to parallel tools (`make -j$LB_CPUS`, `cargo build -j $LB_CPUS`, `cargo test -j $LB_CPUS -- --test-threads=$LB_CPUS`, `pytest -n $LB_CPUS`) and ask for as many `--cpus` as it will use.
+- Jobs run at low CPU priority (nice 10; below-normal on Windows; unrelated to `--priority`, which orders the queue) so the machines stay usable; a busy machine gives them less CPU. Timing-sensitive benchmarks: ask the user to set `low_cpu_priority = false` for that host.
 - Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.

@@ -42,5 +42,6 @@ tags = ["laptop"]
 # colab = { port = 22001 }     # loopback port its reverse tunnel lands on
 # dedicated = true             # the default for colab hosts
 # respect_external_load = true # subtract CPU use that isn't ours
+# low_cpu_priority = true      # jobs run below normal priority (nice 10); false: normal
 # enabled = true
 # warm_sessions = 2           # idle worker shells kept open so jobs start at once (0: none)

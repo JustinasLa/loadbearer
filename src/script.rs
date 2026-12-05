@@ -28,6 +28,8 @@ pub struct WorkerScript<'a> {
     pub base_dir: &'a str,
     /// Unique, path-safe id: the worker's work dirs are `work/<wid>.<n>`.
     pub wid: &'a str,
+    /// Run each job's command at low CPU priority.
+    pub low_cpu_priority: bool,
 }
 
 /// One job for a worker.
@@ -102,6 +104,33 @@ pub fn repo_key(url: &str) -> String {
     )
 }
 
+/// Nice value for low-priority jobs. Git Bash maps 6..11 to the Windows
+/// below-normal priority class.
+pub const NICE: u32 = 10;
+
+/// Runs `$lb_cmd` inside the job's subshell (the process in the pidfile).
+///
+/// Linux lowers the subshell's own priority in place, so its pid, process
+/// group and `eval` stay as they are. Git Bash has no `renice`, so on Windows
+/// the subshell execs `nice bash -c`: the Cygwin pid stays the same and
+/// `/proc/<pid>/winpid` follows the exec, so cancel still finds the tree.
+/// Children inherit the priority either way (on Windows native ones too).
+fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
+    let eval = "eval \"$lb_cmd\"";
+    if !low_cpu_priority {
+        return eval.to_string();
+    }
+    match os {
+        Os::Linux => format!(
+            "renice -n {NICE} -p \"$BASHPID\" >/dev/null 2>&1\n    \
+             ionice -c 2 -n 7 -p \"$BASHPID\" >/dev/null 2>&1\n    {eval}"
+        ),
+        Os::Windows => format!(
+            "command -v nice >/dev/null 2>&1 && exec nice -n {NICE} \"$BASH\" -c \"$lb_cmd\"\n    {eval}"
+        ),
+    }
+}
+
 /// `lb_kill <pid>`: stop a job's whole process tree.
 fn kill_fn(os: Os) -> &'static str {
     match os {
@@ -152,6 +181,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
     s += LOCK_FN;
     s += "\n";
     s += &WORKER_BODY
+        .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(3 * POOL).to_string())
         .replace(
@@ -169,7 +199,9 @@ pub fn worker_script(p: &WorkerScript) -> String {
 ///
 /// The worker keeps a pool of empty work dirs (one `mkdir` per POOL jobs) and
 /// removes finished ones in batches (`lb_gc`), so a job itself costs one fork.
-/// `lb_job` returns the job's exit code; it never exits the worker.
+/// `lb_job` returns the job's exit code; it never exits the worker. A
+/// cancelled or timed-out job (the cancel flag is set) reports 143 on every
+/// OS: on Windows the killed process tree's own code is 0 or 1.
 const WORKER_BODY: &str = r#"lb_unlock() { [ -n "$lb_lockdir" ] && rmdir "$lb_lockdir" 2>/dev/null; lb_lockdir=; }
 lb_fail() { echo "loadbearer: $*"; lb_unlock; return @SETUP_FAILED@; }
 lb_mkpool() {
@@ -220,7 +252,7 @@ lb_job() {
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
     export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus"
     eval "$lb_env"
-    eval "$lb_cmd"
+    @EXEC@
   ) </dev/null &
   lb_pid=$!
   set +m
@@ -228,6 +260,7 @@ lb_job() {
   [ -e "$lb_cancel" ] && lb_kill "$lb_pid"
   wait "$lb_pid"
   lb_rc=$?
+  [ -e "$lb_cancel" ] && lb_rc=143
   : > "$lb_pidfile"
   kill -KILL -- "-$lb_pid" 2>/dev/null
   return "$lb_rc"
@@ -390,11 +423,16 @@ mod tests {
     /// Start a worker in `base`, feed it `lines`, close stdin and return
     /// everything it printed.
     fn run_worker(base: &str, lines: &[String]) -> String {
+        run_worker_with(Os::Linux, true, base, lines)
+    }
+
+    fn run_worker_with(os: Os, low_cpu_priority: bool, base: &str, lines: &[String]) -> String {
         let mut script = worker_script(&WorkerScript {
             host: "h1",
-            os: Os::Linux,
+            os,
             base_dir: base,
             wid: "w1",
+            low_cpu_priority,
         });
         assert!(script.starts_with("main() {\n"));
         assert!(script.is_ascii());
@@ -626,6 +664,101 @@ mod tests {
         assert!(out.contains("after"), "{out}");
         assert_eq!(exit_codes(&out), vec![143, 0]);
         assert_eq!(entries(&dir.path().join("work")), 0);
+    }
+
+    /// Prints the job's niceness, a child's, and whether the job process is
+    /// still the one in the pidfile (cancel kills that process group).
+    const PRIO_CMD: &str = "echo \"nice=$(nice) child=$(sh -c nice) io=$(ionice -p $BASHPID 2>&1)\"; \
+        p=$(cat \"$PIDFILE\"); [ \"$p\" = \"$BASHPID\" ] && echo same-pid; \
+        [ \"$(ps -o pgid= -p $BASHPID | tr -d ' ')\" = \"$p\" ] && echo own-group; exit 7";
+
+    fn prio_job(base: &str, id: &str, os: Os, low_cpu_priority: bool) -> String {
+        let env = vec![("PIDFILE".to_string(), format!("{base}/run/{id}.pid"))];
+        run_worker_with(
+            os,
+            low_cpu_priority,
+            base,
+            &[job_line(&JobLine {
+                env: &env,
+                ..job(id, PRIO_CMD)
+            })],
+        )
+    }
+
+    fn nice_of(out: &str, key: &str) -> i32 {
+        let v = out.split(&format!("{key}=")).nth(1).expect(out);
+        v.split_whitespace().next().unwrap().parse().expect(out)
+    }
+
+    #[test]
+    fn jobs_run_at_low_priority() {
+        let base_nice: i32 = String::from_utf8(Command::new("nice").output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let want = (NICE as i32).max(base_nice);
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        // Windows (Git Bash) execs `nice bash -c`; the same script runs here.
+        for os in [Os::Linux, Os::Windows] {
+            let out = prio_job(&b, "p1", os, true);
+            assert!(nice_of(&out, "nice") >= want, "{os:?} {out}");
+            assert!(nice_of(&out, "child") >= want, "{os:?} {out}");
+            assert!(
+                out.contains("same-pid") && out.contains("own-group"),
+                "{os:?} {out}"
+            );
+            assert_eq!(exit_codes(&out), vec![7], "{os:?} {out}");
+        }
+        let out = prio_job(&b, "p2", Os::Linux, true);
+        if Command::new("ionice").arg("-p").arg("1").output().is_ok() {
+            assert!(out.contains("io=best-effort: prio 7"), "{out}");
+        }
+        // Turned off, jobs keep the worker's priority.
+        for os in [Os::Linux, Os::Windows] {
+            let out = prio_job(&b, "p3", os, false);
+            assert_eq!(nice_of(&out, "nice"), base_nice, "{os:?} {out}");
+            assert!(
+                out.contains("same-pid") && out.contains("own-group"),
+                "{out}"
+            );
+            assert_eq!(exit_codes(&out), vec![7]);
+        }
+    }
+
+    #[test]
+    fn cancel_kills_low_priority_children() {
+        // The Windows-style exec path, cancelled with the Linux kill.
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let mut script = worker_script(&WorkerScript {
+            host: "h1",
+            os: Os::Windows,
+            base_dir: &b,
+            wid: "w1",
+            low_cpu_priority: true,
+        })
+        .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
+        // Exits 0 when killed, like a taskkilled tree on Windows can: the
+        // cancel still reports 143.
+        script += &job_line(&job(
+            "k1",
+            "trap 'exit 0' TERM; sleep 30 & sleep 30; echo survived",
+        ));
+        script += &job_line(&job("k2", "echo after"));
+        let b2 = b.clone();
+        let canceller = std::thread::spawn(move || {
+            assert!(!dir_wait(&format!("{b2}/run/k1.pid")).is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            run_bash(&cancel_script(Os::Linux, &b2, "k1", true))
+        });
+        let start = std::time::Instant::now();
+        let out = run_bash(&script);
+        assert!(canceller.join().unwrap().contains("lb-cancel signalled"));
+        assert!(start.elapsed().as_secs() < 15);
+        assert!(!out.contains("survived") && out.contains("after"), "{out}");
+        assert_eq!(exit_codes(&out), vec![143, 0]);
     }
 
     fn dir_wait(path: &str) -> String {
