@@ -7,6 +7,9 @@
 //!
 //! GPUs are whole units: a job that asks for N GPUs only goes to a host with
 //! N GPUs that are neither held by our jobs nor busy with other work.
+//!
+//! A dedicated host (a Colab runtime, which costs money while it runs) only
+//! takes jobs that name it or one of its own tags in `requires`.
 
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
@@ -24,6 +27,8 @@ pub struct HostView<'a> {
     pub gpus: u32,
     /// Of those, the ones free right now.
     pub gpus_free: u32,
+    /// Dedicated host: a job must require one of these tags.
+    pub opt_in: Option<&'a [String]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +53,9 @@ impl HostView<'_> {
 
     pub fn matches(&self, d: &Demand) -> bool {
         d.requires.iter().all(|t| self.tags.contains(t))
+            && self
+                .opt_in
+                .is_none_or(|o| d.requires.iter().any(|t| o.contains(t)))
     }
 
     /// Could this host ever run the job (ignoring current load and state)?
@@ -114,6 +122,7 @@ mod tests {
         used: u32,
         gpus: u32,
         gpus_free: u32,
+        opt_in: Option<Vec<String>>,
     }
 
     fn h(name: &'static str, slots: u32) -> H {
@@ -127,6 +136,7 @@ mod tests {
             used: 0,
             gpus: 0,
             gpus_free: 0,
+            opt_in: None,
         }
     }
 
@@ -142,6 +152,7 @@ mod tests {
                 tags: &x.tags,
                 gpus: x.gpus,
                 gpus_free: x.gpus_free,
+                opt_in: x.opt_in.as_deref(),
             })
             .collect()
     }
@@ -283,6 +294,44 @@ mod tests {
             ..Default::default()
         };
         assert!(!placeable(&views(&hs), &two), "no host has 2 GPUs");
+    }
+
+    #[test]
+    fn dedicated_hosts_only_take_jobs_that_ask_for_them() {
+        let mut hs = vec![h("pc", 1), h("colab", 8)];
+        hs[1].tags = vec!["linux".into(), "colab".into(), "gpu".into()];
+        hs[1].opt_in = Some(vec!["colab".into()]);
+        hs[1].gpus = 1;
+        hs[1].gpus_free = 1;
+        // Plain jobs fill pc and then wait rather than spend Colab credits.
+        assert_eq!(place(&mut hs, 1, &one()), vec![1, 0]);
+        assert!(pick(&views(&hs), &one()).is_none());
+        let gpu = Demand {
+            cpus: 1,
+            gpus: 1,
+            ..Default::default()
+        };
+        assert!(
+            !placeable(&views(&hs), &gpu),
+            "pc has no GPU, colab not asked for"
+        );
+        let req = vec!["colab".to_string()];
+        let d = Demand {
+            cpus: 1,
+            gpus: 1,
+            requires: &req,
+            ..Default::default()
+        };
+        assert_eq!(pick(&views(&hs), &d), Some(1));
+        let req = vec!["gpu".to_string()];
+        let d = Demand {
+            requires: &req,
+            ..one()
+        };
+        assert!(
+            !placeable(&views(&hs), &d),
+            "gpu is not one of its own tags"
+        );
     }
 
     #[test]

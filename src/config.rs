@@ -11,6 +11,10 @@ pub const WINDOWS_GIT_BASH: &str = r"C:\PROGRA~1\Git\bin\bash.exe -s";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
 /// Tag every host with a usable GPU gets.
 pub const GPU_TAG: &str = "gpu";
+/// Tag every Colab host gets.
+pub const COLAB_TAG: &str = "colab";
+/// The host key every Colab runtime's sshd uses, pinned in the colab dir.
+pub const COLAB_HOST_KEY_ALIAS: &str = "lb-colab";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,16 +67,97 @@ pub struct HostConfig {
     /// session. 0 opens one only when a job needs it.
     #[serde(default = "default_warm_sessions")]
     pub warm_sessions: u32,
+    /// Only take jobs that ask for this host by name or by one of its own
+    /// tags (`--requires colab`). Defaults to on for Colab hosts.
+    #[serde(default)]
+    pub dedicated: Option<bool>,
+    /// A Google Colab runtime that dials in over a reverse ssh tunnel (see
+    /// `lb colab setup`). Leave `ssh` out.
+    #[serde(default)]
+    pub colab: Option<ColabHost>,
+    /// Where `lb colab setup` keeps keys: set from the config.
+    #[serde(skip)]
+    pub colab_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColabHost {
+    /// Port on this machine's loopback where the runtime's tunnel lands.
+    pub port: u16,
+    /// Login on the runtime (root on Colab).
+    #[serde(default = "default_colab_user")]
+    pub user: String,
+}
+
+/// How to reach a remote host: ssh options, then the destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshDest {
+    pub opts: Vec<String>,
+    pub dest: String,
 }
 
 impl HostConfig {
     pub fn is_local(&self) -> bool {
-        self.ssh.is_none()
+        self.ssh_dest().is_none()
+    }
+
+    pub fn is_dedicated(&self) -> bool {
+        self.dedicated.unwrap_or(self.colab.is_some())
+    }
+
+    /// The ssh options and destination, or None for the local machine.
+    pub fn ssh_dest(&self) -> Option<SshDest> {
+        if let Some(c) = &self.colab {
+            let dir = self.colab_dir.display();
+            let opts = [
+                format!("Port={}", c.port),
+                format!("IdentityFile={dir}/{COLAB_DAEMON_KEY}"),
+                "IdentitiesOnly=yes".to_string(),
+                format!("HostKeyAlias={COLAB_HOST_KEY_ALIAS}"),
+                format!("UserKnownHostsFile={dir}/known_hosts"),
+                "StrictHostKeyChecking=yes".to_string(),
+            ];
+            return Some(SshDest {
+                opts: opts
+                    .into_iter()
+                    .flat_map(|o| ["-o".to_string(), o])
+                    .collect(),
+                dest: format!("{}@127.0.0.1", c.user),
+            });
+        }
+        self.ssh.as_ref().map(|a| SshDest {
+            opts: Vec::new(),
+            dest: a.clone(),
+        })
+    }
+
+    /// What `lb hosts` shows as the way in.
+    pub fn ssh_label(&self) -> Option<String> {
+        match &self.colab {
+            Some(c) => Some(format!("colab tunnel :{}", c.port)),
+            None => self.ssh.clone(),
+        }
+    }
+
+    /// Tags a job must name to run here when the host is dedicated: its
+    /// name and its own tags (not os or gpu).
+    pub fn opt_in_tags(&self) -> Vec<String> {
+        let mut t = vec![self.name.clone()];
+        t.extend(self.tags.iter().cloned());
+        if self.colab.is_some() && !t.iter().any(|x| x == COLAB_TAG) {
+            t.push(COLAB_TAG.to_string());
+        }
+        t
     }
 
     pub fn shell(&self) -> String {
         match (&self.shell, self.os) {
             (Some(s), _) => s.clone(),
+            // Jobs get the notebook's CUDA and PATH settings.
+            (None, _) if self.colab.is_some() => {
+                ". ~/.lbcolab/env.sh 2>/dev/null; exec bash -s".to_string()
+            }
             (None, Os::Linux) => "bash -s".to_string(),
             (None, Os::Windows) => WINDOWS_GIT_BASH.to_string(),
         }
@@ -93,6 +178,9 @@ impl HostConfig {
         let mut auto = vec![self.os.as_str().to_string(), self.name.clone()];
         if self.gpus.unwrap_or(0) > 0 {
             auto.push(GPU_TAG.to_string());
+        }
+        if self.colab.is_some() {
+            auto.push(COLAB_TAG.to_string());
         }
         for t in auto {
             if !tags.contains(&t) {
@@ -123,6 +211,9 @@ pub struct Config {
     pub max_retries: u32,
     #[serde(default)]
     pub state_dir: Option<String>,
+    /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
+    #[serde(default)]
+    pub colab_dir: Option<String>,
     #[serde(rename = "host", default)]
     pub hosts: Vec<HostConfig>,
 }
@@ -133,6 +224,12 @@ fn yes() -> bool {
 fn default_warm_sessions() -> u32 {
     2
 }
+fn default_colab_user() -> String {
+    "root".to_string()
+}
+
+/// Key the daemon logs in to Colab runtimes with, in the colab dir.
+pub const COLAB_DAEMON_KEY: &str = "daemon_key";
 
 fn default_os() -> Os {
     Os::Linux
@@ -191,15 +288,37 @@ pub fn is_safe_name(s: &str) -> bool {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config> {
-        let cfg: Config = toml::from_str(text).context("invalid config TOML")?;
+        Config::parse_at(text, &default_config_path())
+    }
+
+    /// Parse a config that lives at `path` (relative paths depend on it).
+    pub fn parse_at(text: &str, path: &Path) -> Result<Config> {
+        let mut cfg: Config = toml::from_str(text).context("invalid config TOML")?;
         cfg.validate()?;
+        let dir = cfg.colab_dir_for(path);
+        for h in &mut cfg.hosts {
+            h.colab_dir = dir.clone();
+        }
         Ok(cfg)
     }
 
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        Config::parse(&text).with_context(|| format!("in {}", path.display()))
+        Config::parse_at(&text, path).with_context(|| format!("in {}", path.display()))
+    }
+
+    /// Where Colab keys live for a config file at `path` (always absolute:
+    /// the path ends up in authorized_keys and ssh options).
+    pub fn colab_dir_for(&self, path: &Path) -> PathBuf {
+        let dir = match &self.colab_dir {
+            Some(d) => expand_tilde(d),
+            None => path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("colab"),
+        };
+        std::path::absolute(&dir).unwrap_or(dir)
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -239,6 +358,28 @@ impl Config {
                 && (s.is_empty() || s.starts_with('-') || s.contains(char::is_whitespace))
             {
                 bail!("host {}: ssh alias {:?} is not valid", h.name, s);
+            }
+            if let Some(c) = &h.colab {
+                if h.ssh.is_some() {
+                    bail!("host {}: a colab host has no `ssh`", h.name);
+                }
+                if h.os != Os::Linux {
+                    bail!("host {}: colab hosts run Linux", h.name);
+                }
+                if c.port < 1024 {
+                    bail!("host {}: colab port must be 1024 or above", h.name);
+                }
+                if !is_safe_name(&c.user) {
+                    bail!("host {}: colab user {:?} is not valid", h.name, c.user);
+                }
+                let dup = self
+                    .hosts
+                    .iter()
+                    .filter(|o| o.colab.as_ref().is_some_and(|oc| oc.port == c.port))
+                    .count();
+                if dup > 1 {
+                    bail!("colab port {} is used by two hosts", c.port);
+                }
             }
             if h.slots == Some(0) {
                 bail!("host {}: slots must be at least 1", h.name);
@@ -287,6 +428,39 @@ mod tests {
         assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);
         let g = Config::parse("[[host]]\nname='g'\ngpus=1\n").unwrap();
         assert!(g.hosts[0].all_tags().contains(&"gpu".to_string()));
+    }
+
+    #[test]
+    fn colab_hosts() {
+        let cfg = Config::parse_at(
+            "[[host]]\nname='colab'\ncolab={port=22001}\n",
+            Path::new("/cfg/lb/config.toml"),
+        )
+        .unwrap();
+        let h = &cfg.hosts[0];
+        assert!(!h.is_local() && h.is_dedicated());
+        assert!(h.all_tags().contains(&"colab".to_string()));
+        assert_eq!(h.opt_in_tags(), vec!["colab".to_string()]);
+        let d = h.ssh_dest().unwrap();
+        assert_eq!(d.dest, "root@127.0.0.1");
+        assert!(d.opts.contains(&"Port=22001".to_string()));
+        assert!(
+            d.opts
+                .contains(&"UserKnownHostsFile=/cfg/lb/colab/known_hosts".to_string())
+        );
+        assert!(d.opts.contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(h.shell().ends_with("exec bash -s"));
+        let plain = Config::parse("[[host]]\nname='pc'\nssh='justpc'\n").unwrap();
+        assert!(!plain.hosts[0].is_dedicated());
+        assert_eq!(plain.hosts[0].ssh_dest().unwrap().dest, "justpc");
+        for bad in [
+            "[[host]]\nname='c'\nssh='x'\ncolab={port=22001}\n",
+            "[[host]]\nname='c'\ncolab={port=22}\n",
+            "[[host]]\nname='c'\nos='windows'\ncolab={port=22001}\n",
+            "[[host]]\nname='a'\ncolab={port=22001}\n[[host]]\nname='b'\ncolab={port=22001}\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

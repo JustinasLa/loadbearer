@@ -137,6 +137,12 @@ impl HostStatus {
 pub struct HostInfo {
     pub name: String,
     pub ssh: Option<String>,
+    /// A Google Colab runtime that dials in when its notebook runs.
+    #[serde(default)]
+    pub colab: bool,
+    /// Non-empty on a dedicated host: a job must require one of these tags.
+    #[serde(default)]
+    pub opt_in: Vec<String>,
     pub os: String,
     pub status: HostStatus,
     /// false while drained.

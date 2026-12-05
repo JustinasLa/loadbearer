@@ -111,6 +111,8 @@ impl ApiErr {
 struct HostRt {
     cfg: HostConfig,
     tags: Vec<String>,
+    /// Dedicated hosts: the tags a job must require to run here.
+    opt_in: Option<Vec<String>>,
     status: HostStatus,
     enabled: bool,
     suspect: bool,
@@ -146,6 +148,7 @@ impl HostRt {
     fn new(cfg: HostConfig) -> HostRt {
         HostRt {
             tags: cfg.all_tags(),
+            opt_in: cfg.is_dedicated().then(|| cfg.opt_in_tags()),
             status: HostStatus::Unknown,
             enabled: cfg.enabled,
             suspect: false,
@@ -238,6 +241,7 @@ impl HostRt {
             tags: &self.tags,
             gpus: self.gpu_ids().len() as u32,
             gpus_free: self.free_gpus().len() as u32,
+            opt_in: self.opt_in.as_deref(),
         }
     }
 
@@ -287,7 +291,9 @@ impl HostRt {
         let view = self.view();
         HostInfo {
             name: self.cfg.name.clone(),
-            ssh: self.cfg.ssh.clone(),
+            ssh: self.cfg.ssh_label(),
+            colab: self.cfg.colab.is_some(),
+            opt_in: self.opt_in.clone().unwrap_or_default(),
             os: self.cfg.os.as_str().to_string(),
             status: self.status,
             enabled: self.enabled,
@@ -504,10 +510,15 @@ impl Daemon {
                         422,
                         "no_eligible_host",
                         format!(
-                            "no configured host has tags {:?}, at least {} slot(s) and {} GPU(s); see `lb hosts` for hosts and tags",
+                            "no configured host has tags {:?}, at least {} slot(s) and {} GPU(s); see `lb hosts` for hosts and tags{}",
                             spec.requires,
                             spec.cpus(),
-                            spec.gpus()
+                            spec.gpus(),
+                            if views.iter().any(|v| v.opt_in.is_some()) {
+                                " (dedicated hosts such as Colab only take jobs that --requires them)"
+                            } else {
+                                ""
+                            }
                         ),
                     ));
                 }
