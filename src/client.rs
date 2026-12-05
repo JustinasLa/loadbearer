@@ -8,7 +8,11 @@ use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long a client following a job keeps trying to reach a daemon that went
+/// away (a restart takes a few seconds) before it gives up.
+pub const RECONNECT_FOR: Duration = Duration::from_secs(60);
 
 /// Errors the CLI maps to fixed exit codes.
 #[derive(Debug)]
@@ -60,6 +64,7 @@ pub struct Client {
     base: String,
     token: Option<String>,
     http: reqwest::Client,
+    reconnect_for: Duration,
 }
 
 pub struct LogChunk {
@@ -86,7 +91,14 @@ impl Client {
             base: base.trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.is_empty()),
             http,
+            reconnect_for: RECONNECT_FOR,
         }
+    }
+
+    /// How long following requests retry while the daemon is unreachable.
+    pub fn with_reconnect(mut self, d: Duration) -> Client {
+        self.reconnect_for = d;
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -101,21 +113,59 @@ impl Client {
         r
     }
 
-    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let resp = rb.send().await.map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
-                ClientError::Unreachable {
-                    url: self.base.clone(),
-                    detail: root_cause(&e),
-                }
-            } else {
-                ClientError::Other(format!(
-                    "request to {} failed: {}",
-                    self.base,
-                    root_cause(&e)
-                ))
+    fn send_err(&self, e: reqwest::Error) -> ClientError {
+        if e.is_connect() || e.is_timeout() {
+            ClientError::Unreachable {
+                url: self.base.clone(),
+                detail: root_cause(&e),
             }
-        })?;
+        } else {
+            ClientError::Other(format!(
+                "request to {} failed: {}",
+                self.base,
+                root_cause(&e)
+            ))
+        }
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let resp = rb.send().await.map_err(|e| self.send_err(e))?;
+        self.check(resp).await
+    }
+
+    /// `send` for requests that only read (following a job): while the
+    /// daemon can't be reached, retry for `reconnect_for`, so a client rides
+    /// out a daemon restart.
+    async fn send_following(&self, rb: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+        let give_up = Instant::now() + self.reconnect_for;
+        let mut lost = false;
+        loop {
+            let attempt = rb.try_clone().expect("request bodies are not streams");
+            match attempt.send().await {
+                Ok(resp) => {
+                    if lost {
+                        eprintln!("lb: reconnected to the daemon");
+                    }
+                    return self.check(resp).await;
+                }
+                Err(e) if Instant::now() < give_up => {
+                    if !lost {
+                        lost = true;
+                        eprintln!(
+                            "lb: lost the daemon at {} ({}); it may be restarting, retrying for up to {}s",
+                            self.base,
+                            root_cause(&e),
+                            self.reconnect_for.as_secs()
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => return Err(self.send_err(e)),
+            }
+        }
+    }
+
+    async fn check(&self, resp: reqwest::Response) -> Result<reqwest::Response> {
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -129,10 +179,7 @@ impl Client {
     }
 
     async fn json<T: DeserializeOwned>(&self, rb: reqwest::RequestBuilder) -> Result<T> {
-        let resp = self.send(rb).await?;
-        resp.json::<T>()
-            .await
-            .map_err(|e| ClientError::Other(format!("bad response from daemon: {e}")))
+        parse(self.send(rb).await?).await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -157,8 +204,12 @@ impl Client {
     }
 
     /// Wait up to `wait_ms` for new output or the end of any of these jobs.
+    /// Rides out a daemon restart (see `RECONNECT_FOR`).
     pub async fn watch(&self, jobs: Vec<WatchItem>, wait_ms: u64) -> Result<WatchResponse> {
-        self.post("/watch", &WatchRequest { jobs, wait_ms }).await
+        let rb = self
+            .req(Method::POST, "/watch")
+            .json(&WatchRequest { jobs, wait_ms });
+        parse(self.send_following(rb).await?).await
     }
 
     pub async fn jobs(&self) -> Result<Vec<Job>> {
@@ -181,7 +232,7 @@ impl Client {
 
     /// The job's log from `offset`. With nothing new, the daemon waits up to
     /// `wait_ms` for output, for the job to end, or for its state to stop
-    /// being `state`.
+    /// being `state`. A waiting read rides out a daemon restart.
     pub async fn log_wait(
         &self,
         id: &str,
@@ -193,7 +244,12 @@ impl Client {
         if let Some(s) = state {
             path += &format!("&state={s}");
         }
-        let resp = self.send(self.req(Method::GET, &path)).await?;
+        let rb = self.req(Method::GET, &path);
+        let resp = if wait_ms > 0 {
+            self.send_following(rb).await?
+        } else {
+            self.send(rb).await?
+        };
         let header = |name: &str| {
             resp.headers()
                 .get(name)
@@ -230,17 +286,22 @@ impl Client {
             .await
     }
 
-    /// Wait until the job is finished.
+    /// Wait until the job is finished. Rides out a daemon restart.
     pub async fn wait(&self, id: &str) -> Result<Job> {
         loop {
-            let j: Job = self
-                .get(&format!("/jobs/{id}?wait_ms={MAX_WAIT_MS}"))
-                .await?;
+            let rb = self.req(Method::GET, &format!("/jobs/{id}?wait_ms={MAX_WAIT_MS}"));
+            let j: Job = parse(self.send_following(rb).await?).await?;
             if j.state.is_done() {
                 return Ok(j);
             }
         }
     }
+}
+
+async fn parse<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    resp.json::<T>()
+        .await
+        .map_err(|e| ClientError::Other(format!("bad response from daemon: {e}")))
 }
 
 fn root_cause(e: &dyn std::error::Error) -> String {
