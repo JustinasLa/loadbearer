@@ -13,6 +13,7 @@ probe_interval_secs = 10
 # state_dir = "~/.local/state/loadbearer"   # logs, job history, ssh sockets
 # max_log_mb = 100            # largest log one job may write; keeps its first and last output
 # min_free_disk_mb = 1024      # hosts with less free disk get no new jobs
+# prune_mirrors_days = 14      # delete --repo mirrors no job has used for this long (0: never)
 
 # This box: always on, runs the daemon. No ssh, jobs run locally.
 [[host]]

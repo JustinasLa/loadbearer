@@ -1173,6 +1173,7 @@ impl Daemon {
             wid: &format!("w{:x}-{wid}", now_ms()),
             low_cpu_priority: cfg.low_cpu_priority,
             cache_max_kb: cfg.cache_max_kb(),
+            prune_mirrors_days: self.cfg.prune_mirrors_days,
         });
         let spawn = |launch: Launch| {
             Session::spawn(transport::command(
