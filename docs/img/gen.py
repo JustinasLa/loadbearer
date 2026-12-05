@@ -82,120 +82,163 @@ def pill_label(cx, cy, text, active=True):
 
 
 # ---------------------------------------------------------------- hero (the map)
+RED = "#ef4444"
+CYCLE = 12.0
+T_OFF, T_BACK = 4.6, 11.7  # pc drops off, and comes back for the next loop
+T_MOVE = 5.2  # its jobs restart on the other machines
+T_DONE = 10.0
+
+
+class Anim:
+    """Collects one @keyframes rule per animated element; times are seconds into the loop."""
+
+    def __init__(self):
+        self.rules = []
+
+    def add(self, prop, points):
+        name = f"a{len(self.rules)}"
+        steps = " ".join(f"{t / CYCLE * 100:.2f}%{{{prop}:{v}}}" for t, v in points)
+        self.rules.append(f"@keyframes {name}{{{steps}}}")
+        return f'style="animation:{name} {CYCLE:g}s linear infinite"'
+
+    def job(self, start, end, kill=False):
+        if kill:  # the machine dropped off: the job dies and the core goes idle
+            pts = [(0, IDLE), (start, IDLE), (start + .25, GREEN), (T_OFF, GREEN), (T_OFF + .15, RED), (T_OFF + .7, IDLE), (CYCLE, IDLE)]
+        else:
+            pts = [(0, IDLE), (start, IDLE), (start + .25, GREEN), (end, GREEN), (end + .3, IDLE), (CYCLE, IDLE)]
+        return self.add("fill", pts)
+
+    def window(self, t0, t1, inside=1, outside=0, prop="opacity"):
+        return self.add(prop, [(0, outside), (t0, outside), (t0 + .2, inside), (t1, inside), (t1 + .2, outside), (CYCLE, outside)])
+
+
 def hero():
-    W, H = 1200, 540
-    CYCLE = 8
-    top, bottom = 58, 478  # canvas band between header and footer
-    out = head(W, H, "One command split across a Linux server, a Windows PC and a Windows laptop by how much free CPU each has")
-    out.append(f"""<style>
-@keyframes job{{0%{{fill:{IDLE}}}6%{{fill:{GREEN}}}42%{{fill:{GREEN}}}50%{{fill:{IDLE}}}100%{{fill:{IDLE}}}}}
-@keyframes done{{0%,72%{{opacity:0}}78%,96%{{opacity:1}}100%{{opacity:0}}}}
-@keyframes flow{{to{{stroke-dashoffset:-32}}}}
-@keyframes busy{{0%,100%{{opacity:.7}}50%{{opacity:1}}}}
-.j{{fill:{IDLE};animation:job {CYCLE}s linear infinite}}
-.done{{opacity:0;animation:done {CYCLE}s linear infinite}}
-.flow{{stroke-dasharray:6 26;animation:flow .9s linear infinite}}
-.ext{{animation:busy 2.4s ease-in-out infinite}}
-</style>""")
-    out.append(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="14" fill="{PANEL}" stroke="{PANEL_EDGE}"/>')
-    # header: command in a search-style field
-    out.append(f'<rect x="16" y="13" width="380" height="32" rx="8" fill="{FIELD}" stroke="{NODE_EDGE}"/>')
-    out.append(icon("terminal", 26, 20, 17, MUTED))
-    out.append(f'<text x="52" y="34" class="m" font-size="13.5" fill="{BODY}">lb shard -n 24 -- ./simulate</text>')
-    out.append(f'<circle cx="{W - 130}" cy="29" r="4" fill="{GREEN}"/>'
-               f'<text x="{W - 118}" y="33.5" class="s" font-size="13" fill="{MUTED}">3 machines online</text>')
-    out.append(f'<line x1="1" y1="{top}" x2="{W - 1}" y2="{top}" stroke="{RULE}"/>')
-    # dotted canvas
-    out.append(f'<rect x="1" y="{top + 1}" width="{W - 2}" height="{bottom - top - 2}" fill="url(#dots)"/>')
-
-    # column labels
+    W, H = 1200, 520
+    top, bottom = 58, 462  # canvas band between header and footer
+    a = Anim()
+    body = []
+    body.append(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="14" fill="{PANEL}" stroke="{PANEL_EDGE}"/>')
+    # header: the command in a search-style field
+    body.append(f'<rect x="16" y="13" width="380" height="32" rx="8" fill="{FIELD}" stroke="{NODE_EDGE}"/>')
+    body.append(icon("terminal", 26, 20, 17, MUTED))
+    body.append(f'<text x="52" y="34" class="m" font-size="13.5" fill="{BODY}">lb shard -n 24 -- ./simulate</text>')
+    body.append(f'<line x1="1" y1="{top}" x2="{W - 1}" y2="{top}" stroke="{RULE}"/>')
+    body.append(f'<rect x="1" y="{top + 1}" width="{W - 2}" height="{bottom - top - 2}" fill="url(#dots)"/>')
     for x, label in [(70, "You"), (410, "Scheduler"), (790, "Machines")]:
-        out.append(f'<text x="{x}" y="{top + 34}" class="s" font-size="13" fill="{MUTED}">{label}</text>')
+        body.append(f'<text x="{x}" y="{top + 34}" class="s" font-size="13" fill="{MUTED}">{label}</text>')
 
-    mid = 278
+    mid = 262
     # you
     ux, uw, uh = 60, 210, 52
-    out.append(f'<rect x="{ux}" y="{mid - uh / 2}" width="{uw}" height="{uh}" rx="26" fill="{NODE}" stroke="{NODE_EDGE_HI}"/>')
-    out.append(icon("terminal", ux + 18, mid - 10, 20, BODY))
-    out.append(f'<text x="{ux + 48}" y="{mid + 5.5}" class="s" font-size="15" font-weight="700" fill="{TEXT}">Your terminal</text>')
-    out.append(f'<g class="done"><text x="{ux + uw / 2}" y="{mid + 52}" class="s" font-size="13" font-weight="600" fill="{GREEN}" text-anchor="middle">✓ 24/24 succeeded</text>'
-               f'<text x="{ux + uw / 2}" y="{mid + 72}" class="s" font-size="12" fill="{MUTED}" text-anchor="middle">output streamed back to you</text></g>')
-
+    body.append(f'<rect x="{ux}" y="{mid - uh / 2}" width="{uw}" height="{uh}" rx="26" fill="{NODE}" stroke="{NODE_EDGE_HI}"/>')
+    body.append(icon("terminal", ux + 18, mid - 10, 20, BODY))
+    body.append(f'<text x="{ux + 48}" y="{mid + 5.5}" class="s" font-size="15" font-weight="700" fill="{TEXT}">Your terminal</text>')
+    body.append(f'<text {a.window(T_DONE, CYCLE - .4)} opacity="0" x="{ux + uw / 2}" y="{mid + 52}" class="s" font-size="13" font-weight="600" fill="{GREEN}" text-anchor="middle">✓ 24/24 succeeded</text>')
     # scheduler
     sx, sw = 400, 210
-    out.append(f'<rect x="{sx}" y="{mid - uh / 2}" width="{sw}" height="{uh}" rx="26" fill="{NODE}" stroke="{NODE_EDGE_HI}"/>')
-    out.append(icon("network", sx + 18, mid - 10, 20, BODY))
-    out.append(f'<text x="{sx + 48}" y="{mid + 5.5}" class="s" font-size="15" font-weight="700" fill="{TEXT}">loadbearer</text>')
-    out.append(f'<text x="{sx + sw / 2}" y="{mid + 52}" class="s" font-size="12" fill="{MUTED}" text-anchor="middle">checks every machine every 10 s</text>')
-    out.append(f'<text x="{sx + sw / 2}" y="{mid + 70}" class="s" font-size="12" fill="{MUTED}" text-anchor="middle">and sends work where there\'s room</text>')
+    body.append(f'<rect x="{sx}" y="{mid - uh / 2}" width="{sw}" height="{uh}" rx="26" fill="{NODE}" stroke="{NODE_EDGE_HI}"/>')
+    body.append(icon("network", sx + 18, mid - 10, 20, BODY))
+    body.append(f'<text x="{sx + 48}" y="{mid + 5.5}" class="s" font-size="15" font-weight="700" fill="{TEXT}">loadbearer</text>')
+    body.append(f'<text x="{sx + sw / 2}" y="{mid + 52}" class="s" font-size="12.5" fill="{MUTED}" text-anchor="middle">sends work where there\'s room</text>')
 
-    # machines
+    # machines: name, icon, kind, cores, jobs, busy elsewhere, kept free, cores taken over from pc
     mx, mw, mh = 790, 380, 96
-    machines = [  # name, icon, subtitle, cores, jobs, busy elsewhere, kept free
-        ("contabo", "server", "Linux server", 8, 4, 0, 1),
-        ("pc", "monitor", "Windows PC", 16, 10, 0, 0),
-        ("laptop", "laptop", "Windows laptop", 22, 10, 3, 0),
+    machines = [
+        ("contabo", "server", "Linux server", 8, 4, 0, 1, 3),
+        ("pc", "monitor", "Windows PC", 16, 10, 0, 0, 0),
+        ("laptop", "laptop", "Windows laptop", 22, 10, 3, 0, 7),
     ]
-    ys = [top + 52, top + 172, top + 292]
+    ys = [top + 50, top + 156, top + 262]
 
     # stagger job starts across machines in proportion, like the real run
-    total = sum(m[4] for m in machines)
-    seen = [0, 0, 0]
-    delays = [[], [], []]
-    for k in range(total):
-        i = min((i for i in range(3) if seen[i] < machines[i][4]), key=lambda i: (seen[i] + 1) / machines[i][4])
-        seen[i] += 1
-        delays[i].append(0.35 + k * 0.1)
+    def interleave(counts, t0, step):
+        seen, out = [0] * len(counts), [[] for _ in counts]
+        for k in range(sum(counts)):
+            i = min((i for i in range(len(counts)) if seen[i] < counts[i]), key=lambda i: (seen[i] + 1) / counts[i])
+            seen[i] += 1
+            out[i].append(t0 + k * step)
+        return out
 
-    edges = [(f"M{ux + uw} {mid} L{sx} {mid}", f"{total} jobs", (ux + uw + sx) / 2, mid)]
-    nodes = []
-    for i, ((name, ic, sub, cores, jobs, ext, res), y) in enumerate(zip(machines, ys)):
+    starts = interleave([m[4] for m in machines], 0.35, 0.1)
+    moved = interleave([m[7] or 0 for m in machines if m[7]], T_MOVE, 0.12)
+    moved = [moved[0], [], moved[1]]
+
+    off = lambda inside, outside=None, prop="opacity": a.window(T_OFF, T_BACK, inside, 1 - inside if outside is None else outside, prop)
+    edges, labels, nodes = [], [], []
+    edges.append(f'<path d="M{ux + uw} {mid} L{sx} {mid}" fill="none" stroke="{GREEN}" stroke-width="2"/>'
+                 f'<path class="flow" d="M{ux + uw} {mid} L{sx} {mid}" fill="none" stroke="#7af0c4" stroke-width="2.5" stroke-linecap="round"/>')
+    labels.append(pill_label((ux + uw + sx) / 2, mid, "24 jobs"))
+    for i, ((name, ic, kind, cores, jobs, ext, res, extra), y) in enumerate(zip(machines, ys)):
         cy = y + mh / 2
-        edges.append((f"M{sx + sw} {mid} C {sx + sw + 60} {mid}, {mx - 140} {cy}, {mx - 80} {cy} L{mx} {cy}",
-                      f"{jobs} jobs", mx - 62, cy))
+        p = f"M{sx + sw} {mid} C {sx + sw + 60} {mid}, {mx - 140} {cy}, {mx - 80} {cy} L{mx} {cy}"
+        live = f'<path d="{p}" fill="none" stroke="{GREEN}" stroke-width="2"/><path class="flow" d="{p}" fill="none" stroke="#7af0c4" stroke-width="2.5" stroke-linecap="round"/>'
+        lx = mx - 62
+        if name == "pc":
+            edges.append(f'<g {off(0)}>{live}</g>')
+            edges.append(f'<path {off(1)} opacity="0" d="{p}" fill="none" stroke="{LINE}" stroke-width="1.5" stroke-dasharray="5 5"/>')
+            labels.append(f'<g {off(0)}>{pill_label(lx, cy, f"{jobs} jobs")}</g>')
+            labels.append(f'<g {off(1)} opacity="0">{pill_label(lx, cy, "offline", active=False)}</g>')
+        else:
+            edges.append(live)
+            labels.append(f'<g {a.window(T_MOVE, T_BACK, 0, 1)}>{pill_label(lx, cy, f"{jobs} jobs")}</g>')
+            labels.append(f'<g {a.window(T_MOVE, T_BACK)} opacity="0">{pill_label(lx, cy, f"{jobs + extra} jobs")}</g>')
+
         n = [f'<rect x="{mx}" y="{y}" width="{mw}" height="{mh}" rx="12" fill="{NODE}" stroke="{NODE_EDGE}"/>']
-        n.append(tile(mx + 16, y + 18, ic, GREEN))
+        n.append(tile(mx + 16, y + 18, ic))
+        dot = f'<circle cx="{mx + 46}" cy="{y + 48}" r="4.5" fill="{GREEN}" stroke="{NODE}" stroke-width="2"'
+        n.append(dot + (f' {off(ORANGE, GREEN, "fill")}/>' if name == "pc" else "/>"))
         n.append(f'<text x="{mx + 62}" y="{y + 32}" class="s" font-size="15" font-weight="700" fill="{TEXT}">{name}</text>')
-        n.append(f'<text x="{mx + 62}" y="{y + 51}" class="s" font-size="12.5" fill="{MUTED}">{sub}</text>')
-        n.append(f'<text x="{mx + 62}" y="{y + 76}" class="s" font-size="12.5" fill="{DIM}">'
-                 f'{cores} cores · {"1 kept free" if res else (f"{ext} busy elsewhere" if ext else "idle before the run")}</text>')
+        n.append(f'<text x="{mx + 62}" y="{y + 51}" class="s" font-size="12.5" fill="{MUTED}">{kind}</text>')
+        note = f"{cores} cores" + (" · 1 kept free" if res else f" · {ext} busy elsewhere" if ext else "")
+        if name == "pc":
+            n.append(f'<text {off(0)} x="{mx + 62}" y="{y + 76}" class="s" font-size="12.5" fill="{DIM}">{note}</text>')
+            n.append(f'<text {off(1)} opacity="0" x="{mx + 62}" y="{y + 76}" class="s" font-size="12.5" font-weight="600" fill="{ORANGE}">offline · jobs moved</text>')
+        else:
+            n.append(f'<text x="{mx + 62}" y="{y + 76}" class="s" font-size="12.5" fill="{DIM}">{note}</text>')
         cols, cell, gap = 11, 12, 4
-        gw = cols * (cell + gap) - gap
-        gx = mx + mw - 18 - gw
+        gx = mx + mw - 18 - (cols * (cell + gap) - gap)
         rows = (cores + cols - 1) // cols
         gy = cy - (rows * (cell + gap) - gap) / 2
-        d = iter(delays[i])
+        first = iter(starts[i])
+        later = iter(enumerate(moved[i]))
         for c in range(cores):
-            x = gx + (c % cols) * (cell + gap)
-            yy = gy + (c // cols) * (cell + gap)
+            x, yy = gx + (c % cols) * (cell + gap), gy + (c // cols) * (cell + gap)
+            r = f'x="{x}" y="{yy}" width="{cell}" height="{cell}" rx="3"'
             if c < ext:
-                n.append(f'<rect class="ext" x="{x}" y="{yy}" width="{cell}" height="{cell}" rx="3" fill="{ORANGE}"/>')
+                n.append(f'<rect class="ext" {r} fill="{ORANGE}"/>')
             elif c < ext + jobs:
-                n.append(f'<rect class="j" style="animation-delay:{next(d):.2f}s" x="{x}" y="{yy}" width="{cell}" height="{cell}" rx="3"/>')
+                t = next(first)
+                n.append(f'<rect {a.job(t, t + 6.0, kill=name == "pc")} {r} fill="{IDLE}"/>')
+            elif c < ext + jobs + extra:
+                j, t = next(later)
+                n.append(f'<rect {a.job(t, 9.0 + j * 0.08)} {r} fill="{IDLE}"/>')
             elif c >= cores - res:
-                n.append(f'<rect x="{x}" y="{yy}" width="{cell}" height="{cell}" rx="3" fill="url(#hatch)"/>')
+                n.append(f'<rect {r} fill="url(#hatch)"/>')
             else:
-                n.append(f'<rect x="{x}" y="{yy}" width="{cell}" height="{cell}" rx="3" fill="{IDLE}"/>')
-        nodes.append("".join(n))
+                n.append(f'<rect {r} fill="{IDLE}"/>')
+        group = "".join(n)
+        nodes.append(f'<g {off(.5, 1)}>{group}</g>' if name == "pc" else group)
 
-    for p, *_ in edges:
-        out.append(f'<path d="{p}" fill="none" stroke="{GREEN}" stroke-width="2"/>')
-        out.append(f'<path class="flow" d="{p}" fill="none" stroke="#7af0c4" stroke-width="2.5" stroke-linecap="round"/>')
-    for _, label, lx, ly in edges:
-        out.append(pill_label(lx, ly, label))
-    out.extend(nodes)
+    body += edges + labels + nodes
 
     # footer legend
-    out.append(f'<line x1="1" y1="{bottom}" x2="{W - 1}" y2="{bottom}" stroke="{RULE}"/>')
-    fy = bottom + 35
-    out.append(f'<line x1="18" y1="{fy - 4}" x2="36" y2="{fy - 4}" stroke="{GREEN}" stroke-width="2"/>'
-               f'<text x="42" y="{fy}" class="s" font-size="12" fill="{MUTED}">Jobs sent</text>')
-    x = 130
-    for fill, label, wdt in [(GREEN, "Your jobs", 100), (ORANGE, "Busy with other work", 170), ("url(#hatch)", "Kept free", 100), (IDLE, "Idle", 60)]:
-        out.append(f'<rect x="{x}" y="{fy - 10}" width="11" height="11" rx="3" fill="{fill}"/>'
-                   f'<text x="{x + 17}" y="{fy}" class="s" font-size="12" fill="{MUTED}">{label}</text>')
+    body.append(f'<line x1="1" y1="{bottom}" x2="{W - 1}" y2="{bottom}" stroke="{RULE}"/>')
+    fy = bottom + 34
+    body.append(f'<line x1="18" y1="{fy - 4}" x2="36" y2="{fy - 4}" stroke="{GREEN}" stroke-width="2"/>'
+                f'<text x="42" y="{fy}" class="s" font-size="12" fill="{MUTED}">Jobs sent</text>'
+                f'<line x1="122" y1="{fy - 4}" x2="140" y2="{fy - 4}" stroke="{LINE}" stroke-width="1.5" stroke-dasharray="4 3"/>'
+                f'<text x="146" y="{fy}" class="s" font-size="12" fill="{MUTED}">Offline</text>')
+    x = 225
+    for fill, label, wdt in [(GREEN, "Your jobs", 100), (ORANGE, "Busy with other work", 170), ("url(#hatch)", "Kept free", 100)]:
+        body.append(f'<rect x="{x}" y="{fy - 10}" width="11" height="11" rx="3" fill="{fill}"/>'
+                    f'<text x="{x + 17}" y="{fy}" class="s" font-size="12" fill="{MUTED}">{label}</text>')
         x += wdt
-    out.append(f'<text x="{W - 18}" y="{fy}" class="s" font-size="14" font-weight="700" fill="{TEXT}" text-anchor="end">3 machines · 42 free cores</text>')
+
+    out = head(W, H, "24 jobs split across three machines; the PC goes offline and its jobs move to the other two")
+    out.append("<style>@keyframes flow{to{stroke-dashoffset:-32}}@keyframes busy{0%,100%{opacity:.7}50%{opacity:1}}"
+               ".flow{stroke-dasharray:6 26;animation:flow .9s linear infinite}.ext{animation:busy 2.4s ease-in-out infinite}"
+               + "".join(a.rules) + "</style>")
+    out += body
     out.append("</svg>")
     return "\n".join(out)
 

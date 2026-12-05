@@ -2,6 +2,22 @@
 
 The technical details behind the [README](../README.md): how scheduling and execution work, every config key, the CLI, the HTTP API, security and limits.
 
+## Install
+
+```sh
+cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
+sudo ln -sf ~/.local/bin/lb /usr/local/bin/lb        # so non-login shells (and agents) find it
+mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/config.toml   # edit hosts
+cp deploy/loadbearer.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now loadbearer
+lb doctor                                           # checks everything, prints fixes
+lb hosts                                            # all machines online?
+lb each -- 'uname -a'                               # once on every machine
+lb run -- 'cargo test'                              # one job; exits with its exit code
+```
+
+AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` installs a skill and instructions for Claude Code, Codex and Antigravity (see [Agents](#agents)).
+
 ## Internals
 
 - **Daemon** (`lb serve`) runs on an always-on machine. It probes every host every `probe_interval_secs` (10 s) with a timeout: core count, busy cores and free memory (Linux: `nproc`, a 1 s `/proc/stat` sample, `/proc/loadavg`, `MemAvailable`; Windows Git Bash: `nproc` plus PowerShell `Win32_Processor.LoadPercentage` and `Win32_OperatingSystem.FreePhysicalMemory`). A host that fails `offline_after` probes in a row goes offline and comes back on the next good probe.
