@@ -15,6 +15,10 @@ pub const GPU_TAG: &str = "gpu";
 pub const COLAB_TAG: &str = "colab";
 /// The host key every Colab runtime's sshd uses, pinned in the colab dir.
 pub const COLAB_HOST_KEY_ALIAS: &str = "lb-colab";
+/// Commands the probe looks for when the config has no `tools` key.
+pub const DEFAULT_TOOLS: &[&str] = &["cargo", "go", "python3", "node", "docker", "blender"];
+/// Tags lb sets itself, so a tool can't be called this.
+const RESERVED_TAGS: &[&str] = &["linux", "windows", GPU_TAG, COLAB_TAG];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -239,6 +243,10 @@ pub struct Config {
     /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
     #[serde(default)]
     pub colab_dir: Option<String>,
+    /// Commands the probe looks for on each host's job PATH; each one found
+    /// becomes a tag on that host. Defaults to [`DEFAULT_TOOLS`].
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
     #[serde(rename = "host", default)]
     pub hosts: Vec<HostConfig>,
 }
@@ -365,6 +373,24 @@ impl Config {
         }
     }
 
+    /// Names a tool can't have: tags lb sets itself, and host names.
+    fn reserved_tag(&self, t: &str) -> bool {
+        RESERVED_TAGS.contains(&t) || self.hosts.iter().any(|h| h.name == t)
+    }
+
+    /// The commands the probe looks for. A default tool that clashes with a
+    /// host name is left out (an explicit one is a config error).
+    pub fn probe_tools(&self) -> Vec<String> {
+        match &self.tools {
+            Some(t) => t.clone(),
+            None => DEFAULT_TOOLS
+                .iter()
+                .filter(|t| !self.reserved_tag(t))
+                .map(|t| t.to_string())
+                .collect(),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.listen.ip().is_loopback() && self.token.as_deref().unwrap_or("").is_empty() {
             bail!(
@@ -374,6 +400,16 @@ impl Config {
         }
         if self.probe_interval_secs == 0 {
             bail!("probe_interval_secs must be at least 1");
+        }
+        for t in self.tools.iter().flatten() {
+            if !is_safe_name(t) {
+                bail!("tool {t:?} must use only [A-Za-z0-9_.-]");
+            }
+            if self.reserved_tag(t) {
+                bail!(
+                    "tool {t:?} clashes with a tag lb sets itself (an OS, gpu, colab or a host name); remove it from `tools`"
+                );
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for h in &self.hosts {
@@ -528,6 +564,30 @@ mod tests {
         assert!(Config::parse("[[host]]\nname='a'\nbogus=1\n").is_err());
         assert!(Config::parse("[[host]]\nname='a'\ntags=['x;y']\n").is_err());
         assert!(Config::parse("[[host]]\nname='a'\ncache_max_gb=-1\n").is_err());
+    }
+
+    #[test]
+    fn tools() {
+        let d = Config::parse("[[host]]\nname='a'\n").unwrap();
+        assert_eq!(d.probe_tools(), DEFAULT_TOOLS);
+        let none = Config::parse("tools = []\n").unwrap();
+        assert!(none.probe_tools().is_empty());
+        let own = Config::parse("tools = ['cargo', 'ffmpeg']\n").unwrap();
+        assert_eq!(own.probe_tools(), ["cargo", "ffmpeg"]);
+        // A default tool named like a host is left out; an explicit one fails.
+        let clash = Config::parse("[[host]]\nname='docker'\n").unwrap();
+        assert!(!clash.probe_tools().contains(&"docker".to_string()));
+        assert!(clash.probe_tools().contains(&"cargo".to_string()));
+        for bad in [
+            "tools = ['docker']\n[[host]]\nname='docker'\n",
+            "tools = ['linux']\n",
+            "tools = ['gpu']\n",
+            "tools = ['colab']\n",
+            "tools = ['a;b']\n",
+            "tools = ['']\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

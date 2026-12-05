@@ -3,7 +3,7 @@
 //! The probe is plain `key value` lines so CRLF output from PowerShell on
 //! Windows only needs trimming.
 
-use crate::config::Os;
+use crate::config::{Os, is_safe_name};
 use crate::script::sh_path;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,9 @@ pub struct ProbeResult {
     pub disk_free_mb: Option<u64>,
     #[serde(default)]
     pub disk_total_mb: Option<u64>,
+    /// The configured tools found on the job shell's PATH.
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50,6 +53,14 @@ while [ ! -d "$lb_d" ] && [ "$lb_d" != / ] && [ "$lb_d" != . ]; do lb_d=$(dirnam
 df -k --output=avail,size "$lb_d" 2>/dev/null | { read -r _; read -r a t && echo "disk_kb $a $t"; }
 "#;
 
+/// Prints `tool <name>` for each tool on PATH. `hash` looks it up without a
+/// fork (forks are slow in Git Bash). On Windows, `python3` can be the
+/// Microsoft Store's stand-in that only says "Python was not found": skip it.
+const TOOL_PROBE: &str = r#"for t in @TOOLS@; do hash "$t" 2>/dev/null || continue
+case "${BASH_CMDS[$t]}" in */WindowsApps/*) case "$(readlink "${BASH_CMDS[$t]}" 2>/dev/null)" in *AppInstallerPythonRedirector*) continue;; esac;; esac
+echo "tool $t"; done
+"#;
+
 const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -sr)"
@@ -61,7 +72,7 @@ sleep 1
 read -r _ a b c d e f g h _ < /proc/stat
 t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
 echo "cpustat $((t2-t1)) $((i2-i1))"
-@GPU@@DISK@echo "lbprobe end"
+@GPU@@DISK@@TOOLPROBE@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
@@ -70,19 +81,32 @@ const WINDOWS_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -s)"
 powershell.exe -NoProfile -NonInteractive -Command '$p = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "loadpct $p"; "memfree_kb " + (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory'
-@GPU@@DISK@echo "lbprobe end"
+@GPU@@DISK@@TOOLPROBE@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
 
-/// The probe for a host whose working root is `base_dir`.
-pub fn probe_script(os: Os, base_dir: &str) -> String {
+/// The probe for a host whose working root is `base_dir`, looking for
+/// `tools` on PATH. Tools are safe names (the config checks), so they go
+/// into the script as they are.
+pub fn probe_script(os: Os, base_dir: &str, tools: &[String]) -> String {
     let s = match os {
         Os::Linux => LINUX_PROBE,
         Os::Windows => WINDOWS_PROBE,
     };
+    let names: Vec<&str> = tools
+        .iter()
+        .map(String::as_str)
+        .filter(|t| is_safe_name(t))
+        .collect();
+    let tool_probe = if names.is_empty() {
+        String::new()
+    } else {
+        TOOL_PROBE.replace("@TOOLS@", &names.join(" "))
+    };
     s.replace("@GPU@", GPU_PROBE)
         .replace("@DISK@", &DISK_PROBE.replace("@BASE@", &sh_path(base_dir)))
+        .replace("@TOOLPROBE@", &tool_probe)
 }
 
 /// `0, NVIDIA GeForce RTX 2070 SUPER, 8192, 1234, 5` (util may be `[N/A]`).
@@ -110,6 +134,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut uname = String::new();
     let mut gpus = Vec::new();
     let mut disk = None;
+    let mut tools: Vec<String> = Vec::new();
     let mut complete = false;
     for line in output.lines() {
         let line = line.trim();
@@ -124,6 +149,9 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
             "memfree_kb" => mem_kb = val.parse().unwrap_or(0),
             "uname" => uname = val.to_string(),
             "gpu" => gpus.extend(parse_gpu(val)),
+            "tool" if is_safe_name(val) && !tools.iter().any(|t| t == val) => {
+                tools.push(val.to_string())
+            }
             "disk_kb" => {
                 let mut it = val.split_whitespace().map(|x| x.parse::<u64>());
                 if let (Some(Ok(free)), Some(Ok(total))) = (it.next(), it.next())
@@ -170,6 +198,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         gpus,
         disk_free_mb: disk.map(|d| d.0),
         disk_total_mb: disk.map(|d| d.1),
+        tools,
     })
 }
 
@@ -256,7 +285,7 @@ mod tests {
             .arg("-c")
             .arg(format!(
                 "PATH=/nonexistent:/usr/bin:/bin; {}",
-                probe_script(Os::Linux, "/nonexistent/lb")
+                probe_script(Os::Linux, "/nonexistent/lb", &[])
             ))
             .output()
             .unwrap();
@@ -297,9 +326,67 @@ mod tests {
     }
 
     #[test]
+    fn parses_tools() {
+        let out = "cores 4\ntool cargo\r\ntool node\ntool cargo\ntool a;b\ntool \nlbprobe end\n";
+        assert_eq!(parse_probe(out).unwrap().tools, ["cargo", "node"]);
+        assert!(
+            parse_probe("cores 2\nlbprobe end\n")
+                .unwrap()
+                .tools
+                .is_empty()
+        );
+    }
+
+    /// Run the Linux probe with `PATH` set to `path` and these tools.
+    fn run_linux_probe(path: &str, tools: &[&str]) -> ProbeResult {
+        let tools: Vec<String> = tools.iter().map(|t| t.to_string()).collect();
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "PATH={path}:/usr/bin:/bin; {}",
+                probe_script(Os::Linux, "/nonexistent/lb", &tools)
+            ))
+            .output()
+            .unwrap();
+        parse_probe(&String::from_utf8_lossy(&out.stdout)).unwrap()
+    }
+
+    #[test]
+    fn tool_probe_finds_tools_on_path() {
+        let dir = std::env::temp_dir().join(format!("lb-probe-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("lbfaketool");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = run_linux_probe(
+            dir.to_str().unwrap(),
+            &["lbfaketool", "lb-no-such-tool", "bash"],
+        );
+        assert_eq!(p.tools, ["lbfaketool", "bash"]);
+        // Not on PATH, not found.
+        let p = run_linux_probe("/nonexistent", &["lbfaketool"]);
+        assert!(p.tools.is_empty());
+        // The Microsoft Store's python3 stand-in doesn't count; a real
+        // python3 installed from the Store (also in WindowsApps) does.
+        let apps = dir.join("WindowsApps");
+        std::fs::create_dir_all(&apps).unwrap();
+        let stub = dir.join("AppInstallerPythonRedirector.exe");
+        std::fs::copy(&fake, &stub).unwrap();
+        std::os::unix::fs::symlink(&stub, apps.join("python3")).unwrap();
+        std::os::unix::fs::symlink(&fake, apps.join("lbfaketool")).unwrap();
+        let p = run_linux_probe(apps.to_str().unwrap(), &["python3", "lbfaketool"]);
+        assert_eq!(p.tools, ["lbfaketool"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn scripts_are_wrapped() {
         for os in [Os::Linux, Os::Windows] {
-            let s = probe_script(os, "~/.loadbearer");
+            let s = probe_script(os, "~/.loadbearer", &[]);
+            assert!(!s.contains("for t in"), "no tool loop without tools");
+            let t = probe_script(os, "~/.loadbearer", &["cargo".into(), "x;rm".into(), "node".into()]);
+            assert!(t.contains("for t in cargo node; do") && !t.contains('@'), "{t}");
             assert!(s.contains("nvidia-smi") && !s.contains("@GPU@") && !s.contains("@DISK@"));
             assert!(s.contains("\"$HOME\"/$'.loadbearer'"));
             assert!(s.starts_with("main() {"));
