@@ -394,10 +394,12 @@ pub fn main() -> i32 {
             return code;
         }
     };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+    // The daemon wants every core; a client command is one thread's work.
+    let mut rt = match cli.cmd {
+        Cmd::Serve => tokio::runtime::Builder::new_multi_thread(),
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    let rt = rt.enable_all().build().expect("tokio runtime");
     rt.block_on(run_cli(cli))
 }
 
@@ -1043,6 +1045,9 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         }
         if h.suspect {
             note.push("suspect".to_string());
+        }
+        if h.session_mode.as_deref() == Some("per-job") {
+            note.push("new ssh session per job (shell can't stay open)".to_string());
         }
         if h.external > 0 {
             let s = if h.external == 1 { "" } else { "s" };

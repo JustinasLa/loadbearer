@@ -71,11 +71,15 @@ pub struct LogChunk {
 
 impl Client {
     pub fn new(base: &str, token: Option<String>) -> Client {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_millis(MAX_WAIT_MS + 15_000))
-            .build()
-            .expect("http client");
+            .timeout(Duration::from_millis(MAX_WAIT_MS + 15_000));
+        if !base.starts_with("https://") {
+            // Plain http (the usual loopback daemon): don't read the system's
+            // certificate store, which costs more than the request itself.
+            builder = builder.tls_certs_only(std::iter::empty());
+        }
+        let http = builder.build().expect("http client");
         Client {
             base: base.trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.is_empty()),
