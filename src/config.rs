@@ -74,12 +74,14 @@ impl HostConfig {
             .unwrap_or_else(|| "~/.loadbearer".to_string())
     }
 
-    /// Configured tags plus the OS name, which always counts as a tag.
+    /// Configured tags plus the OS name and the host name, which always count
+    /// as tags (so `requires = ["pc"]` pins a job to the host called pc).
     pub fn all_tags(&self) -> Vec<String> {
         let mut tags = self.tags.clone();
-        let os = self.os.as_str().to_string();
-        if !tags.contains(&os) {
-            tags.push(os);
+        for t in [self.os.as_str().to_string(), self.name.clone()] {
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
         }
         tags
     }
@@ -265,7 +267,7 @@ mod tests {
         assert!(h.enabled && h.respect_external_load);
         assert_eq!(h.slots, None);
         assert_eq!(h.base_dir(), "~/.loadbearer");
-        assert_eq!(h.all_tags(), vec!["linux".to_string()]);
+        assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);
     }
 
     #[test]
