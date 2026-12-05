@@ -263,6 +263,7 @@ mod tests {
             base_dir: dir.path().to_str().unwrap(),
             wid: "w",
             low_cpu_priority: true,
+            cache_max_kb: 1 << 30,
         });
         s.send(&script).await.unwrap();
         let t = Duration::from_secs(10);
