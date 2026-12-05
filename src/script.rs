@@ -19,6 +19,9 @@ pub const MARK: u8 = 0x1e;
 pub const SETUP_FAILED: i32 = 125;
 /// Work dirs a worker creates per `mkdir`, and jobs it finishes per `rm`.
 const POOL: usize = 8;
+/// Raw bytes per line of base64 data sent to a worker (a multiple of 3, so
+/// each line is whole base64).
+pub const DATA_LINE: usize = 24 * 1024;
 /// Seconds between job cache size checks on a host.
 const CACHE_GC_EVERY: u64 = 300;
 /// Job cache scope for jobs with neither `--cache-key` nor `--repo`.
@@ -54,6 +57,14 @@ pub struct JobLine<'a> {
     pub rev: Option<&'a str>,
     /// Scope of the job's `LB_CACHE` dir; defaults to the repo, else `default`.
     pub cache_key: Option<&'a str>,
+    /// Snapshot commit (`--here`) to check out. The worker asks for its pack
+    /// with a `LB-NEED` marker unless the host has it cached.
+    pub snapshot: Option<&'a str>,
+    /// The snapshot's data follows the line without being asked for (hosts
+    /// whose shell needs all of its input at once).
+    pub push: bool,
+    /// Directory inside the checkout to start in.
+    pub cwd: Option<&'a str>,
 }
 
 impl JobLine<'_> {
@@ -178,7 +189,8 @@ fn kill_fn(os: Os) -> &'static str {
 const LOCK_FN: &str = r#"lb_lock() {
   lb_i=0
   until mkdir "$1" 2>/dev/null; do
-    lb_m=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+    # Gone already (its holder just finished): try again.
+    lb_m=$(stat -c %Y "$1" 2>/dev/null) || continue
     if [ $(( $(date +%s) - lb_m )) -gt 900 ]; then
       echo "loadbearer: removing stale lock $1"; rm -rf "$1"; continue
     fi
@@ -355,6 +367,44 @@ lb_setup() {
     git -C "$lb_cd" -c advice.detachedHead=false checkout -q --detach "origin/$lb_rev" ||
     { lb_fail "revision $lb_rev not found"; return; }
 }
+lb_recv() {
+  [ -n "$lb_push" ] || printf '\036LB-NEED %s\n' "$lb_snap"
+  IFS= read -r lb_len || { lb_fail "no snapshot data"; return; }
+  case "$lb_len" in ''|*[!0-9]*) lb_fail "bad snapshot header"; return ;; esac
+  [ "$lb_len" -gt 0 ] || { lb_fail "the daemon has no data for snapshot $lb_snap"; return; }
+  rm -rf "$lb_s.tmp" "$lb_s.b64" "$lb_s.pack"
+  head -c "$lb_len" > "$lb_s.b64" || { rm -f "$lb_s.b64"; lb_fail "cannot store snapshot data"; return; }
+  if [ -d "$lb_s" ]; then rm -f "$lb_s.b64"; return 0; fi
+  {
+    git init -q --bare "$lb_s.tmp" &&
+    base64 -d "$lb_s.b64" > "$lb_s.pack" &&
+    git -C "$lb_s.tmp" index-pack --stdin < "$lb_s.pack" >/dev/null &&
+    git -C "$lb_s.tmp" update-ref refs/heads/lb "$lb_snap" &&
+    git -C "$lb_s.tmp" symbolic-ref HEAD refs/heads/lb &&
+    mv "$lb_s.tmp" "$lb_s"
+  } </dev/null
+  lb_rc=$?
+  rm -rf "$lb_s.b64" "$lb_s.pack" "$lb_s.tmp"
+  [ "$lb_rc" -eq 0 ] || lb_fail "snapshot $lb_snap could not be unpacked"
+}
+lb_unpack() {
+  lb_s="$lb_base/cache/here/$lb_snap.git"
+  mkdir -p "$lb_base/cache/here" || { lb_fail "cannot create snapshot cache"; return; }
+  if [ -n "$lb_push" ] || [ ! -d "$lb_s" ]; then
+    lb_lock "$lb_s.lock" </dev/null || { lb_fail "timed out waiting for snapshot lock"; return; }
+    lb_lockdir="$lb_s.lock"
+    if [ -n "$lb_push" ] || [ ! -d "$lb_s" ]; then
+      lb_recv || return
+    fi
+    lb_unlock
+  fi
+  touch "$lb_s"
+  lb_cd="$lb_work/src"
+  {
+    git clone -q --shared --no-checkout -c core.autocrlf=false "$lb_s" "$lb_cd" &&
+    git -C "$lb_cd" -c advice.detachedHead=false checkout -q --detach "$lb_snap"
+  } </dev/null || lb_fail "cannot check out snapshot $lb_snap"
+}
 lb_job() {
   lb_pidfile="$lb_run/$lb_id.pid"
   lb_cancel="$lb_run/$lb_id.cancel"
@@ -369,6 +419,10 @@ lb_job() {
   if [ -n "$lb_repo" ]; then
     lb_setup </dev/null || return
   fi
+  if [ -n "$lb_snap" ]; then
+    lb_unpack || return
+  fi
+  [ -n "$lb_sub" ] && lb_cd="$lb_cd/$lb_sub"
   lb_cdir="$lb_jc/$lb_scope"
   lb_used=1
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
@@ -396,7 +450,7 @@ lb_job() {
   return "$lb_rc"
 }
 lb_mkpool 2>/dev/null
-find "$lb_run" "$lb_base/work" -mindepth 1 -maxdepth 1 \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete 2>/dev/null
+find "$lb_run" "$lb_base/work" "$lb_base/cache/here" -mindepth 1 -maxdepth 1 \( \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete \) -o \( -name '*.git' -mmin +2880 -exec rm -rf {} + \) 2>/dev/null
 printf '\036LB-READY\n'
 while IFS= read -r lb_line; do
   case "$lb_line" in
@@ -434,7 +488,7 @@ pub fn job_line(p: &JobLine) -> String {
     }
     let key = p.repo.map(repo_key).unwrap_or_default(); // path-safe by construction
     line(&format!(
-        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_cmd={}",
+        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_snap={} lb_push={} lb_sub={} lb_cmd={}",
         ansi_quote(p.job_id),
         p.shard,
         p.shards.max(1),
@@ -444,9 +498,36 @@ pub fn job_line(p: &JobLine) -> String {
         ansi_quote(p.rev.unwrap_or("HEAD")),
         ansi_quote(&key),
         ansi_quote(&p.cache_scope()),
+        ansi_quote(p.snapshot.unwrap_or("")),
+        if p.push { "1" } else { "''" },
+        ansi_quote(p.cwd.unwrap_or("")),
         ansi_quote(p.command),
     ))
 }
+/// Length in bytes of `n` raw bytes sent by `data_lines`.
+pub fn data_len(n: u64) -> u64 {
+    let line = DATA_LINE as u64;
+    let b64 = |k: u64| k.div_ceil(3) * 4 + 1;
+    (n / line) * b64(line)
+        + if n.is_multiple_of(line) {
+            0
+        } else {
+            b64(n % line)
+        }
+}
+
+/// Raw bytes as base64 lines of at most `DATA_LINE` bytes each, for a
+/// worker that reads them with `head -c data_len(n)`.
+pub fn data_lines(raw: &[u8]) -> String {
+    use base64::Engine;
+    let mut out = String::with_capacity(raw.len() / 3 * 4 + raw.len() / DATA_LINE + 8);
+    for chunk in raw.chunks(DATA_LINE) {
+        base64::engine::general_purpose::STANDARD.encode_string(chunk, &mut out);
+        out.push('\n');
+    }
+    out
+}
+
 
 /// Asks a worker to answer with a `LB-PONG <nonce>` marker.
 pub fn ping_line(nonce: &str) -> String {
@@ -507,6 +588,8 @@ pub enum Marker {
     Pong(String),
     /// The worker read something that isn't one of our lines and gave up.
     BadLine,
+    /// The worker needs the data of this snapshot sent to it.
+    Need(String),
 }
 
 /// Split one line of worker output into the user-visible bytes and an optional
@@ -523,6 +606,8 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
         Some(Marker::Ready)
     } else if rest == "LB-BADLINE" {
         Some(Marker::BadLine)
+    } else if let Some(id) = rest.strip_prefix("LB-NEED ") {
+        Some(Marker::Need(id.trim().to_string()))
     } else if let Some(code) = rest.strip_prefix("LB-EXIT ") {
         code.trim().parse().ok().map(Marker::Exit)
     } else {
@@ -591,7 +676,9 @@ mod tests {
         assert!(script.starts_with("main() {\n"));
         assert!(script.is_ascii());
         for l in lines {
-            assert!(l.is_ascii() && l.ends_with('\n') && l.matches('\n').count() == 1);
+            assert!(l.is_ascii() && l.ends_with('\n'));
+            // Job lines are one line; data sent after them may be more.
+            assert!(!l.starts_with("LB1 ") || l.matches('\n').count() == 1);
             script += l;
         }
         run_bash(&script)
@@ -664,6 +751,10 @@ mod tests {
             Some(Marker::Pong("abc".into()))
         );
         assert_eq!(split_marker(b"\x1eLB-BADLINE\n").1, Some(Marker::BadLine));
+        assert_eq!(
+            split_marker(b"\x1eLB-NEED abc\n").1,
+            Some(Marker::Need("abc".into()))
+        );
         assert_eq!(split_marker(b"plain line\n"), (&b"plain line\n"[..], None));
         assert_eq!(split_marker(b"\x1enot ours\n").1, None);
     }
@@ -956,6 +1047,101 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         String::new()
+    }
+
+    #[test]
+    fn checks_out_a_snapshot_sent_on_request_and_caches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        crate::snapshot::tests::repo(&src);
+        let snap = crate::snapshot::take(&src).unwrap();
+        let b = dir.path().join("lb").to_str().unwrap().to_string();
+        let data = format!(
+            "{}\n{}",
+            data_len(snap.pack.len() as u64),
+            data_lines(&snap.pack)
+        );
+        assert_eq!(
+            data_lines(&snap.pack).len() as u64,
+            data_len(snap.pack.len() as u64)
+        );
+        let line = |id: &'static str, push: bool, cwd: Option<&'static str>| {
+            job_line(&JobLine {
+                job_id: id,
+                command: "pwd; cat tracked.txt; ls; git log --format=%s",
+                snapshot: Some(Box::leak(snap.commit.clone().into_boxed_str())),
+                push,
+                cwd,
+                shards: 1,
+                ..Default::default()
+            })
+        };
+        // Asked for (the data is already waiting on stdin), then cached, then
+        // pushed without asking although cached, then from a subdirectory.
+        let out = run_worker(
+            &b,
+            &[
+                line("s1", false, None),
+                data.clone(),
+                line("s2", false, None),
+                line("s3", true, None),
+                data.clone(),
+                line("s4", false, Some("sub")),
+            ],
+        );
+        let needs = markers(&out)
+            .into_iter()
+            .filter(|m| matches!(m, Marker::Need(_)))
+            .count();
+        assert_eq!(needs, 1, "{out}");
+        assert!(out.contains(&format!("\x1eLB-NEED {}\n", snap.commit)));
+        assert_eq!(exit_codes(&out), vec![0, 0, 0, 0], "{out}");
+        assert_eq!(out.matches("changed\n").count(), 3, "{out}");
+        assert_eq!(out.matches("untracked.txt").count(), 3, "{out}");
+        assert!(!out.contains("ignored.txt"), "{out}");
+        assert!(out.contains("staged.txt\n"), "{out}");
+        assert!(out.contains("/src/sub\n"), "{out}");
+        assert!(out.contains("lb snapshot of "), "{out}");
+        assert_eq!(entries(&dir.path().join("lb/cache/here")), 1);
+        assert_eq!(entries(&dir.path().join("lb/work")), 0);
+    }
+
+    #[test]
+    fn missing_or_damaged_snapshot_fails_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let line = |push| {
+            job_line(&JobLine {
+                job_id: "m",
+                command: "echo ran",
+                snapshot: Some(id),
+                push,
+                shards: 1,
+                ..Default::default()
+            })
+        };
+        let junk = b"PACK not really";
+        let out = run_worker(
+            &b,
+            &[
+                line(false),
+                "0\n".into(),
+                line(true),
+                format!("{}\n{}", data_len(junk.len() as u64), data_lines(junk)),
+                job_line(&job("after", "echo next")),
+            ],
+        );
+        assert!(out.contains("the daemon has no data for snapshot"), "{out}");
+        assert!(out.contains("could not be unpacked"), "{out}");
+        assert!(!out.contains("ran"), "{out}");
+        assert_eq!(
+            exit_codes(&out),
+            vec![SETUP_FAILED, SETUP_FAILED, 0],
+            "{out}"
+        );
+        assert_eq!(entries(&dir.path().join("cache/here")), 0);
     }
 
     #[test]

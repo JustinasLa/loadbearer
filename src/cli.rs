@@ -73,7 +73,7 @@ pub enum Cmd {
     Serve,
     /// Run one job and stream its output; exits with the job's exit code.
     #[command(
-        after_help = "Examples:\n  lb run -- 'cargo test --release'\n  lb run --repo https://github.com/me/app.git --rev main --requires cargo --timeout 30m -- 'cargo test'\n  lb run --detach --name nightly -- './bench.sh'"
+        after_help = "Examples:\n  lb run -- 'cargo test --release'\n  lb run --here -- 'cargo test'          # your working tree, uncommitted changes included\n  lb run --repo https://github.com/me/app.git --rev main --requires cargo --timeout 30m -- 'cargo test'\n  lb run --detach --name nightly -- './bench.sh'"
     )]
     Run(RunArgs),
     /// Run every line of a file (or - for stdin) as a job; wait and summarise.
@@ -200,6 +200,9 @@ pub struct JobOpts {
     /// Git repository to check out into the job's directory.
     #[arg(long, value_name = "URL")]
     pub repo: Option<String>,
+    /// Send this git working tree (with uncommitted and untracked files) and run in it.
+    #[arg(long, conflicts_with = "repo")]
+    pub here: bool,
     /// Branch, tag or commit to check out (with --repo).
     #[arg(long, requires = "repo", value_name = "REV")]
     pub rev: Option<String>,
@@ -743,9 +746,53 @@ fn fmt_secs(s: Option<f64>) -> String {
     }
 }
 
+/// `--here`: snapshot the working tree, upload it once and point every job at it.
+async fn send_here(ctx: &Ctx, c: &Client, opts: &JobOpts, specs: &mut [JobSpec]) -> R<()> {
+    if !opts.here {
+        return Ok(());
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        Fail::new(
+            exit::FAILED,
+            format!("cannot read the current directory: {e}"),
+        )
+    })?;
+    let snap = crate::snapshot::take(&cwd).map_err(|e| Fail::new(exit::USAGE, e))?;
+    if !ctx.json {
+        eprintln!(
+            "lb: sending working tree as snapshot {} ({})",
+            &snap.commit[..12],
+            fmt_bytes(snap.pack.len() as u64)
+        );
+    }
+    c.put_snapshot(&snap.commit, snap.pack).await?;
+    let sub = snap.prefix.trim_end_matches('/');
+    // Snapshots change with every edit; keep LB_CACHE per local repository.
+    let scope = format!(
+        "here-{}",
+        crate::script::repo_key(&snap.top.to_string_lossy())
+    );
+    for s in specs {
+        s.snapshot = Some(snap.commit.clone());
+        s.cwd = (!sub.is_empty()).then(|| sub.to_string());
+        s.cache_key.get_or_insert_with(|| scope.clone());
+    }
+    Ok(())
+}
+
+fn fmt_bytes(n: u64) -> String {
+    match n {
+        n if n < 1 << 10 => format!("{n} B"),
+        n if n < 1 << 20 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{:.1} MB", n as f64 / (1 << 20) as f64),
+    }
+}
+
 async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
     let c = ctx.client()?;
-    let job = c.submit(&a.job.spec(join_cmd(&a.cmd))).await?;
+    let mut spec = [a.job.spec(join_cmd(&a.cmd))];
+    send_here(ctx, &c, &a.job, &mut spec).await?;
+    let job = c.submit(&spec[0]).await?;
     if a.detach {
         if ctx.json {
             print_json(&JobOut::new(&job, None));
@@ -843,7 +890,8 @@ async fn batch(ctx: &Ctx, a: BatchArgs) -> R<i32> {
     if lines.is_empty() {
         return Err(Fail::new(exit::USAGE, "the batch file has no commands"));
     }
-    let specs = lines.into_iter().map(|l| a.job.spec(l)).collect();
+    let mut specs: Vec<JobSpec> = lines.into_iter().map(|l| a.job.spec(l)).collect();
+    send_here(ctx, &ctx.client()?, &a.job, &mut specs).await?;
     submit_and_wait(ctx, specs, a.quiet, |i, _| format!("{i}")).await
 }
 
@@ -875,7 +923,7 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     };
     let cmd = join_cmd(&a.cmd);
     let group = format!("shard-{}", crate::api::now_ms());
-    let specs = (0..n)
+    let mut specs: Vec<JobSpec> = (0..n)
         .map(|i| {
             let mut s = a.job.spec(cmd.clone());
             s.shard = Some(i);
@@ -887,6 +935,7 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     if !ctx.json {
         eprintln!("lb: {n} shards");
     }
+    send_here(ctx, &c, &a.job, &mut specs).await?;
     submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}")).await
 }
 
@@ -922,7 +971,7 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
         );
     }
     let cmd = join_cmd(&a.cmd);
-    let specs = targets
+    let mut specs: Vec<JobSpec> = targets
         .iter()
         .map(|h| {
             let mut s = a.job.spec(cmd.clone());
@@ -930,6 +979,7 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
             s
         })
         .collect();
+    send_here(ctx, &c, &a.job, &mut specs).await?;
     submit_and_wait(ctx, specs, a.quiet, |_, j| {
         j.host.clone().unwrap_or_default()
     })

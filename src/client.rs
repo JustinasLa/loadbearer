@@ -59,6 +59,9 @@ impl std::error::Error for ClientError {}
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// Longest an upload or download of files may take.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -274,6 +277,22 @@ impl Client {
             state,
             host,
         })
+    }
+
+    /// Upload a `--here` snapshot unless the daemon already has it.
+    pub async fn put_snapshot(&self, id: &str, pack: Vec<u8>) -> Result<()> {
+        let path = format!("/snapshots/{id}");
+        match self.send(self.req(Method::GET, &path)).await {
+            Ok(_) => return Ok(()),
+            Err(ClientError::Api { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        let rb = self
+            .req(Method::PUT, &path)
+            .header("content-type", "application/octet-stream")
+            .timeout(TRANSFER_TIMEOUT)
+            .body(pack);
+        self.send(rb).await.map(|_| ())
     }
 
     pub async fn hosts(&self) -> Result<Vec<HostInfo>> {

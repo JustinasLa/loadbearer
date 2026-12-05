@@ -13,5 +13,6 @@ pub mod probe;
 pub mod scheduler;
 pub mod script;
 pub mod server;
+pub mod snapshot;
 pub mod transport;
 pub mod worker;

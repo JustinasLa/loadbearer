@@ -40,6 +40,8 @@ const WORKER_PONG: Duration = Duration::from_secs(6);
 const PING_SETTLE: Duration = Duration::from_millis(300);
 /// An idle worker deletes the work dirs of its finished jobs after this long.
 const GC_AFTER_IDLE: Duration = Duration::from_millis(200);
+/// Uploaded snapshots no queued or running job needs are deleted after this long.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Idle workers beyond a host's `warm_sessions` close after this long.
 const IDLE_TTL: Duration = Duration::from_secs(60);
 /// How long a retiring worker gets to delete its dirs before it is killed.
@@ -75,6 +77,11 @@ struct IdleWorker {
 struct Assignment {
     job_id: String,
     line: String,
+    /// The line for a shell that needs all of its input at once: the
+    /// snapshot (if any) is sent with it instead of on request.
+    push_line: String,
+    /// The pack of the job's `--here` snapshot.
+    snapshot: Option<PathBuf>,
     log: JobLog,
     stop_rx: watch::Receiver<Option<Stop>>,
     timeout_secs: Option<u64>,
@@ -483,7 +490,7 @@ impl Daemon {
     pub fn new(cfg: Config) -> Result<Arc<Daemon>> {
         cfg.validate()?;
         let state_dir = cfg.state_dir();
-        for d in ["logs", "mux"] {
+        for d in ["logs", "mux", "snapshots"] {
             std::fs::create_dir_all(state_dir.join(d))
                 .with_context(|| format!("cannot create {}", state_dir.join(d).display()))?;
         }
@@ -561,9 +568,14 @@ impl Daemon {
         tokio::spawn(async move { d.dispatch_loop().await });
         let d = self.clone();
         tokio::spawn(async move {
+            let mut swept = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 d.persist();
+                if swept.elapsed() > Duration::from_secs(600) {
+                    swept = Instant::now();
+                    d.sweep_snapshots(SNAPSHOT_TTL);
+                }
             }
         });
     }
@@ -612,6 +624,13 @@ impl Daemon {
                 .collect();
             for spec in &specs {
                 validate_spec(spec)?;
+                if let Some(id) = &spec.snapshot
+                    && !self.snapshot_path(id)?.exists()
+                {
+                    return Err(ApiErr::bad(format!(
+                        "snapshot {id} is not on the daemon; upload it first (PUT /snapshots/{id})"
+                    )));
+                }
                 let demand = Demand {
                     cpus: spec.cpus(),
                     gpus: spec.gpus(),
@@ -670,6 +689,54 @@ impl Daemon {
         drop(inner);
         self.wake.notify_one();
         Ok(jobs)
+    }
+
+    /// Where an uploaded snapshot's pack is kept.
+    pub fn snapshot_path(&self, id: &str) -> Result<PathBuf, ApiErr> {
+        if !crate::snapshot::is_commit_id(id) {
+            return Err(ApiErr::bad(format!("{id:?} is not a snapshot id")));
+        }
+        Ok(self.state_dir.join("snapshots").join(format!("{id}.pack")))
+    }
+
+    /// Is the snapshot here? Marks it as recently used if so.
+    pub fn has_snapshot(&self, id: &str) -> Result<bool, ApiErr> {
+        let path = self.snapshot_path(id)?;
+        match std::fs::File::options().append(true).open(&path) {
+            Ok(f) => {
+                let _ = f.set_modified(std::time::SystemTime::now());
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Delete snapshots older than `ttl` that no queued or running job needs.
+    pub fn sweep_snapshots(&self, ttl: Duration) {
+        let dir = self.state_dir.join("snapshots");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let wanted: std::collections::HashSet<String> = self
+            .lock()
+            .jobs
+            .values()
+            .filter(|j| !j.state.is_done())
+            .filter_map(|j| j.spec.snapshot.clone())
+            .collect();
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.split('.').next().unwrap_or("");
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ttl);
+            if old && !wanted.contains(id) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     fn new_id(&self, inner: &Inner) -> String {
@@ -1075,7 +1142,7 @@ impl Daemon {
         env.extend(job.spec.env.clone());
         // Jobs whose secrets were lost in a restart fail on load, so they're here.
         env.extend(self.lock().secrets.get(&id).cloned().unwrap_or_default());
-        let line = script::job_line(&JobLine {
+        let mut jl = JobLine {
             job_id: &id,
             command: &job.spec.command,
             env: &env,
@@ -1085,7 +1152,18 @@ impl Daemon {
             repo: job.spec.repo.as_deref(),
             rev: job.spec.rev.as_deref(),
             cache_key: job.spec.cache_key.as_deref(),
-        });
+            snapshot: job.spec.snapshot.as_deref(),
+            push: false,
+            cwd: job.spec.cwd.as_deref(),
+        };
+        let line = script::job_line(&jl);
+        jl.push = jl.snapshot.is_some();
+        let push_line = script::job_line(&jl);
+        let snapshot = job
+            .spec
+            .snapshot
+            .as_deref()
+            .and_then(|s| self.snapshot_path(s).ok());
         let outcome = loop {
             let log = match JobLog::open(&self.log_path(&id), self.cfg.max_log_mb * 1024 * 1024) {
                 Ok(f) => f,
@@ -1095,6 +1173,8 @@ impl Daemon {
             let mut a = Assignment {
                 job_id: id.clone(),
                 line: line.clone(),
+                push_line: push_line.clone(),
+                snapshot: snapshot.clone(),
                 log,
                 stop_rx: stop_rx.clone(),
                 timeout_secs: job.spec.timeout_secs,
@@ -1259,8 +1339,11 @@ impl Daemon {
                 let Ok(mut s) = spawn(Launch::Plain) else {
                     return;
                 };
-                let text = format!("{prelude}{}", a.line);
-                let sent = s.send(&text).await.is_ok();
+                let text = format!("{prelude}{}", a.push_line);
+                let mut sent = s.send(&text).await.is_ok();
+                if sent && let Some(p) = &a.snapshot {
+                    sent = send_data(&mut s, p).await.is_ok();
+                }
                 s.close_stdin();
                 let (outcome, reply, _) = self.run_job(hi, &mut s, a, sent).await;
                 let _ = reply.send(outcome);
@@ -1430,6 +1513,7 @@ impl Daemon {
     ) -> (Outcome, oneshot::Sender<Outcome>, bool) {
         let Assignment {
             job_id: id,
+            snapshot,
             mut log,
             mut stop_rx,
             timeout_secs,
@@ -1457,6 +1541,21 @@ impl Daemon {
                         }
                     }
                     Ev::Marker(Marker::Start) => started = true,
+                    Ev::Marker(Marker::Need(want)) => {
+                        // Only the job's own snapshot; anything else gets
+                        // "none", which fails the job's setup.
+                        let path = snapshot.as_ref().filter(|p| {
+                            p.file_stem().is_some_and(|s| s.to_string_lossy() == want)
+                        });
+                        let sent = match path {
+                            Some(p) => send_data(sess, p).await,
+                            None => sess.send("0\n").await,
+                        };
+                        if let Err(e) = sent {
+                            debug!(job = %id, "sending snapshot failed: {e}");
+                            break;
+                        }
+                    }
                     Ev::Marker(Marker::Exit(code)) => {
                         exit = Some(code);
                         break;
@@ -1914,7 +2013,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// The state dir's own entries: (path, is_dir). Log files included.
 fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = vec![(state_dir.to_path_buf(), true)];
-    for d in ["logs", "mux"] {
+    for d in ["logs", "mux", "snapshots"] {
         out.push((state_dir.join(d), true));
     }
     for f in ["jobs.json", "jobs.json.tmp"] {
@@ -1991,6 +2090,27 @@ fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, Str
         ));
     }
     None
+}
+
+/// Send a file to a worker that reads it with `head -c`: its length line,
+/// then the data as base64 lines (see `script::data_lines`).
+async fn send_data(sess: &mut Session, path: &Path) -> std::io::Result<()> {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        // Gone (swept or never uploaded): "no data" fails the job's setup.
+        Err(_) => return sess.send("0\n").await,
+    };
+    let len = f.metadata()?.len();
+    sess.send(&format!("{}\n", script::data_len(len))).await?;
+    let mut buf = vec![0u8; 48 * script::DATA_LINE];
+    let mut left = len;
+    while left > 0 {
+        let want = buf.len().min(left as usize);
+        f.read_exact(&mut buf[..want])?;
+        sess.send(&script::data_lines(&buf[..want])).await?;
+        left -= want as u64;
+    }
+    Ok(())
 }
 
 fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
@@ -2085,6 +2205,16 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
     if spec.shards == Some(0) {
         return Err(ApiErr::bad("shards must be at least 1"));
     }
+    if spec.snapshot.is_some() && spec.repo.is_some() {
+        return Err(ApiErr::bad("a job takes a repo or a snapshot, not both"));
+    }
+    if let Some(dir) = &spec.cwd
+        && !is_relative_path(dir)
+    {
+        return Err(ApiErr::bad(format!(
+            "cwd {dir:?} must be a relative path without '..'"
+        )));
+    }
     Ok(())
 }
 
@@ -2092,6 +2222,15 @@ fn is_env_name(k: &str) -> bool {
     !k.is_empty()
         && !k.starts_with(|c: char| c.is_ascii_digit())
         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A relative path that stays inside its base: no leading `/`, no `..`, no
+/// backslashes or drive letters.
+pub fn is_relative_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains(['\\', ':', '\0', '\n'])
+        && p.split('/').all(|c| c != "..")
 }
 
 fn fmt_code(c: Option<i32>) -> String {
@@ -2182,6 +2321,18 @@ mod tests {
         assert!(validate_spec(&bad).is_err());
         let mut bad = ok.clone();
         bad.requires = vec!["a b".into()];
+        assert!(validate_spec(&bad).is_err());
+        for dir in ["../x", "/etc", "a/../../b", "C:/x", ""] {
+            let mut bad = ok.clone();
+            bad.cwd = Some(dir.into());
+            assert!(validate_spec(&bad).is_err(), "{dir}");
+        }
+        let mut fine = ok.clone();
+        fine.cwd = Some("sub/dir/".into());
+        assert!(validate_spec(&fine).is_ok());
+        let mut bad = ok.clone();
+        bad.snapshot = Some("a".repeat(40));
+        bad.repo = Some("https://x/y.git".into());
         assert!(validate_spec(&bad).is_err());
         let mut sec = ok;
         sec.secrets.0.insert("TOKEN".into(), "hunter2".into());

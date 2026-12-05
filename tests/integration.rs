@@ -1197,3 +1197,97 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
     assert_eq!(done.state, JobState::Cancelled);
     assert!(!log(&c, "0ff11e00").await.contains("should-not-run"));
 }
+
+/// A git repo with a commit, an uncommitted change, an untracked file and an
+/// ignored one.
+fn work_tree(dir: &Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    git(&["init", "-q"]);
+    std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(dir.join("sub/tracked.txt"), "committed\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    std::fs::write(dir.join("sub/tracked.txt"), "changed\n").unwrap();
+    std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+    std::fs::write(dir.join("ignored.txt"), "secret\n").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn here_jobs_run_in_a_snapshot_of_the_working_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    work_tree(&tree);
+    let base = dir.path().join("h");
+    let f = start(dir, &[("h", 3, bash())], "").await;
+    let snap = loadbearer::snapshot::take(&tree.join("sub")).unwrap();
+    // Unknown snapshots are refused.
+    let mut s = spec("true");
+    s.snapshot = Some(snap.commit.clone());
+    let err = f.client.submit(&s).await.unwrap_err();
+    assert!(err.to_string().contains("upload it first"), "{err}");
+    f.client
+        .put_snapshot(&snap.commit, snap.pack.clone())
+        .await
+        .unwrap();
+    // A second upload of the same snapshot is skipped.
+    f.client
+        .put_snapshot(&snap.commit, Vec::new())
+        .await
+        .unwrap();
+    // Three at once on one host: one of them fetches it, all use it.
+    let specs: Vec<JobSpec> = (0..3)
+        .map(|_| {
+            let mut s = spec("cat tracked.txt; ls ..; test ! -e ../ignored.txt");
+            s.snapshot = Some(snap.commit.clone());
+            s.cwd = Some("sub".into());
+            s
+        })
+        .collect();
+    let jobs = f.client.submit_many(&specs).await.unwrap();
+    for j in &jobs {
+        let done = wait_done(&f.client, &j.id, 30).await;
+        let out = log(&f.client, &j.id).await;
+        assert_eq!(done.state, JobState::Succeeded, "{out}");
+        assert_eq!(out, "changed\nsub\nuntracked.txt\n");
+    }
+    let cached = std::fs::read_dir(base.join("cache/here")).unwrap().count();
+    assert_eq!(cached, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn here_works_on_a_shell_that_needs_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    work_tree(&tree);
+    let p = dir.path().join("eof-shell.sh");
+    std::fs::write(
+        &p,
+        "script=$(timeout 1 cat)\nprintf '%s\\n' \"$script\" | bash -s\n",
+    )
+    .unwrap();
+    let shell = format!("bash {}", p.display());
+    let f = start(dir, &[("h", 1, shell)], "").await;
+    let snap = loadbearer::snapshot::take(&tree).unwrap();
+    f.client
+        .put_snapshot(&snap.commit, snap.pack)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let mut s = spec("cat untracked.txt sub/tracked.txt");
+        s.snapshot = Some(snap.commit.clone());
+        let j = f.client.submit(&s).await.unwrap();
+        let done = wait_done(&f.client, &j.id, 30).await;
+        let out = log(&f.client, &j.id).await;
+        assert_eq!(done.state, JobState::Succeeded, "{out}");
+        assert_eq!(out, "new\nchanged\n");
+    }
+}

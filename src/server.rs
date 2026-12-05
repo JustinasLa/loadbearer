@@ -6,12 +6,14 @@ use crate::api::{
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
+use crate::snapshot::MAX_SNAPSHOT;
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, Request, State};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -47,6 +49,12 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_log))
         .route("/jobs/{id}/cancel", post(cancel))
+        .route(
+            "/snapshots/{id}",
+            put(put_snapshot)
+                .get(get_snapshot)
+                .layer(DefaultBodyLimit::max(MAX_SNAPSHOT as usize + 1)),
+        )
         .route("/hosts", get(hosts))
         .route("/hosts/{name}/drain", post(drain))
         .route("/hosts/{name}/enable", post(enable))
@@ -229,6 +237,70 @@ async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Res<Json<WatchResp
 
 async fn cancel(State(d): D, Path(id): Path<String>) -> Res<Json<Job>> {
     Ok(Json(d.cancel(&id)?))
+}
+
+/// 200 if the daemon has the snapshot (and keeps it a while longer), 404 if not.
+async fn get_snapshot(State(d): D, Path(id): Path<String>) -> Res<StatusCode> {
+    match d.has_snapshot(&id)? {
+        true => Ok(StatusCode::OK),
+        false => Err(ApiErr {
+            status: 404,
+            code: "not_found",
+            msg: format!("snapshot {id} not found"),
+        }),
+    }
+}
+
+/// Store a snapshot's git pack (the raw body), streamed to disk.
+async fn put_snapshot(State(d): D, Path(id): Path<String>, body: Body) -> Res<StatusCode> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let path = d.snapshot_path(&id)?;
+    let tmp = path.with_extension(format!("tmp{}", crate::api::now_ms()));
+    let io = |e: std::io::Error| ApiErr {
+        status: 500,
+        code: "io",
+        msg: format!("cannot store snapshot: {e}"),
+    };
+    let mut f = tokio::fs::File::create(&tmp).await.map_err(io)?;
+    let mut stream = body.into_data_stream();
+    let mut n: u64 = 0;
+    let mut head = Vec::new();
+    let res: Res<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ApiErr {
+                status: 400,
+                code: "bad_request",
+                msg: format!("upload failed: {e}"),
+            })?;
+            n += chunk.len() as u64;
+            if n > MAX_SNAPSHOT {
+                return Err(ApiErr {
+                    status: 413,
+                    code: "too_large",
+                    msg: format!("snapshots are limited to {} MB", MAX_SNAPSHOT >> 20),
+                });
+            }
+            if head.len() < 4 {
+                head.extend_from_slice(&chunk[..chunk.len().min(4)]);
+            }
+            f.write_all(&chunk).await.map_err(io)?;
+        }
+        if !head.starts_with(b"PACK") {
+            return Err(ApiErr {
+                status: 400,
+                code: "bad_request",
+                msg: "the body is not a git pack".into(),
+            });
+        }
+        f.flush().await.map_err(io)?;
+        tokio::fs::rename(&tmp, &path).await.map_err(io)
+    }
+    .await;
+    if res.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    res.map(|()| StatusCode::CREATED)
 }
 
 async fn hosts(State(d): D) -> Json<Vec<HostInfo>> {
