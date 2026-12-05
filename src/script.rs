@@ -42,11 +42,6 @@ pub struct JobLine<'a> {
     pub rev: Option<&'a str>,
 }
 
-/// Single-quote a string for bash.
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// Quote any string for bash using only printable ASCII, on one line:
 /// `$'...'` with escapes for quotes, control characters and non-ASCII bytes.
 /// NUL bytes are dropped (bash variables can't hold them).
@@ -442,7 +437,6 @@ mod tests {
 
     #[test]
     fn quoting() {
-        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
         assert_eq!(sh_path("~/.lb"), "\"$HOME\"/$'.lb'");
         assert_eq!(sh_path("/x y"), "$'/x y'");
         assert_eq!(ansi_quote("a'b\\c\nd\te\0"), r"$'a\'b\\c\nd\te'");

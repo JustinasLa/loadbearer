@@ -503,6 +503,27 @@ struct JobOut<'a> {
     output: Option<String>,
 }
 
+impl<'a> JobOut<'a> {
+    fn new(job: &'a Job, output: Option<String>) -> Self {
+        JobOut {
+            job,
+            duration_secs: job.duration_secs(),
+            output,
+        }
+    }
+}
+
+/// Job output goes to stdout, or to stderr when stdout carries the JSON.
+fn emit(json: bool, bytes: &[u8]) {
+    if json {
+        let _ = std::io::stderr().write_all(bytes);
+    } else {
+        let mut so = std::io::stdout();
+        let _ = so.write_all(bytes);
+        let _ = so.flush();
+    }
+}
+
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(OUTPUT_TAIL);
     String::from_utf8_lossy(&bytes[start..]).into_owned()
@@ -540,11 +561,7 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
     let job = c.submit(&a.job.spec(join_cmd(&a.cmd))).await?;
     if a.detach {
         if ctx.json {
-            print_json(&JobOut {
-                job: &job,
-                duration_secs: None,
-                output: None,
-            });
+            print_json(&JobOut::new(&job, None));
         } else {
             println!("{}", job.id);
         }
@@ -586,13 +603,7 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
             state = new.clone();
         }
         if !chunk.data.is_empty() {
-            if ctx.json {
-                let _ = std::io::stderr().write_all(&chunk.data);
-            } else {
-                let mut so = std::io::stdout();
-                let _ = so.write_all(&chunk.data);
-                let _ = so.flush();
-            }
+            emit(ctx.json, &chunk.data);
         }
         off = chunk.next_offset;
         if chunk.done {
@@ -603,11 +614,7 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
     let code = job_exit_code(&job);
     if ctx.json {
         let output = tail(&read_all_log(&c, &job.id).await?);
-        print_json(&JobOut {
-            job: &job,
-            duration_secs: job.duration_secs(),
-            output: Some(output),
-        });
+        print_json(&JobOut::new(&job, Some(output)));
     } else {
         eprintln!("lb: {}", job_summary(&job));
     }
@@ -856,15 +863,7 @@ async fn submit_and_wait(
         };
         print_json(&summary);
     } else {
-        let mut rows = vec![vec![
-            "#".to_string(),
-            "JOB".into(),
-            "HOST".into(),
-            "STATE".into(),
-            "EXIT".into(),
-            "TIME".into(),
-            "COMMAND".into(),
-        ]];
+        let mut rows = Vec::new();
         for (i, j) in jobs.iter().enumerate() {
             rows.push(vec![
                 label(i, j),
@@ -877,7 +876,10 @@ async fn submit_and_wait(
             ]);
         }
         eprintln!();
-        print_table(&rows);
+        print_table(
+            &["#", "JOB", "HOST", "STATE", "EXIT", "TIME", "COMMAND"],
+            rows,
+        );
         let mut per_host: BTreeMap<String, usize> = BTreeMap::new();
         for j in &jobs {
             *per_host
@@ -910,15 +912,8 @@ fn emit_lines(json: bool, prefix: &str, buf: &mut Vec<u8>, flush_all: bool) {
         out.append(buf);
         out.push(b'\n');
     }
-    if out.is_empty() {
-        return;
-    }
-    if json {
-        let _ = std::io::stderr().write_all(&out);
-    } else {
-        let mut so = std::io::stdout();
-        let _ = so.write_all(&out);
-        let _ = so.flush();
+    if !out.is_empty() {
+        emit(json, &out);
     }
 }
 
@@ -931,17 +926,12 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-fn print_table(rows: &[Vec<String>]) {
-    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..cols)
-        .map(|c| {
-            rows.iter()
-                .map(|r| r.get(c).map(|s| s.chars().count()).unwrap_or(0))
-                .max()
-                .unwrap_or(0)
-        })
+fn print_table(header: &[&str], mut rows: Vec<Vec<String>>) {
+    rows.insert(0, header.iter().map(|h| h.to_string()).collect());
+    let widths: Vec<usize> = (0..header.len())
+        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
         .collect();
-    for r in rows {
+    for r in &rows {
         let mut line = String::new();
         for (c, cell) in r.iter().enumerate() {
             if c + 1 == r.len() {
@@ -959,11 +949,7 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
     if let Some(id) = a.id {
         let j = c.job(&id).await?;
         if ctx.json {
-            print_json(&JobOut {
-                job: &j,
-                duration_secs: j.duration_secs(),
-                output: None,
-            });
+            print_json(&JobOut::new(&j, None));
         } else {
             println!("{}", job_summary(&j));
             println!("command: {}", j.spec.command);
@@ -979,14 +965,7 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
         jobs.drain(..jobs.len() - 30);
     }
     if ctx.json {
-        let out: Vec<JobOut> = jobs
-            .iter()
-            .map(|j| JobOut {
-                job: j,
-                duration_secs: j.duration_secs(),
-                output: None,
-            })
-            .collect();
+        let out: Vec<JobOut> = jobs.iter().map(|j| JobOut::new(j, None)).collect();
         print_json(&out);
         return Ok(exit::OK);
     }
@@ -995,15 +974,7 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
         return Ok(exit::OK);
     }
     let now = crate::api::now_ms();
-    let mut rows = vec![vec![
-        "JOB".to_string(),
-        "STATE".into(),
-        "HOST".into(),
-        "EXIT".into(),
-        "TIME".into(),
-        "AGE".into(),
-        "NAME/COMMAND".into(),
-    ]];
+    let mut rows = Vec::new();
     for j in &jobs {
         rows.push(vec![
             j.id.clone(),
@@ -1015,7 +986,18 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
             truncate(j.spec.name.as_deref().unwrap_or(&j.spec.command), 60),
         ]);
     }
-    print_table(&rows);
+    print_table(
+        &[
+            "JOB",
+            "STATE",
+            "HOST",
+            "EXIT",
+            "TIME",
+            "AGE",
+            "NAME/COMMAND",
+        ],
+        rows,
+    );
     Ok(exit::OK)
 }
 
@@ -1026,18 +1008,7 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         print_json(&hs);
         return Ok(exit::OK);
     }
-    let mut rows = vec![vec![
-        "HOST".to_string(),
-        "STATUS".into(),
-        "OS".into(),
-        "CORES".into(),
-        "SLOTS".into(),
-        "USED".into(),
-        "FREE".into(),
-        "BUSY".into(),
-        "MEM_FREE".into(),
-        "NOTE".into(),
-    ]];
+    let mut rows = Vec::new();
     for h in &hs {
         let mut note = Vec::new();
         if !h.enabled {
@@ -1075,7 +1046,8 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             note.join("; "),
         ]);
     }
-    print_table(&rows);
+    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE NOTE";
+    print_table(&header.split(' ').collect::<Vec<_>>(), rows);
     Ok(exit::OK)
 }
 
@@ -1093,13 +1065,11 @@ async fn logs(ctx: &Ctx, a: LogsArgs) -> R<i32> {
         return Ok(exit::OK);
     }
     let mut off = 0;
-    let mut so = std::io::stdout();
     loop {
         // Following: the daemon holds the request until there is more.
         let wait = if a.follow { MAX_WAIT_MS } else { 0 };
         let chunk = c.log_wait(&a.id, off, wait, None).await?;
-        let _ = so.write_all(&chunk.data);
-        let _ = so.flush();
+        emit(false, &chunk.data);
         off = chunk.next_offset;
         if chunk.done || (!a.follow && chunk.data.is_empty()) {
             break;
@@ -1192,21 +1162,8 @@ mod tests {
 
     #[test]
     fn job_flags_build_spec() {
-        let c = Cli::try_parse_from([
-            "lb",
-            "shard",
-            "-n",
-            "4",
-            "--requires",
-            "linux,cargo",
-            "--env",
-            "A=1=2",
-            "--timeout",
-            "1m",
-            "--",
-            "x",
-        ])
-        .unwrap();
+        let args = "lb shard -n 4 --requires linux,cargo --env A=1=2 --timeout 1m -- x";
+        let c = Cli::try_parse_from(args.split(' ')).unwrap();
         let Cmd::Shard(a) = c.cmd else { panic!() };
         let s = a.job.spec("x".into());
         assert_eq!(s.requires, vec!["linux", "cargo"]);
