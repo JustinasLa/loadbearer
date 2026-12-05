@@ -35,6 +35,7 @@ ssh = "justino"
 os = "windows"
 tags = ["laptop"]
 # slots = 22                   # defaults to the probed core count
+# cache_max_gb = 20            # cap for the job caches (LB_CACHE) kept on this host
 # gpus = 0                     # NVIDIA GPUs are found with nvidia-smi; 0 keeps jobs off them
 
 # Google Colab runtime (GPU or CPU): `lb colab setup` adds this. It is online
