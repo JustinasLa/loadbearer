@@ -601,3 +601,62 @@ async fn wide_job_is_not_starved_by_smaller_lower_priority_jobs() {
     }
     assert!(before_on_small > 0, "small jobs waited needlessly");
 }
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let state = d.join("state");
+    // State left by an older version, created with a loose umask.
+    std::fs::create_dir_all(state.join("logs")).unwrap();
+    std::fs::write(state.join("jobs.json"), "[]").unwrap();
+    std::fs::write(state.join("jobs.json.tmp"), "[]").unwrap();
+    std::fs::write(state.join("logs/old.log"), "out").unwrap();
+    for (p, m) in [
+        (state.clone(), 0o755),
+        (state.join("logs"), 0o775),
+        (state.join("jobs.json"), 0o664),
+        (state.join("jobs.json.tmp"), 0o644),
+        (state.join("logs/old.log"), 0o644),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+    assert_eq!(loadbearer::daemon::exposed_state_paths(&state).len(), 5);
+
+    let toml = format!(
+        "listen = \"127.0.0.1:0\"\nprobe_interval_secs = 1\nstate_dir = \"{}\"\n[[host]]\nname = \"h\"\nslots = 1\nshell = 'bash -s'\nbase_dir = \"{}\"\nrespect_external_load = false\n",
+        state.display(),
+        d.join("h").display()
+    );
+    let cfg = Config::parse(&toml).unwrap();
+    let (addr, daemon) = loadbearer::server::start(cfg).await.unwrap();
+    for (p, m) in [
+        (state.clone(), 0o700),
+        (state.join("logs"), 0o700),
+        (state.join("mux"), 0o700),
+        (state.join("jobs.json"), 0o600),
+        (state.join("jobs.json.tmp"), 0o600),
+        (state.join("logs/old.log"), 0o600),
+    ] {
+        assert_eq!(mode(&p), m, "{}", p.display());
+    }
+
+    let c = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c, 1).await;
+    let id = c.submit(&spec("echo hi")).await.unwrap().id;
+    assert_eq!(wait_done(&c, &id, 30).await.state, JobState::Succeeded);
+    daemon.flush();
+    assert_eq!(mode(&state.join("jobs.json")), 0o600);
+    assert_eq!(mode(&state.join(format!("logs/{id}.log"))), 0o600);
+    assert!(
+        loadbearer::daemon::exposed_state_paths(&state).is_empty(),
+        "{:?}",
+        loadbearer::daemon::exposed_state_paths(&state)
+    );
+}
