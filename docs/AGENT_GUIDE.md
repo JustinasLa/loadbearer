@@ -40,7 +40,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ## Exit codes
 - `lb run`: the job's own exit code (0 = success). `batch`/`shard`/`each`: 0 if every job succeeded, else 1.
 - 2 bad usage · 69 daemon unreachable · 76 no eligible host · 78 config error
-- 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost on every retry
+- 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost (or daemon restarted) on every retry
 
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
 - `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","spec":{"command",...}}` (`priority`: low, normal or high)
@@ -60,6 +60,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
+- A daemon restart (every deploy) stops running jobs and runs them again from the start; each restart uses one of the job's `--retries`. Commands that follow jobs (run, logs -f, batch, shard, each) wait up to 60 s for the daemon to come back and carry on; after that they exit 69, and `lb logs 1a2b3c4d -f` picks the job up again.
 - Never interactive. If something fails, run `lb doctor` for exact fixes.
 
 ## Colab hosts
