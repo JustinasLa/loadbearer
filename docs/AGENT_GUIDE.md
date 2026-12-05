@@ -41,7 +41,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
 - `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","spec":{"command",...}}` (`priority`: low, normal or high)
 - `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output"}]}`
-- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy)
+- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","mem_free_mb","disk_free_mb","disk_total_mb","disk_low","tags","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy; `disk_low`: under `min_free_disk_mb` free, so no new jobs go there)
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
 - `state` is one of queued, running, succeeded, failed, cancelled, timed_out, error. `output` keeps the last 64 KB.
 

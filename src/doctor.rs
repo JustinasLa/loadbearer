@@ -54,6 +54,13 @@ fn unit_path() -> PathBuf {
     crate::config::home_dir().join(".config/systemd/user/loadbearer.service")
 }
 
+/// `lb doctor` warns below this much free disk (MB).
+const LOW_DISK_MB: u64 = 5 * 1024;
+
+fn mb_text(mb: u64) -> String {
+    format!("{:.1} GB", mb as f64 / 1024.0)
+}
+
 pub async fn run(ctx: &Ctx) -> i32 {
     let mut checks = Vec::new();
 
@@ -170,10 +177,16 @@ pub async fn run(ctx: &Ctx) -> i32 {
     // Daemon
     let client = ctx.client();
     let mut hosts = None;
+    let mut state_disk = None;
     match &client {
         Ok(c) => match c.health().await {
             Ok(h) => {
                 let v = h["version"].as_str().unwrap_or("?").to_string();
+                if let (Some(dir), Some(free)) =
+                    (h["state_dir"].as_str(), h["state_dir_free_mb"].as_u64())
+                {
+                    state_disk = Some((dir.to_string(), free));
+                }
                 checks.push(check(
                     "daemon",
                     true,
@@ -213,6 +226,17 @@ pub async fn run(ctx: &Ctx) -> i32 {
             }
         },
         Err(f) => checks.push(check("daemon", false, f.msg.clone(), None)),
+    }
+
+    if let Some((dir, free)) = &state_disk {
+        checks.push(check(
+            "disk:daemon",
+            *free >= LOW_DISK_MB,
+            format!("{} free for logs and state in {dir}", mb_text(*free)),
+            Some(format!(
+                "free up space on the disk that holds {dir} (job logs are in its logs/ folder; `max_log_mb` caps each one)"
+            )),
+        ));
     }
 
     // Hosts
@@ -266,6 +290,24 @@ pub async fn run(ctx: &Ctx) -> i32 {
                 }
             };
             checks.push(check(&format!("host:{}", h.name), ok, detail, Some(fix)));
+            if h.status == HostStatus::Online
+                && let Some(free) = h.disk_free_mb
+            {
+                let low = h.disk_low || free < LOW_DISK_MB;
+                checks.push(check(
+                    &format!("disk:{}", h.name),
+                    !low,
+                    format!(
+                        "{} free where jobs run{}",
+                        mb_text(free),
+                        if h.disk_low { ", too little: no new jobs go here" } else { "" }
+                    ),
+                    Some(format!(
+                        "free up space on {}'s disk that holds lb's base_dir (~/.loadbearer by default; old git mirrors are in its cache/ folder)",
+                        h.name
+                    )),
+                ));
+            }
         }
     } else if let Some(c) = &cfg {
         for h in &c.hosts {

@@ -1180,6 +1180,12 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         if h.session_mode.as_deref() == Some("per-job") {
             note.push("new ssh session per job (shell can't stay open)".to_string());
         }
+        if h.disk_low {
+            note.push(format!(
+                "disk almost full ({} free): no new jobs",
+                gb(h.disk_free_mb)
+            ));
+        }
         if h.gpus.iter().any(|g| g.state == "busy") {
             note.push("GPU busy with other work".to_string());
         }
@@ -1208,16 +1214,26 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             h.used.to_string(),
             h.free.to_string(),
             h.busy.map(|b| format!("{b:.1}")).unwrap_or("-".into()),
-            h.mem_free_mb
-                .map(|m| format!("{:.1}G", m as f64 / 1024.0))
-                .unwrap_or("-".into()),
+            gb(h.mem_free_mb),
+            gb(h.disk_free_mb),
             gpu_cell(h),
             note.join("; "),
         ]);
     }
-    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE GPU NOTE";
+    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU NOTE";
     print_table(&header.split(' ').collect::<Vec<_>>(), rows);
+    if let Ok(h) = c.health().await
+        && let (Some(dir), Some(free)) = (h["state_dir"].as_str(), h["state_dir_free_mb"].as_u64())
+    {
+        println!("daemon state dir {dir}: {} free", gb(Some(free)));
+    }
     Ok(exit::OK)
+}
+
+/// MB as `12.3G`, or `-`.
+fn gb(mb: Option<u64>) -> String {
+    mb.map(|m| format!("{:.1}G", m as f64 / 1024.0))
+        .unwrap_or("-".into())
 }
 
 /// `1/1 RTX 2070 SUPER 8G`: free/total, then the model (or `2x A100 40G`).
