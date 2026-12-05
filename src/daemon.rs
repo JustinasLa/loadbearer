@@ -435,14 +435,7 @@ impl Daemon {
             std::fs::create_dir_all(state_dir.join(d))
                 .with_context(|| format!("cannot create {}", state_dir.join(d).display()))?;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                state_dir.join("mux"),
-                std::fs::Permissions::from_mode(0o700),
-            );
-        }
+        make_state_private(&state_dir);
         let hosts = cfg.hosts.iter().cloned().map(HostRt::new).collect();
         let mut inner = Inner {
             hosts,
@@ -478,7 +471,7 @@ impl Daemon {
     }
 
     fn open_log(&self, id: &str) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
+        private_file()
             .create(true)
             .append(true)
             .open(self.log_path(id))
@@ -1559,7 +1552,7 @@ impl Daemon {
         let tmp = self.state_dir.join("jobs.json.tmp");
         match serde_json::to_vec(&jobs) {
             Ok(bytes) => {
-                if std::fs::write(&tmp, bytes).is_ok() {
+                if write_private(&tmp, &bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, self.state_dir.join("jobs.json"));
                 }
             }
@@ -1571,6 +1564,96 @@ impl Daemon {
     pub fn flush(&self) {
         self.lock().dirty = true;
         self.persist();
+    }
+}
+
+// ---------- private state ----------
+//
+// jobs.json holds every job's spec (its --env values too) and the logs hold
+// job output, so nothing in state_dir is for other local users.
+
+/// Options for a file only its owner can read (mode 600 when created).
+fn private_file() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// Replace `path` with `bytes`, mode 600 even if the file was already there.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = private_file()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    set_mode(path, 0o600);
+    f.write_all(bytes)
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// The state dir's own entries: (path, is_dir). Log files included.
+fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out = vec![(state_dir.to_path_buf(), true)];
+    for d in ["logs", "mux"] {
+        out.push((state_dir.join(d), true));
+    }
+    for f in ["jobs.json", "jobs.json.tmp"] {
+        out.push((state_dir.join(f), false));
+    }
+    if let Ok(rd) = std::fs::read_dir(state_dir.join("logs")) {
+        for e in rd.flatten() {
+            out.push((e.path(), false));
+        }
+    }
+    out.retain(|(p, _)| {
+        p.symlink_metadata()
+            .is_ok_and(|m| !m.file_type().is_symlink())
+    });
+    out
+}
+
+/// Take group and other access off the state dir and everything lb keeps
+/// in it (state left by older versions was created with the umask).
+fn make_state_private(state_dir: &Path) {
+    let home = crate::config::home_dir();
+    for (p, is_dir) in state_entries(state_dir) {
+        // A state_dir of ~ keeps the home directory's own mode.
+        if p != home {
+            set_mode(&p, if is_dir { 0o700 } else { 0o600 });
+        }
+    }
+}
+
+/// Paths in the state dir that other local users can get at, for `lb doctor`.
+pub fn exposed_state_paths(state_dir: &Path) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        state_entries(state_dir)
+            .into_iter()
+            .filter(|(p, _)| {
+                std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+            })
+            .map(|(p, _)| p)
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state_dir;
+        Vec::new()
     }
 }
 

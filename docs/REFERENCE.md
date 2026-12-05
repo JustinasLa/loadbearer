@@ -126,6 +126,7 @@ API (JSON): `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or 
 - The API listens on `127.0.0.1` by default and nothing is exposed publicly. If you bind elsewhere, `token` is required and every request needs `Authorization: Bearer <token>` (only `/health` is open). Prefer an SSH tunnel or Tailscale over opening the port.
 - Anyone who can reach the API can run commands on every configured machine as your user. Treat the token like an SSH key and keep the config `chmod 600`.
 - SSH runs with `BatchMode=yes` and normal host key checking. Control sockets live in `state_dir/mux` (mode 700).
+- `state_dir` is private to your user: the daemon keeps it, `logs/` and `mux/` at mode 700 and `jobs.json` (every job's spec, `--env` values included) and the log files (job output) at 600. It fixes the modes of state left by older versions when it starts, and `lb doctor` fails its `state_dir` check if anything there is open to other users.
 
 ## Limitations
 
