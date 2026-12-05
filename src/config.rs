@@ -219,6 +219,10 @@ pub struct Config {
     /// it the log keeps the job's first and last output.
     #[serde(default = "default_max_log_mb")]
     pub max_log_mb: u64,
+    /// A host with less free space than this (MB) on its `base_dir`
+    /// filesystem gets no new jobs.
+    #[serde(default = "default_min_free_disk_mb")]
+    pub min_free_disk_mb: u64,
     /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
     #[serde(default)]
     pub colab_dir: Option<String>,
@@ -259,6 +263,9 @@ fn default_max_retries() -> u32 {
 }
 fn default_max_log_mb() -> u64 {
     100
+}
+fn default_min_free_disk_mb() -> u64 {
+    1024
 }
 
 impl Default for Config {
