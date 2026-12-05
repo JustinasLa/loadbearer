@@ -36,6 +36,8 @@ pub struct WorkerScript<'a> {
     pub low_cpu_priority: bool,
     /// Size cap for the job caches (`LB_CACHE`) on this host, in KiB.
     pub cache_max_kb: u64,
+    /// Delete `--repo` mirrors no job has used for this many days (0: never).
+    pub prune_mirrors_days: u32,
 }
 
 /// One job for a worker.
@@ -206,6 +208,10 @@ pub fn worker_script(p: &WorkerScript) -> String {
         .replace("@GC_AT@", &(3 * POOL).to_string())
         .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
+            "@PRUNE_MIN@",
+            &(u64::from(p.prune_mirrors_days) * 1440).to_string(),
+        )
+        .replace(
             "@POOL_SEQ@",
             &(1..=POOL)
                 .map(|i| i.to_string())
@@ -242,6 +248,7 @@ lb_gc() {
   [ "${#lb_trash[@]}" -gt 0 ] && rm -rf "${lb_trash[@]}"
   lb_trash=()
   lb_cache_gc
+  lb_prune
 }
 lb_cache_gc() {
   [ -n "$lb_used" ] || return 0
@@ -306,6 +313,27 @@ lb_cache_evict() {
   [ $# -gt 0 ] && rm -f -- "$@"
   rmdir .lock
 }
+lb_prune() {
+  local lb_c="$lb_base/cache" lb_m
+  [ @PRUNE_MIN@ -gt 0 ] && [ -d "$lb_c" ] || return 0
+  [ -n "$(find "$lb_c/.lb-pruned" -mmin -60 2>/dev/null)" ] && return 0
+  : > "$lb_c/.lb-pruned"
+  for lb_m in "$lb_c"/*.git; do
+    [ -d "$lb_m" ] || continue
+    if [ ! -e "$lb_m/lb-used" ]; then touch "$lb_m/lb-used"; continue; fi
+    [ -n "$(find "$lb_m/lb-used" -mmin +@PRUNE_MIN@ 2>/dev/null)" ] || continue
+    mkdir "$lb_m.lock" 2>/dev/null || continue
+    [ -n "$(find "$lb_m/lb-used" -mmin +@PRUNE_MIN@ 2>/dev/null)" ] && rm -rf "$lb_m" "$lb_m.tmp"
+    rmdir "$lb_m.lock"
+  done
+  for lb_m in "$lb_c"/*.git.tmp; do
+    [ -d "$lb_m" ] && [ -n "$(find "$lb_m" -maxdepth 0 -mmin +@PRUNE_MIN@ 2>/dev/null)" ] || continue
+    mkdir "${lb_m%.tmp}.lock" 2>/dev/null || continue
+    rm -rf "$lb_m"
+    rmdir "${lb_m%.tmp}.lock"
+  done
+  return 0
+}
 lb_setup() {
   lb_cache="$lb_base/cache/$lb_key.git"
   mkdir -p "$lb_base/cache" || { lb_fail "cannot create cache dir"; return; }
@@ -319,6 +347,7 @@ lb_setup() {
     git -C "$lb_cache.tmp" config gc.auto 0
     mv "$lb_cache.tmp" "$lb_cache" || { lb_fail "cannot move mirror into place"; return; }
   fi
+  touch "$lb_cache/lb-used"
   git clone -q --shared --no-checkout "$lb_cache" "$lb_work/src" || { lb_fail "git clone from cache failed"; return; }
   lb_unlock
   lb_cd="$lb_work/src"
@@ -363,6 +392,7 @@ lb_job() {
   kill -KILL -- "-$lb_pid" 2>/dev/null
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
+  [ -n "$lb_repo" ] && touch "$lb_cache/lb-used" 2>/dev/null
   return "$lb_rc"
 }
 lb_mkpool 2>/dev/null
@@ -550,6 +580,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority,
             cache_max_kb,
+            prune_mirrors_days: 14,
         });
         assert!(script.starts_with("main() {\n"));
         assert!(script.is_ascii());
@@ -856,6 +887,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority: true,
             cache_max_kb: 1 << 30,
+            prune_mirrors_days: 14,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
         // Exits 0 when killed, like a taskkilled tree on Windows can: the
@@ -1076,5 +1108,94 @@ mod tests {
         run_worker_cap(&b, 0, &[job_line(&job("j2", "true")), gc_line()]);
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(jc.join("fresh").exists());
+    }
+
+    #[test]
+    fn prunes_mirrors_nobody_used_for_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("origin");
+        let r = repo.to_str().unwrap();
+        for args in [
+            vec!["init", "-q", r],
+            vec!["-C", r, "commit", "-q", "--allow-empty", "-m", "one"],
+        ] {
+            let st = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{st:?}");
+        }
+        let b = dir.path().join("lb").to_str().unwrap().to_string();
+        let cache = dir.path().join("lb/cache");
+        let worker = |days: u32, lines: &[String]| {
+            let mut s = worker_script(&WorkerScript {
+                host: "h1",
+                os: Os::Linux,
+                base_dir: &b,
+                wid: "w1",
+                low_cpu_priority: false,
+                prune_mirrors_days: days,
+            });
+            for l in lines {
+                s += l;
+            }
+            run_bash(&s)
+        };
+        let used = |name: &str| cache.join(name).join("lb-used");
+        let age = |p: &std::path::Path, days: u32| {
+            let st = Command::new("touch")
+                .args(["-d", &format!("{days} days ago")])
+                .arg(p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        // A job makes a mirror and marks it used.
+        let out = worker(
+            14,
+            &[job_line(&JobLine {
+                job_id: "r1",
+                command: "git log --format=%s",
+                repo: Some(r),
+                shards: 1,
+                ..Default::default()
+            })],
+        );
+        assert!(out.contains("one"), "{out}");
+        let mirror = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.ends_with(".git"))
+            .unwrap();
+        assert!(used(&mirror).exists());
+        // Mirrors: unused for 20 days, the same but locked by a clone,
+        // from before lb marked them, and a clone left half done.
+        for m in ["old.git", "busy.git", "legacy.git", "half.git.tmp"] {
+            std::fs::create_dir_all(cache.join(m)).unwrap();
+        }
+        for m in ["old.git", "busy.git"] {
+            std::fs::write(used(m), "").unwrap();
+            age(&used(m), 20);
+        }
+        age(&cache.join("half.git.tmp"), 20);
+        std::fs::create_dir(cache.join("busy.git.lock")).unwrap();
+        // Pruning off: nothing goes.
+        worker(0, &[gc_line()]);
+        assert!(cache.join("old.git").exists());
+        worker(14, &[gc_line()]);
+        assert!(!cache.join("old.git").exists(), "unused mirror pruned");
+        assert!(!cache.join("half.git.tmp").exists(), "stale clone pruned");
+        assert!(!cache.join("old.git.lock").exists(), "lock released");
+        assert!(cache.join("busy.git").exists(), "locked mirror kept");
+        assert!(used("legacy.git").exists(), "unmarked mirror marked, kept");
+        assert!(used(&mirror).exists(), "fresh mirror kept");
+        // At most one pass an hour.
+        age(&used(&mirror), 20);
+        worker(14, &[gc_line()]);
+        assert!(used(&mirror).exists());
+        std::fs::remove_file(cache.join(".lb-pruned")).unwrap();
+        worker(14, &[gc_line()]);
+        assert!(!cache.join(&mirror).exists(), "{mirror} pruned");
     }
 }
