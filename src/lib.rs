@@ -3,3 +3,4 @@
 pub mod config;
 pub mod probe;
 pub mod scheduler;
+pub mod script;
