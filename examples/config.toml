@@ -33,6 +33,7 @@ ssh = "justino"
 os = "windows"
 tags = ["laptop"]
 # slots = 22                   # defaults to the probed core count
+# gpus = 0                     # NVIDIA GPUs are found with nvidia-smi; 0 keeps jobs off them
 # respect_external_load = true # subtract CPU use that isn't ours
 # enabled = true
 # warm_sessions = 2           # idle worker shells kept open so jobs start at once (0: none)
