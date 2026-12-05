@@ -1,6 +1,6 @@
 //! The `lb` command line. Never interactive; `--json` everywhere.
 
-use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, WatchItem};
+use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, WatchItem};
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
 use base64::Engine;
@@ -208,6 +208,9 @@ pub struct JobOpts {
     /// Requeues after a lost connection [default: config max_retries].
     #[arg(long, value_name = "N")]
     pub retries: Option<u32>,
+    /// Queue priority: higher-priority jobs start first [default: normal].
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub priority: Option<Priority>,
 }
 
 impl JobOpts {
@@ -224,6 +227,7 @@ impl JobOpts {
             timeout_secs: self.timeout,
             queue_timeout_secs: self.queue_timeout,
             retries: self.retries,
+            priority: self.priority,
             ..Default::default()
         }
     }
@@ -625,6 +629,8 @@ pub fn job_exit_code(j: &Job) -> i32 {
 struct JobOut<'a> {
     #[serde(flatten)]
     job: &'a Job,
+    /// Always present, unlike `spec.priority`.
+    priority: Priority,
     duration_secs: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<String>,
@@ -634,6 +640,7 @@ impl<'a> JobOut<'a> {
     fn new(job: &'a Job, output: Option<String>) -> Self {
         JobOut {
             job,
+            priority: job.spec.priority(),
             duration_secs: job.duration_secs(),
             output,
         }
@@ -1091,6 +1098,9 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
             println!("{}", job_summary(&j));
             println!("command: {}", j.spec.command);
             println!("attempts: {} ({})", j.attempts, j.hosts_tried.join(", "));
+            if j.spec.priority() != Priority::Normal {
+                println!("priority: {}", j.spec.priority().as_str());
+            }
             if let Some(r) = &j.spec.repo {
                 println!("repo: {r} @ {}", j.spec.rev.as_deref().unwrap_or("HEAD"));
             }
@@ -1111,9 +1121,11 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
         return Ok(exit::OK);
     }
     let now = crate::api::now_ms();
+    // The priority column only shows up when some job isn't normal.
+    let prio = jobs.iter().any(|j| j.spec.priority() != Priority::Normal);
     let mut rows = Vec::new();
     for j in &jobs {
-        rows.push(vec![
+        let mut row = vec![
             j.id.clone(),
             j.state.as_str().into(),
             j.host.clone().unwrap_or("-".into()),
@@ -1121,20 +1133,31 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
             fmt_secs(j.duration_secs()),
             fmt_secs(Some(now.saturating_sub(j.submitted_at) as f64 / 1000.0)),
             truncate(j.spec.name.as_deref().unwrap_or(&j.spec.command), 60),
-        ]);
+        ];
+        if prio {
+            row.insert(
+                2,
+                match j.spec.priority() {
+                    Priority::Normal => "-".into(),
+                    p => p.as_str().into(),
+                },
+            );
+        }
+        rows.push(row);
     }
-    print_table(
-        &[
-            "JOB",
-            "STATE",
-            "HOST",
-            "EXIT",
-            "TIME",
-            "AGE",
-            "NAME/COMMAND",
-        ],
-        rows,
-    );
+    let mut header = vec![
+        "JOB",
+        "STATE",
+        "HOST",
+        "EXIT",
+        "TIME",
+        "AGE",
+        "NAME/COMMAND",
+    ];
+    if prio {
+        header.insert(2, "PRIO");
+    }
+    print_table(&header, rows);
     Ok(exit::OK)
 }
 
@@ -1330,7 +1353,18 @@ mod tests {
         let c = Cli::try_parse_from(args.split(' ')).unwrap();
         let Cmd::Shard(a) = c.cmd else { panic!() };
         let s = a.job.spec("x".into());
+        assert_eq!(s.priority(), Priority::Normal, "shards default to normal");
         assert_eq!(s.requires, vec!["linux", "cargo"]);
+        for (cmd, want) in [("run", Priority::High), ("batch", Priority::Low)] {
+            let c = Cli::try_parse_from(["lb", cmd, "--priority", want.as_str(), "x"]).unwrap();
+            let opts = match c.cmd {
+                Cmd::Run(a) => a.job,
+                Cmd::Batch(a) => a.job,
+                _ => panic!(),
+            };
+            assert_eq!(opts.spec("x".into()).priority, Some(want));
+        }
+        assert!(Cli::try_parse_from(["lb", "run", "--priority", "urgent", "x"]).is_err());
         assert_eq!(s.env.get("A").map(String::as_str), Some("1=2"));
         assert_eq!(s.timeout_secs, Some(60));
         assert!(

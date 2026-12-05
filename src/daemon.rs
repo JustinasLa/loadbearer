@@ -1,6 +1,6 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
-use crate::api::{GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, now_ms};
+use crate::api::{GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, now_ms};
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, HostView};
@@ -324,6 +324,7 @@ struct Inner {
     hosts: Vec<HostRt>,
     jobs: HashMap<String, Job>,
     order: Vec<String>,
+    /// Queued job ids in the order they are tried: see [`Inner::queue_before`].
     queue: VecDeque<String>,
     stops: HashMap<String, watch::Sender<Option<Stop>>>,
     dirty: bool,
@@ -339,6 +340,35 @@ impl Inner {
         self.jobs
             .get(id)
             .ok_or_else(|| ApiErr::not_found("job", id))
+    }
+
+    /// Does queued job `a` go before queued job `b`? Higher priority first,
+    /// then older first, then in submission order (which breaks ties within a
+    /// batch). The key only uses persisted fields, so a restart rebuilds the
+    /// same order.
+    fn queue_before(&self, a: &str, b: &str) -> bool {
+        let key = |id: &str| {
+            self.jobs
+                .get(id)
+                .map(|j| (std::cmp::Reverse(j.spec.priority()), j.submitted_at))
+        };
+        match key(a).cmp(&key(b)) {
+            std::cmp::Ordering::Equal => {
+                let pos = |id: &str| self.order.iter().position(|o| o == id);
+                pos(a) < pos(b)
+            }
+            o => o.is_lt(),
+        }
+    }
+
+    /// Put a job into the queue at its place (searching from the back, since
+    /// new jobs usually go last).
+    fn enqueue(&mut self, id: String) {
+        let mut at = self.queue.len();
+        while at > 0 && self.queue_before(&id, &self.queue[at - 1]) {
+            at -= 1;
+        }
+        self.queue.insert(at, id);
     }
 
     /// Every job, oldest first.
@@ -545,7 +575,7 @@ impl Daemon {
             };
             inner.jobs.insert(id.clone(), job.clone());
             inner.order.push(id.clone());
-            inner.queue.push_back(id);
+            inner.enqueue(id);
             jobs.push(job);
         }
         inner.dirty = true;
@@ -792,6 +822,16 @@ impl Daemon {
         };
         let mut room = has_room(&inner.hosts);
         let mut changed = false;
+        // The queue is in priority order (see `Inner::queue_before`) and a job
+        // that doesn't fit yet doesn't stop the jobs behind it. Without a guard
+        // that lets a wide job (say --cpus 8) wait forever: each slot that frees
+        // goes to a small job further back. So a job that has to wait claims
+        // its cpus and GPUs on every host it could ever run on, and jobs of
+        // *lower* priority only start in the room left after those claims.
+        // Jobs of the same priority still fill gaps around it, as before, and
+        // nothing running is ever stopped.
+        // claims[host][priority] = (cpus, gpus) held by waiting jobs.
+        let mut claims = vec![[(0u32, 0u32); Priority::ALL.len()]; inner.hosts.len()];
         let mut waiting = VecDeque::with_capacity(inner.queue.len());
         while let Some(id) = inner.queue.pop_front() {
             if !room && !check_expiry {
@@ -803,17 +843,22 @@ impl Daemon {
             let Some(job) = inner.jobs.get_mut(&id) else {
                 continue;
             };
+            let prio = job.spec.priority() as usize;
+            let demand = Demand {
+                cpus: job.spec.cpus(),
+                gpus: job.spec.gpus(),
+                requires: &job.spec.requires,
+                avoid: &job.hosts_tried,
+            };
             let picked = if room {
-                let views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
-                scheduler::pick(
-                    &views,
-                    &Demand {
-                        cpus: job.spec.cpus(),
-                        gpus: job.spec.gpus(),
-                        requires: &job.spec.requires,
-                        avoid: &job.hosts_tried,
-                    },
-                )
+                let mut views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
+                for (v, c) in views.iter_mut().zip(&claims) {
+                    for &(cpus, gpus) in &c[prio + 1..] {
+                        v.used = v.used.saturating_add(cpus);
+                        v.gpus_free = v.gpus_free.saturating_sub(gpus);
+                    }
+                }
+                scheduler::pick(&views, &demand)
             } else {
                 None
             };
@@ -828,6 +873,12 @@ impl Daemon {
                     job.finished_at = Some(now);
                     changed = true;
                 } else {
+                    for (h, c) in inner.hosts.iter().zip(claims.iter_mut()) {
+                        if h.view().could_fit(&demand) {
+                            c[prio].0 = c[prio].0.saturating_add(demand.cpus);
+                            c[prio].1 = c[prio].1.saturating_add(demand.gpus);
+                        }
+                    }
                     waiting.push_back(id);
                 }
                 continue;
@@ -1459,7 +1510,7 @@ impl Daemon {
                 job.finished_at = Some(now);
             }
             if requeue {
-                inner.queue.push_front(id.to_string());
+                inner.enqueue(id.to_string());
             }
             inner.dirty = true;
         }
@@ -1544,6 +1595,13 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner) {
         inner.order.push(job.id.clone());
         inner.jobs.insert(job.id.clone(), job);
     }
+    // The ids came in submission order; a stable sort on the rest of the key
+    // gives the same order as `Inner::queue_before`.
+    let Inner { queue, jobs, .. } = inner;
+    queue.make_contiguous().sort_by_key(|id| {
+        let j = &jobs[id];
+        (std::cmp::Reverse(j.spec.priority()), j.submitted_at)
+    });
 }
 
 fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
@@ -1585,6 +1643,56 @@ fn fmt_code(c: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_follows_priority_then_age_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\n[[host]]\nname = \"h\"\nslots = 1\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let job = |cmd: &str, p: Option<Priority>| JobSpec {
+            command: cmd.into(),
+            priority: p,
+            ..Default::default()
+        };
+        let d = Daemon::new(cfg.clone()).unwrap();
+        let sub = |specs: Vec<JobSpec>| {
+            d.submit_many(specs).unwrap();
+            // Distinct submit times, except within a batch.
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        sub(vec![job("a", Some(Priority::Low))]);
+        sub(vec![job("b", None)]);
+        sub(vec![job("c", Some(Priority::High))]);
+        sub(vec![
+            job("d", Some(Priority::Normal)),
+            job("e", Some(Priority::High)),
+            job("f", Some(Priority::Low)),
+            job("g", Some(Priority::High)),
+        ]);
+        let names = |d: &Daemon| -> Vec<String> {
+            let inner = d.lock();
+            inner
+                .queue
+                .iter()
+                .map(|id| inner.jobs[id].spec.command.clone())
+                .collect()
+        };
+        assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
+        // A requeued job goes back to its place (here between its batch
+        // neighbours), not to the very front.
+        {
+            let mut inner = d.lock();
+            let e = inner.queue.remove(1).unwrap();
+            inner.enqueue(e);
+        }
+        assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
+        d.flush();
+        let again = Daemon::new(cfg).unwrap();
+        assert_eq!(names(&again), names(&d));
+    }
 
     #[test]
     fn spec_validation() {
