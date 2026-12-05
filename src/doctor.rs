@@ -97,6 +97,36 @@ pub async fn run(ctx: &Ctx) -> i32 {
         }
     };
 
+    // State dir: jobs.json holds --env values and the logs hold job output.
+    if let Some(c) = &cfg {
+        let dir = c.state_dir();
+        let open = crate::daemon::exposed_state_paths(&dir);
+        checks.push(check(
+            "state_dir",
+            open.is_empty(),
+            if open.is_empty() {
+                format!("{} is private", dir.display())
+            } else {
+                let mut names: Vec<String> = open
+                    .iter()
+                    .take(3)
+                    .map(|p| p.display().to_string())
+                    .collect();
+                if open.len() > 3 {
+                    names.push(format!("and {} more", open.len() - 3));
+                }
+                format!(
+                    "other local users can read job specs or logs: {}",
+                    names.join(", ")
+                )
+            },
+            Some(format!(
+                "chmod -R go-rwx {}  # the daemon also does this when it starts",
+                dir.display()
+            )),
+        ));
+    }
+
     // PATH
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
