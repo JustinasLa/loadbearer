@@ -9,4 +9,5 @@ description: Run shell commands on the user's machines (contabo, pc, laptop) wit
 
 1. Run `lb guide` first: it prints the cheat sheet (recipes, flags, exit codes, JSON shapes).
 2. Common: `lb each -- 'uname -a'` (once per machine), `lb run -- 'cmd'` (one job, exit code passes through), `lb shard -n N -- 'cmd $LB_SHARD'`, `lb run --gpus 1 -- 'render ...'` (gets a GPU to itself), `lb hosts`. A Colab GPU runtime (when the user has one running) takes only `--requires colab` jobs.
-3. Single-quote the command. Add `--json` for machine-readable output. If anything fails, run `lb doctor`.
+3. Multi-core jobs: ask for `--cpus N` and use `$LB_CPUS` in the command (`make -j$LB_CPUS`, `cargo test -j $LB_CPUS`) so the job uses only the cores it was given.
+4. Single-quote the command. Add `--json` for machine-readable output. If anything fails, run `lb doctor`.
