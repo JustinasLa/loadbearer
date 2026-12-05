@@ -63,7 +63,7 @@ pub struct HostConfig {
     /// Run jobs at low CPU priority (nice 10 and best-effort I/O 7 on Linux,
     /// below-normal priority class on Windows) so the machine stays usable.
     #[serde(default = "yes")]
-    pub low_priority: bool,
+    pub low_cpu_priority: bool,
     /// Remote working root. Defaults to `~/.loadbearer`.
     #[serde(default)]
     pub base_dir: Option<String>,
@@ -426,9 +426,9 @@ mod tests {
         assert!(cfg.token.is_none());
         let h = &cfg.hosts[0];
         assert_eq!(h.os, Os::Linux);
-        assert!(h.enabled && h.respect_external_load && h.low_priority);
-        let off = Config::parse("[[host]]\nname='a'\nlow_priority=false\n").unwrap();
-        assert!(!off.hosts[0].low_priority);
+        assert!(h.enabled && h.respect_external_load && h.low_cpu_priority);
+        let off = Config::parse("[[host]]\nname='a'\nlow_cpu_priority=false\n").unwrap();
+        assert!(!off.hosts[0].low_cpu_priority);
         assert_eq!(h.slots, None);
         assert_eq!(h.base_dir(), "~/.loadbearer");
         assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);

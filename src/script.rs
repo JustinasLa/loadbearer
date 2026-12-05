@@ -29,7 +29,7 @@ pub struct WorkerScript<'a> {
     /// Unique, path-safe id: the worker's work dirs are `work/<wid>.<n>`.
     pub wid: &'a str,
     /// Run each job's command at low CPU priority.
-    pub low_priority: bool,
+    pub low_cpu_priority: bool,
 }
 
 /// One job for a worker.
@@ -115,9 +115,9 @@ pub const NICE: u32 = 10;
 /// the subshell execs `nice bash -c`: the Cygwin pid stays the same and
 /// `/proc/<pid>/winpid` follows the exec, so cancel still finds the tree.
 /// Children inherit the priority either way (on Windows native ones too).
-fn exec_cmd(os: Os, low_priority: bool) -> String {
+fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
     let eval = "eval \"$lb_cmd\"";
-    if !low_priority {
+    if !low_cpu_priority {
         return eval.to_string();
     }
     match os {
@@ -181,7 +181,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
     s += LOCK_FN;
     s += "\n";
     s += &WORKER_BODY
-        .replace("@EXEC@", &exec_cmd(p.os, p.low_priority))
+        .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(3 * POOL).to_string())
         .replace(
@@ -426,13 +426,13 @@ mod tests {
         run_worker_with(Os::Linux, true, base, lines)
     }
 
-    fn run_worker_with(os: Os, low_priority: bool, base: &str, lines: &[String]) -> String {
+    fn run_worker_with(os: Os, low_cpu_priority: bool, base: &str, lines: &[String]) -> String {
         let mut script = worker_script(&WorkerScript {
             host: "h1",
             os,
             base_dir: base,
             wid: "w1",
-            low_priority,
+            low_cpu_priority,
         });
         assert!(script.starts_with("main() {\n"));
         assert!(script.is_ascii());
@@ -672,11 +672,11 @@ mod tests {
         p=$(cat \"$PIDFILE\"); [ \"$p\" = \"$BASHPID\" ] && echo same-pid; \
         [ \"$(ps -o pgid= -p $BASHPID | tr -d ' ')\" = \"$p\" ] && echo own-group; exit 7";
 
-    fn prio_job(base: &str, id: &str, os: Os, low_priority: bool) -> String {
+    fn prio_job(base: &str, id: &str, os: Os, low_cpu_priority: bool) -> String {
         let env = vec![("PIDFILE".to_string(), format!("{base}/run/{id}.pid"))];
         run_worker_with(
             os,
-            low_priority,
+            low_cpu_priority,
             base,
             &[job_line(&JobLine {
                 env: &env,
@@ -737,7 +737,7 @@ mod tests {
             os: Os::Windows,
             base_dir: &b,
             wid: "w1",
-            low_priority: true,
+            low_cpu_priority: true,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
         // Exits 0 when killed, like a taskkilled tree on Windows can: the
