@@ -5,7 +5,13 @@
 HOST = "colab"  #@param {type:"string"}
 IDLE_RELEASE_MINUTES = 30  #@param {type:"integer"}
 
-import base64, json, os, pathlib, shlex, shutil, subprocess, time
+import base64, json, os, pathlib, shlex, shutil, socket, subprocess, time
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def lb_colab():
@@ -56,10 +62,13 @@ def lb_colab():
         )
     if os.geteuid() == 0:
         os.makedirs("/run/sshd", exist_ok=True)
-    sshd_port = int(os.environ.get("LB_COLAB_SSHD_PORT", "2222"))
+    # Some runtimes already run an sshd of their own (on 2222, for one), so
+    # take a port nobody uses unless LB_COLAB_SSHD_PORT names one.
+    sshd_port = int(os.environ.get("LB_COLAB_SSHD_PORT") or free_port())
     pidfile = root / "sshd.pid"
     if pidfile.exists():  # the cell ran before: replace that sshd
         subprocess.run(["kill", pidfile.read_text().strip()], capture_output=True)
+        pidfile.unlink()
         time.sleep(0.5)
     conf = put(
         "sshd_config",
@@ -77,6 +86,14 @@ PidFile {pidfile}
 """,
     )
     subprocess.run([sshd, "-f", conf], check=True)
+    # sshd forks before it binds the port, so its exit code says nothing about
+    # that; it writes the pidfile once it listens.
+    for _ in range(30):
+        if pidfile.exists():
+            break
+        time.sleep(0.1)
+    else:
+        raise SystemExit(f"lb: sshd did not start on port {sshd_port}; is something else listening there?")
 
     def ssh(*args):
         return [
