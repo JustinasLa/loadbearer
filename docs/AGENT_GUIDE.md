@@ -11,6 +11,7 @@ lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation ov
 lb shard -n 40 --timeout 2h -- 'python sim.py --seed $LB_SHARD'
 lb run --gpus 1 -- 'blender -b scene.blend -f 1'   #    GPU job: waits for a free GPU, gets CUDA_VISIBLE_DEVICES
 lb shard --auto --gpus 1 -- './render --part $LB_SHARD'  #  one shard per free GPU
+lb run --requires colab --gpus 1 -- 'nvidia-smi'   #    on a Google Colab runtime (only while its notebook runs)
 lb hosts                                           # 4. machines, status, free slots
 lb each -- 'uname -a'                              #    once on every online machine
 lb status                                          # 5. recent jobs
@@ -26,7 +27,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
 - Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
-- Other commands: `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
+- Other commands: `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
 
 ## Exit codes
 - `lb run`: the job's own exit code (0 = success). `batch`/`shard`/`each`: 0 if every job succeeded, else 1.
@@ -48,3 +49,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
 - Never interactive. If something fails, run `lb doctor` for exact fixes.
+
+## Colab hosts
+- A Colab host (`colab` in `lb hosts`) is online only while the user's Colab notebook runs, and it costs their compute units. It takes only jobs that ask for it: `--requires colab` (plain jobs never go there). Add `--gpus 1` for its GPU.
+- Offline is normal; jobs for it queue until a runtime connects. Ask the user before starting long Colab work. The runtime is released after it has been idle for a while.
