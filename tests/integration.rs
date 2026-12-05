@@ -774,3 +774,150 @@ async fn state_dir_is_private() {
         loadbearer::daemon::exposed_state_paths(&state)
     );
 }
+
+const SECRET: &str = "s3cr3t-Value-42";
+/// Shell source that tests $TOKEN against SECRET without spelling it out.
+const TOKEN_IS_SECRET: &str = r#"test "$TOKEN" = 's3cr3t-''Value-42'"#;
+
+/// Every file under `dir` (recursively) that contains `needle`.
+fn files_containing(dir: &Path, needle: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return hits;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            hits.extend(files_containing(&p, needle));
+        } else if std::fs::read(&p).is_ok_and(|b| String::from_utf8_lossy(&b).contains(needle)) {
+            hits.push(p.display().to_string());
+        }
+    }
+    hits
+}
+
+fn lb_cli(url: &str, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lb"))
+        .arg("--url")
+        .arg(url)
+        .args(args)
+        .env("LB_CONFIG", "/nonexistent/lb-config.toml")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_reach_the_job_and_nothing_else() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 2, bash())], "").await;
+    let state = f._dir.path().join("state");
+    let mut s = spec(&format!("{TOKEN_IS_SECRET} && echo match $PLAIN"));
+    s.env.insert("PLAIN".into(), "plain".into());
+    s.secrets.0.insert("TOKEN".into(), SECRET.into());
+
+    let submitted = f.client.submit(&s).await.unwrap();
+    let id = submitted.id.clone();
+    let mut answers = vec![serde_json::to_string(&submitted).unwrap()];
+    let done = wait_done(&f.client, &id, 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(log(&f.client, &id).await, "match plain\n");
+    assert_eq!(done.spec.secrets.0["TOKEN"], "***");
+    answers.push(serde_json::to_string(&done).unwrap());
+    answers.push(serde_json::to_string(&f.client.job(&id).await.unwrap()).unwrap());
+    answers.push(serde_json::to_string(&f.client.jobs().await.unwrap()).unwrap());
+    let w = f
+        .client
+        .watch(
+            vec![loadbearer::api::WatchItem {
+                id: id.clone(),
+                offset: 0,
+            }],
+            0,
+        )
+        .await
+        .unwrap();
+    answers.push(serde_json::to_string(&w).unwrap());
+    for a in &answers {
+        assert!(!a.contains(SECRET), "API answer leaks the secret: {a}");
+        assert!(a.contains("TOKEN"), "{a}");
+    }
+
+    // The CLI: a secret from the caller's environment, and every view of it.
+    let url = f.client.base().to_string();
+    let (code, out) = lb_cli(
+        &url,
+        &[
+            "run",
+            "--secret",
+            "TOKEN",
+            "--",
+            &format!("{TOKEN_IS_SECRET} && echo cli-match"),
+        ],
+        &[("TOKEN", SECRET)],
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("cli-match"), "{out}");
+    let mut outputs = vec![out];
+    for args in [
+        vec!["status"],
+        vec!["--json", "status"],
+        vec!["status", &id],
+        vec!["--json", "status", &id],
+    ] {
+        let (code, out) = lb_cli(&url, &args, &[]);
+        assert_eq!(code, 0, "{args:?}: {out}");
+        outputs.push(out);
+    }
+    assert!(outputs[3].contains("secrets: TOKEN=***"), "{}", outputs[3]);
+    for o in &outputs {
+        assert!(!o.contains(SECRET), "CLI output leaks the secret: {o}");
+    }
+
+    // On disk: jobs.json (once the persister has run) and everything else.
+    let t = Instant::now();
+    while !std::fs::read_to_string(state.join("jobs.json")).is_ok_and(|j| j.contains(&id)) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "jobs.json never written"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        files_containing(&state, SECRET).is_empty(),
+        "{:?}",
+        files_containing(&state, SECRET)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_jobs_with_secrets_fail_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let job = |id: &str, secrets: serde_json::Value| {
+        serde_json::json!({
+            "id": id, "spec": {"command": "echo ran", "secrets": secrets},
+            "state": "queued", "host": null, "attempts": 0, "exit_code": null,
+            "error": null, "submitted_at": 1, "started_at": null, "finished_at": null
+        })
+    };
+    let jobs = serde_json::json!([
+        job("withsecret", serde_json::json!({"TOKEN": "***"})),
+        job("plain", serde_json::json!({})),
+    ]);
+    std::fs::write(state.join("jobs.json"), jobs.to_string()).unwrap();
+    let f = start(dir, &[("h", 1, bash())], "").await;
+
+    let j = f.client.job("withsecret").await.unwrap();
+    assert_eq!(j.state, JobState::Error, "{j:?}");
+    assert_eq!(j.error_kind.as_deref(), Some("secrets_lost"));
+    assert!(j.error.unwrap().contains("submit it again"));
+    let j = wait_done(&f.client, "plain", 30).await;
+    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+}

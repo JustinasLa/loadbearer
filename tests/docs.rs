@@ -55,6 +55,9 @@ fn every_subcommand_is_in_the_guide() {
 fn guide_examples_parse() {
     let examples = guide_examples();
     assert!(examples.len() >= 10, "found only {examples:?}");
+    // `--secret NAME` reads $NAME while parsing.
+    // SAFETY: no other test in this file reads the environment.
+    unsafe { std::env::set_var("GH_TOKEN", "example") };
     for ex in examples {
         let words = shell_split(&ex);
         if let Err(e) = Cli::try_parse_from(&words) {

@@ -1,6 +1,9 @@
 //! The `lb` command line. Never interactive; `--json` everywhere.
 
-use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, WatchItem};
+use crate::api::{
+    HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, SECRET_MASK, Secrets,
+    WatchItem,
+};
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
 use base64::Engine;
@@ -202,6 +205,10 @@ pub struct JobOpts {
     /// Environment variable for the job (repeatable).
     #[arg(long = "env", value_parser = parse_env, value_name = "K=V")]
     pub env: Vec<(String, String)>,
+    /// Environment variable the daemon never saves or shows (repeatable).
+    /// NAME alone takes the value from your environment.
+    #[arg(long = "secret", value_parser = parse_secret, value_name = "NAME[=V]")]
+    pub secret: Vec<SecretArg>,
     /// Job name shown in listings.
     #[arg(long)]
     pub name: Option<String>,
@@ -222,6 +229,12 @@ impl JobOpts {
             gpus: self.gpus,
             requires: self.requires.clone(),
             env: self.env.iter().cloned().collect::<BTreeMap<_, _>>(),
+            secrets: Secrets(
+                self.secret
+                    .iter()
+                    .map(|s| (s.name.clone(), s.value.clone()))
+                    .collect(),
+            ),
             repo: self.repo.clone(),
             rev: self.rev.clone(),
             timeout_secs: self.timeout,
@@ -356,6 +369,41 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
         Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
         _ => Err(format!("{s:?} must look like KEY=VALUE")),
     }
+}
+
+/// One `--secret`. `Debug` hides the value.
+#[derive(Clone)]
+pub struct SecretArg {
+    pub name: String,
+    value: String,
+}
+
+impl std::fmt::Debug for SecretArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}={SECRET_MASK}", self.name)
+    }
+}
+
+/// `NAME=VALUE`, or `NAME` to take the value from this environment.
+/// `NAME=VALUE` never fails here, because clap's error would quote the
+/// value; the daemon checks the name.
+fn parse_secret(s: &str) -> Result<SecretArg, String> {
+    let (name, value) = match s.split_once('=') {
+        Some((k, v)) => (k, v.to_string()),
+        None => {
+            let v = std::env::var_os(s).ok_or_else(|| {
+                format!("{s:?} is not set in this environment: export it, or pass NAME=VALUE")
+            })?;
+            let v = v
+                .into_string()
+                .map_err(|_| format!("the value of {s:?} is not UTF-8"))?;
+            (s, v)
+        }
+    };
+    Ok(SecretArg {
+        name: name.to_string(),
+        value,
+    })
 }
 
 /// Error with a fixed exit code.
@@ -1104,6 +1152,16 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
             if let Some(r) = &j.spec.repo {
                 println!("repo: {r} @ {}", j.spec.rev.as_deref().unwrap_or("HEAD"));
             }
+            if !j.spec.secrets.is_empty() {
+                let names: Vec<String> = j
+                    .spec
+                    .secrets
+                    .0
+                    .keys()
+                    .map(|k| format!("{k}={SECRET_MASK}"))
+                    .collect();
+                println!("secrets: {}", names.join(" "));
+            }
         }
         return Ok(exit::OK);
     }
@@ -1383,6 +1441,18 @@ mod tests {
         assert!(Cli::try_parse_from(["lb", "run", "--priority", "urgent", "x"]).is_err());
         assert_eq!(s.env.get("A").map(String::as_str), Some("1=2"));
         assert_eq!(s.timeout_secs, Some(60));
+        // SAFETY: tests in this module don't read this variable elsewhere.
+        unsafe { std::env::set_var("LB_TEST_SECRET_FROM_ENV", "from-env") };
+        let args = "lb run --secret A=x=y --secret LB_TEST_SECRET_FROM_ENV -- x";
+        let c = Cli::try_parse_from(args.split(' ')).unwrap();
+        let Cmd::Run(a) = c.cmd else { panic!() };
+        assert!(!format!("{a:?}").contains("x=y"));
+        let s = a.job.spec("x".into());
+        assert_eq!(s.secrets.0["A"], "x=y");
+        assert_eq!(s.secrets.0["LB_TEST_SECRET_FROM_ENV"], "from-env");
+        assert!(s.env.is_empty());
+        let e = Cli::try_parse_from(["lb", "run", "--secret", "LB_TEST_UNSET_9", "x"]).unwrap_err();
+        assert!(e.to_string().contains("not set"), "{e}");
         assert!(
             Cli::try_parse_from(["lb", "shard", "--", "x"]).is_err(),
             "-n or --auto"
