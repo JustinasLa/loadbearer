@@ -1182,7 +1182,7 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         }
         if h.disk_low {
             note.push(format!(
-                "disk almost full ({} free): no new jobs",
+                "low disk ({} free, under min_free_disk_mb): no new jobs",
                 gb(h.disk_free_mb)
             ));
         }
