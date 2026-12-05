@@ -1,7 +1,7 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
-use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, now_ms};
-use crate::config::{Config, HostConfig, is_safe_name};
+use crate::api::{GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, now_ms};
+use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
@@ -25,6 +25,9 @@ const KILL_GRACE: Duration = Duration::from_secs(30);
 const MAX_LOG_CHUNK: usize = 256 * 1024;
 /// Concurrent probe/cancel sessions per host.
 const CTL_SESSIONS: usize = 6;
+/// A GPU at or above this utilization, with no job of ours on it, is
+/// treated as busy with other work (a game, another render).
+const GPU_BUSY_UTIL: u32 = 50;
 /// How long a new worker may take to start its shell and report ready.
 const WORKER_READY: Duration = Duration::from_secs(30);
 /// How long a worker may take to answer the ping that checks its stdin.
@@ -119,6 +122,10 @@ struct HostRt {
     last_error: Option<String>,
     used: u32,
     running: u32,
+    /// GPU indices our running jobs hold.
+    gpus_held: Vec<u32>,
+    /// GPUs we held while the last probe ran: their load is ours.
+    gpus_held_at_probe: Vec<u32>,
     mux: Vec<u32>,
     /// One lock per ssh pool so only one connection sets up its master.
     mux_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -149,6 +156,8 @@ impl HostRt {
             last_error: None,
             used: 0,
             running: 0,
+            gpus_held: Vec::new(),
+            gpus_held_at_probe: Vec::new(),
             mux: Vec::new(),
             mux_locks: Vec::new(),
             ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -173,6 +182,47 @@ impl HostRt {
         }
     }
 
+    /// GPU indices jobs may use: the probed ones (only the first `gpus` if
+    /// that is set), or `0..gpus` when the probe finds none.
+    fn gpu_ids(&self) -> Vec<u32> {
+        let probed: Vec<u32> = self
+            .probe
+            .as_ref()
+            .map(|p| p.gpus.iter().map(|g| g.index).collect())
+            .unwrap_or_default();
+        match self.cfg.gpus {
+            Some(n) if probed.is_empty() => (0..n).collect(),
+            Some(n) => probed.into_iter().take(n as usize).collect(),
+            None => probed,
+        }
+    }
+
+    /// A GPU none of our jobs held at the last probe, but that was busy then.
+    fn gpu_busy_elsewhere(&self, idx: u32) -> bool {
+        self.cfg.respect_external_load
+            && !self.gpus_held_at_probe.contains(&idx)
+            && self.probe.as_ref().is_some_and(|p| {
+                p.gpus
+                    .iter()
+                    .any(|g| g.index == idx && g.util >= GPU_BUSY_UTIL)
+            })
+    }
+
+    fn free_gpus(&self) -> Vec<u32> {
+        self.gpu_ids()
+            .into_iter()
+            .filter(|i| !self.gpus_held.contains(i) && !self.gpu_busy_elsewhere(*i))
+            .collect()
+    }
+
+    /// Config tags, plus `gpu` once a usable GPU has been found.
+    fn refresh_tags(&mut self) {
+        self.tags = self.cfg.all_tags();
+        if !self.gpu_ids().is_empty() && !self.tags.iter().any(|t| t == GPU_TAG) {
+            self.tags.push(GPU_TAG.to_string());
+        }
+    }
+
     fn schedulable(&self) -> bool {
         self.status == HostStatus::Online && self.enabled && !self.suspect && self.slots().is_some()
     }
@@ -186,6 +236,8 @@ impl HostRt {
             used: self.used,
             external: self.external(),
             tags: &self.tags,
+            gpus: self.gpu_ids().len() as u32,
+            gpus_free: self.free_gpus().len() as u32,
         }
     }
 
@@ -204,6 +256,31 @@ impl HostRt {
         if let Some(n) = self.mux.get_mut(i) {
             *n = n.saturating_sub(1);
         }
+    }
+
+    fn gpu_infos(&self) -> Vec<GpuInfo> {
+        let probed = self.probe.as_ref().map(|p| &p.gpus[..]).unwrap_or(&[]);
+        self.gpu_ids()
+            .into_iter()
+            .map(|i| {
+                let g = probed.iter().find(|g| g.index == i);
+                let state = if self.gpus_held.contains(&i) {
+                    "lb"
+                } else if self.gpu_busy_elsewhere(i) {
+                    "busy"
+                } else {
+                    "free"
+                };
+                GpuInfo {
+                    index: i,
+                    name: g.map(|g| g.name.clone()).unwrap_or_else(|| "GPU".into()),
+                    mem_mb: g.map_or(0, |g| g.mem_mb),
+                    mem_used_mb: g.map_or(0, |g| g.mem_used_mb),
+                    util: g.map_or(0, |g| g.util),
+                    state: state.into(),
+                }
+            })
+            .collect()
     }
 
     fn info(&self) -> HostInfo {
@@ -227,6 +304,8 @@ impl HostRt {
             load1: self.probe.as_ref().and_then(|p| p.load1),
             uname: self.probe.as_ref().map(|p| p.uname.clone()),
             tags: self.tags.clone(),
+            gpus: self.gpu_infos(),
+            gpus_free: if view.schedulable { view.gpus_free } else { 0 },
             last_error: self.last_error.clone(),
             last_probe_secs_ago: self.probed_at.map(|t| t.elapsed().as_secs()),
             idle_workers: self.idle.len() as u32,
@@ -406,6 +485,9 @@ impl Daemon {
                     if h.slots().is_none() {
                         v.slots = u32::MAX / 2;
                     }
+                    if h.probe.is_none() {
+                        v.gpus = u32::MAX / 2;
+                    }
                     v
                 })
                 .collect();
@@ -413,6 +495,7 @@ impl Daemon {
                 validate_spec(spec)?;
                 let demand = Demand {
                     cpus: spec.cpus(),
+                    gpus: spec.gpus(),
                     requires: &spec.requires,
                     avoid: &[],
                 };
@@ -421,9 +504,10 @@ impl Daemon {
                         422,
                         "no_eligible_host",
                         format!(
-                            "no configured host has tags {:?} and at least {} slot(s); see `lb hosts` for hosts and tags",
+                            "no configured host has tags {:?}, at least {} slot(s) and {} GPU(s); see `lb hosts` for hosts and tags",
                             spec.requires,
-                            spec.cpus()
+                            spec.cpus(),
+                            spec.gpus()
                         ),
                     ));
                 }
@@ -440,6 +524,7 @@ impl Daemon {
                 host: None,
                 attempts: 0,
                 hosts_tried: Vec::new(),
+                gpu_ids: Vec::new(),
                 exit_code: None,
                 error: None,
                 error_kind: None,
@@ -598,18 +683,18 @@ impl Daemon {
     }
 
     async fn probe_host(self: Arc<Self>, idx: usize) {
-        let (cfg, used_before) = {
+        let (cfg, used_before, gpus_before) = {
             let mut inner = self.lock();
             let h = &mut inner.hosts[idx];
             if h.probing {
                 return;
             }
             h.probing = true;
-            (h.cfg.clone(), h.used)
+            (h.cfg.clone(), h.used, h.gpus_held.clone())
         };
         let timeout = Duration::from_secs(self.cfg.probe_timeout_secs);
         let res = self
-            .ctl_script(idx, probe::probe_script(cfg.os), timeout)
+            .ctl_script(idx, &probe::probe_script(cfg.os), timeout)
             .await
             .and_then(|out| {
                 probe::parse_probe(&out.stdout).map_err(|e| {
@@ -637,7 +722,13 @@ impl Daemon {
                 h.suspect = false;
                 h.last_error = None;
                 h.used_at_probe = used_before.max(h.used);
+                let mut held = gpus_before;
+                held.extend(&h.gpus_held);
+                held.sort_unstable();
+                held.dedup();
+                h.gpus_held_at_probe = held;
                 h.probe = Some(p);
+                h.refresh_tags();
                 h.probed_at = Some(Instant::now());
             }
             Err(e) => {
@@ -707,6 +798,7 @@ impl Daemon {
                     &views,
                     &Demand {
                         cpus: job.spec.cpus(),
+                        gpus: job.spec.gpus(),
                         requires: &job.spec.requires,
                         avoid: &job.hosts_tried,
                     },
@@ -732,6 +824,13 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.used += job.spec.cpus();
             host.running += 1;
+            let gpus: Vec<u32> = host
+                .free_gpus()
+                .into_iter()
+                .take(job.spec.gpus() as usize)
+                .collect();
+            host.gpus_held.extend(&gpus);
+            job.gpu_ids = gpus;
             let worker = host.idle.pop();
             let (tx, rx) = watch::channel(None);
             inner.stops.insert(id.clone(), tx);
@@ -810,7 +909,16 @@ impl Daemon {
                 &format!("[lb] attempt {} on host {}\n", job.attempts, host.name),
             );
         }
-        let env: Vec<(String, String)> = job.spec.env.clone().into_iter().collect();
+        let mut env = Vec::new();
+        if !job.gpu_ids.is_empty() {
+            let ids: Vec<String> = job.gpu_ids.iter().map(u32::to_string).collect();
+            let ids = ids.join(",");
+            // nvidia-smi numbers GPUs in PCI bus order; make CUDA agree.
+            env.push(("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()));
+            env.push(("CUDA_VISIBLE_DEVICES".to_string(), ids.clone()));
+            env.push(("LB_GPUS".to_string(), ids));
+        }
+        env.extend(job.spec.env.clone());
         let line = script::job_line(&JobLine {
             job_id: &id,
             command: &job.spec.command,
@@ -1297,6 +1405,7 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
+            host.gpus_held.retain(|i| !job.gpu_ids.contains(i));
             job.exit_code = o.exit;
             let mut notes = String::new();
             let mut requeue = false;

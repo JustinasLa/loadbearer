@@ -4,6 +4,9 @@
 //! running jobs hold plus the busy cores that aren't ours. A job goes to the
 //! eligible host with the lowest `(used + external + cpus) / capacity`, which
 //! makes N identical jobs split in proportion to capacity.
+//!
+//! GPUs are whole units: a job that asks for N GPUs only goes to a host with
+//! N GPUs that are neither held by our jobs nor busy with other work.
 
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
@@ -17,11 +20,16 @@ pub struct HostView<'a> {
     /// Busy cores that are not ours (see [`external_cores`]).
     pub external: u32,
     pub tags: &'a [String],
+    /// GPUs jobs may use on this host.
+    pub gpus: u32,
+    /// Of those, the ones free right now.
+    pub gpus_free: u32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Demand<'a> {
     pub cpus: u32,
+    pub gpus: u32,
     pub requires: &'a [String],
     /// Hosts this job already failed on; avoided while another host could run it.
     pub avoid: &'a [String],
@@ -44,7 +52,7 @@ impl HostView<'_> {
 
     /// Could this host ever run the job (ignoring current load and state)?
     pub fn could_fit(&self, d: &Demand) -> bool {
-        self.matches(d) && self.capacity() >= d.cpus.max(1)
+        self.matches(d) && self.capacity() >= d.cpus.max(1) && self.gpus >= d.gpus
     }
 
     fn score(&self, cpus: u32) -> f64 {
@@ -70,7 +78,9 @@ pub fn pick(hosts: &[HostView], d: &Demand) -> Option<usize> {
         hosts
             .iter()
             .enumerate()
-            .filter(|(_, h)| h.schedulable && h.matches(d) && h.free() >= cpus)
+            .filter(|(_, h)| {
+                h.schedulable && h.matches(d) && h.free() >= cpus && h.gpus_free >= d.gpus
+            })
             .filter(|(_, h)| !avoid.iter().any(|a| a == h.name))
             .min_by(|(_, a), (_, b)| {
                 a.score(cpus)
@@ -102,6 +112,8 @@ mod tests {
         up: bool,
         tags: Vec<String>,
         used: u32,
+        gpus: u32,
+        gpus_free: u32,
     }
 
     fn h(name: &'static str, slots: u32) -> H {
@@ -113,6 +125,8 @@ mod tests {
             up: true,
             tags: vec!["linux".into()],
             used: 0,
+            gpus: 0,
+            gpus_free: 0,
         }
     }
 
@@ -126,6 +140,8 @@ mod tests {
                 used: x.used,
                 external: x.external,
                 tags: &x.tags,
+                gpus: x.gpus,
+                gpus_free: x.gpus_free,
             })
             .collect()
     }
@@ -136,6 +152,7 @@ mod tests {
         for _ in 0..n {
             let i = pick(&views(hs), d).expect("a host has room");
             hs[i].used += d.cpus.max(1);
+            hs[i].gpus_free -= d.gpus;
             counts[i] += 1;
         }
         counts
@@ -207,7 +224,7 @@ mod tests {
         let d = Demand {
             cpus: 2,
             requires: &req,
-            avoid: &[],
+            ..Default::default()
         };
         assert_eq!(place(&mut hs, 4, &d), vec![0, 4]);
         assert!(pick(&views(&hs), &d).is_none());
@@ -220,7 +237,7 @@ mod tests {
         let d = Demand {
             cpus: 1,
             requires: &nope,
-            avoid: &[],
+            ..Default::default()
         };
         assert!(!placeable(&views(&hs), &d));
     }
@@ -231,8 +248,8 @@ mod tests {
         let avoid = vec!["broken".to_string()];
         let d = Demand {
             cpus: 1,
-            requires: &[],
             avoid: &avoid,
+            ..Default::default()
         };
         assert_eq!(pick(&views(&hs), &d), Some(1));
         let mut hs2 = vec![h("broken", 8), h("ok", 1)];
@@ -240,6 +257,32 @@ mod tests {
         assert_eq!(pick(&views(&hs2), &d), None, "wait for ok to free up");
         let only = vec![h("broken", 8)];
         assert_eq!(pick(&views(&only), &d), Some(0));
+    }
+
+    #[test]
+    fn gpu_jobs_take_whole_free_gpus() {
+        let mut hs = vec![h("cpu-only", 32), h("pc", 16), h("colab", 2)];
+        hs[1].gpus = 1;
+        hs[1].gpus_free = 1;
+        hs[2].gpus = 1;
+        hs[2].gpus_free = 1;
+        let d = Demand {
+            cpus: 1,
+            gpus: 1,
+            ..Default::default()
+        };
+        // One job per free GPU, never on the host without one.
+        assert_eq!(place(&mut hs, 2, &d), vec![0, 1, 1]);
+        assert!(pick(&views(&hs), &d).is_none(), "both GPUs held: wait");
+        assert!(placeable(&views(&hs), &d));
+        // CPU jobs still go anywhere.
+        assert!(pick(&views(&hs), &one()).is_some());
+        let two = Demand {
+            cpus: 1,
+            gpus: 2,
+            ..Default::default()
+        };
+        assert!(!placeable(&views(&hs), &two), "no host has 2 GPUs");
     }
 
     #[test]
