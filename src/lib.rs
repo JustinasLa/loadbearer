@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod config;
+pub mod daemon;
 pub mod probe;
 pub mod scheduler;
 pub mod script;
