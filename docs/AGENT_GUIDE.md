@@ -9,6 +9,8 @@ lb run --repo https://github.com/me/app.git --rev main --requires linux -- 'make
 lb batch jobs.txt                                  # 2. fan out: one command per line, summary at the end
 lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation over all free slots
 lb shard -n 40 --timeout 2h -- 'python sim.py --seed $LB_SHARD'
+lb run --gpus 1 -- 'blender -b scene.blend -f 1'   #    GPU job: waits for a free GPU, gets CUDA_VISIBLE_DEVICES
+lb shard --auto --gpus 1 -- './render --part $LB_SHARD'  #  one shard per free GPU
 lb hosts                                           # 4. machines, status, free slots
 lb each -- 'uname -a'                              #    once on every online machine
 lb status                                          # 5. recent jobs
@@ -18,11 +20,12 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 
 ## Job flags (run, batch, shard, each)
 - `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and host names (`contabo`, `pc`, `laptop`) are tags.
+- `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with an NVIDIA GPU have the tag `gpu`.
 - `--cpus N` slots per job (default 1) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
 - `--repo URL --rev REV` check out code into the job dir first · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
-- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`.
+- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
 - Other commands: `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
 
 ## Exit codes
@@ -31,9 +34,9 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost on every retry
 
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
-- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","duration_secs","output","spec":{"command",...}}`
+- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","duration_secs","gpu_ids","output","spec":{"command",...}}`
 - `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output"}]}`
-- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","last_error","session_mode"}]`
+- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","tags","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy)
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
 - `state` is one of queued, running, succeeded, failed, cancelled, timed_out, error. `output` keeps the last 64 KB.
 
@@ -42,5 +45,6 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.
+- A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
 - Never interactive. If something fails, run `lb doctor` for exact fixes.

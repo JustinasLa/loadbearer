@@ -107,7 +107,8 @@ async fn splits_jobs_two_to_one_and_all_succeed() {
             .iter()
             .flat_map(|h| std::fs::read_dir(f._dir.path().join(h).join("work")).unwrap())
             .map(|d| d.unwrap().path())
-            .filter(|d| std::fs::read_dir(d).unwrap().count() > 0)
+            // A worker may delete a dir between the listing and this read.
+            .filter(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_some()))
             .collect();
         if left.is_empty() {
             break;
@@ -407,4 +408,80 @@ async fn log_requests_wait_for_output() {
     assert!(chunks[0].1 < Duration::from_millis(750), "{chunks:?}");
     assert!(t.elapsed() < Duration::from_secs(5));
     assert_eq!(state, "succeeded");
+}
+
+/// A host whose `nvidia-smi` reports two idle GPUs.
+fn gpu_shell(dir: &Path) -> String {
+    let bin = dir.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let smi = bin.join("nvidia-smi");
+    std::fs::write(
+        &smi,
+        "#!/bin/sh\necho '0, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'\necho '1, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("PATH={}:$PATH bash -s", bin.display())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_jobs_get_their_own_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = gpu_shell(dir.path());
+    let f = start(dir, &[("cpu", 8, bash()), ("gpu", 8, shell)], "").await;
+    let t = Instant::now();
+    let gpu_host = loop {
+        let hs = f.client.hosts().await.unwrap();
+        let h = hs.into_iter().find(|h| h.name == "gpu").unwrap();
+        if h.gpus.len() == 2 {
+            break h;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "no GPUs found: {h:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(gpu_host.tags.contains(&"gpu".to_string()));
+    assert_eq!(gpu_host.gpus_free, 2);
+    assert_eq!(gpu_host.gpus[0].name, "NVIDIA GeForce RTX 2070 SUPER");
+
+    // Three 1-GPU jobs on two GPUs: two run at once, each on its own GPU.
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let mut s =
+            spec("echo \"$LB_HOST $CUDA_VISIBLE_DEVICES $LB_GPUS $CUDA_DEVICE_ORDER\"; sleep 1");
+        s.gpus = Some(1);
+        ids.push(f.client.submit(&s).await.unwrap().id);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let hs = f.client.hosts().await.unwrap();
+    let h = hs.iter().find(|h| h.name == "gpu").unwrap();
+    assert_eq!(h.gpus_free, 0, "{h:?}");
+    assert_eq!(h.gpus.iter().filter(|g| g.state == "lb").count(), 2);
+    let mut seen = Vec::new();
+    for id in &ids {
+        let j = wait_done(&f.client, id, 30).await;
+        assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+        assert_eq!(j.gpu_ids.len(), 1);
+        let g = j.gpu_ids[0];
+        assert_eq!(
+            log(&f.client, id).await,
+            format!("gpu {g} {g} PCI_BUS_ID\n")
+        );
+        seen.push(g);
+    }
+    seen.sort();
+    assert!(seen == [0, 0, 1] || seen == [0, 1, 1], "{seen:?}");
+
+    // CPU jobs don't touch CUDA_VISIBLE_DEVICES; no host has 3 GPUs.
+    let mut s = spec("echo \"[${CUDA_VISIBLE_DEVICES-unset}]\"");
+    s.requires = vec!["gpu".into()];
+    let j = f.client.submit(&s).await.unwrap();
+    wait_done(&f.client, &j.id, 30).await;
+    assert_eq!(log(&f.client, &j.id).await, "[unset]\n");
+    let mut s = spec("true");
+    s.gpus = Some(3);
+    assert!(f.client.submit(&s).await.is_err());
 }

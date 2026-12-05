@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 /// quoting from either cmd or PowerShell.
 pub const WINDOWS_GIT_BASH: &str = r"C:\PROGRA~1\Git\bin\bash.exe -s";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7878";
+/// Tag every host with a usable GPU gets.
+pub const GPU_TAG: &str = "gpu";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,6 +45,10 @@ pub struct HostConfig {
     pub slots: Option<u32>,
     #[serde(default)]
     pub reserve_cores: u32,
+    /// GPUs jobs may use. Defaults to the NVIDIA GPUs the probe finds; 0
+    /// keeps jobs off this host's GPUs.
+    #[serde(default)]
+    pub gpus: Option<u32>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default = "yes")]
@@ -79,10 +85,16 @@ impl HostConfig {
     }
 
     /// Configured tags plus the OS name and the host name, which always count
-    /// as tags (so `requires = ["pc"]` pins a job to the host called pc).
+    /// as tags (so `requires = ["pc"]` pins a job to the host called pc), and
+    /// `gpu` when `gpus` is set above 0. (The daemon adds `gpu` for GPUs it
+    /// finds too.)
     pub fn all_tags(&self) -> Vec<String> {
         let mut tags = self.tags.clone();
-        for t in [self.os.as_str().to_string(), self.name.clone()] {
+        let mut auto = vec![self.os.as_str().to_string(), self.name.clone()];
+        if self.gpus.unwrap_or(0) > 0 {
+            auto.push(GPU_TAG.to_string());
+        }
+        for t in auto {
             if !tags.contains(&t) {
                 tags.push(t);
             }
@@ -273,6 +285,8 @@ mod tests {
         assert_eq!(h.slots, None);
         assert_eq!(h.base_dir(), "~/.loadbearer");
         assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);
+        let g = Config::parse("[[host]]\nname='g'\ngpus=1\n").unwrap();
+        assert!(g.hosts[0].all_tags().contains(&"gpu".to_string()));
     }
 
     #[test]

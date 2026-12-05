@@ -135,6 +135,9 @@ pub struct JobOpts {
     /// Slots each job needs.
     #[arg(long, value_name = "N")]
     pub cpus: Option<u32>,
+    /// Whole GPUs each job needs to itself (sets CUDA_VISIBLE_DEVICES).
+    #[arg(long, value_name = "N")]
+    pub gpus: Option<u32>,
     /// Kill a job after it has run this long (e.g. 90, 90s, 10m, 2h).
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub timeout: Option<u64>,
@@ -164,6 +167,7 @@ impl JobOpts {
             command,
             name: self.name.clone(),
             cpus: self.cpus,
+            gpus: self.gpus,
             requires: self.requires.clone(),
             env: self.env.iter().cloned().collect::<BTreeMap<_, _>>(),
             repo: self.repo.clone(),
@@ -667,11 +671,15 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
         (Some(_), _) => return Err(Fail::new(exit::USAGE, "-n must be at least 1")),
         (None, _) => {
             let cpus = a.job.cpus.unwrap_or(1).max(1);
+            let gpus = a.job.gpus.unwrap_or(0);
             let hosts = c.hosts().await?;
             let n: u32 = hosts
                 .iter()
                 .filter(|h| a.job.requires.iter().all(|t| h.tags.contains(t)))
-                .map(|h| h.free / cpus)
+                .map(|h| match gpus {
+                    0 => h.free / cpus,
+                    g => (h.free / cpus).min(h.gpus_free / g),
+                })
                 .sum();
             if n == 0 {
                 return Err(Fail::new(
@@ -1020,6 +1028,9 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         if h.session_mode.as_deref() == Some("per-job") {
             note.push("new ssh session per job (shell can't stay open)".to_string());
         }
+        if h.gpus.iter().any(|g| g.state == "busy") {
+            note.push("GPU busy with other work".to_string());
+        }
         if h.external > 0 {
             let s = if h.external == 1 { "" } else { "s" };
             note.push(format!("{} core{s} busy with other work", h.external));
@@ -1043,12 +1054,31 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             h.mem_free_mb
                 .map(|m| format!("{:.1}G", m as f64 / 1024.0))
                 .unwrap_or("-".into()),
+            gpu_cell(h),
             note.join("; "),
         ]);
     }
-    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE NOTE";
+    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE GPU NOTE";
     print_table(&header.split(' ').collect::<Vec<_>>(), rows);
     Ok(exit::OK)
+}
+
+/// `1/1 RTX 2070 SUPER 8G`: free/total, then the model (or `2x A100 40G`).
+fn gpu_cell(h: &HostInfo) -> String {
+    let Some(g) = h.gpus.first() else {
+        return "-".into();
+    };
+    let name = g
+        .name
+        .trim_start_matches("NVIDIA ")
+        .trim_start_matches("GeForce ");
+    let mem = (g.mem_mb as f64 / 1024.0).round();
+    let model = if h.gpus.iter().all(|x| x.name == g.name) {
+        format!("{name} {mem}G")
+    } else {
+        "mixed".into()
+    };
+    format!("{}/{} {model}", h.gpus_free, h.gpus.len())
 }
 
 async fn logs(ctx: &Ctx, a: LogsArgs) -> R<i32> {

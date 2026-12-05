@@ -13,6 +13,10 @@ pub struct JobSpec {
     /// Slots the job needs (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u32>,
+    /// GPUs the job needs to itself (default 0). They show up in
+    /// CUDA_VISIBLE_DEVICES and LB_GPUS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
     /// Host tags the job needs, e.g. ["windows"] or ["cargo"].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
@@ -44,6 +48,9 @@ pub struct JobSpec {
 impl JobSpec {
     pub fn cpus(&self) -> u32 {
         self.cpus.unwrap_or(1).max(1)
+    }
+    pub fn gpus(&self) -> u32 {
+        self.gpus.unwrap_or(0)
     }
 }
 
@@ -87,6 +94,9 @@ pub struct Job {
     pub attempts: u32,
     #[serde(default)]
     pub hosts_tried: Vec<String>,
+    /// GPU indices the current or last attempt held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_ids: Vec<u32>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
     /// Machine-readable reason for `error` (e.g. "no_eligible_host", "transport").
@@ -148,6 +158,12 @@ pub struct HostInfo {
     pub load1: Option<f64>,
     pub uname: Option<String>,
     pub tags: Vec<String>,
+    /// GPUs jobs may use, as last probed.
+    #[serde(default)]
+    pub gpus: Vec<GpuInfo>,
+    /// GPUs free for a new job right now (0 unless schedulable).
+    #[serde(default)]
+    pub gpus_free: u32,
     pub last_error: Option<String>,
     pub last_probe_secs_ago: Option<u64>,
     /// Worker shells open on the host and waiting for a job.
@@ -158,6 +174,17 @@ pub struct HostInfo {
     /// "per-job" (a new ssh session for every job). None until first used.
     #[serde(default)]
     pub session_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub index: u32,
+    pub name: String,
+    pub mem_mb: u64,
+    pub mem_used_mb: u64,
+    pub util: u32,
+    /// "free", "lb" (held by one of our jobs) or "busy" (used by other work).
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

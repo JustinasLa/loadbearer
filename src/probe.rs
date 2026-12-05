@@ -17,7 +17,25 @@ pub struct ProbeResult {
     /// 1-minute load average (Linux only).
     pub load1: Option<f64>,
     pub uname: String,
+    /// NVIDIA GPUs from nvidia-smi; empty when there is none or no driver.
+    #[serde(default)]
+    pub gpus: Vec<Gpu>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Gpu {
+    /// The index CUDA_VISIBLE_DEVICES uses.
+    pub index: u32,
+    pub name: String,
+    pub mem_mb: u64,
+    pub mem_used_mb: u64,
+    /// Utilization in percent at probe time.
+    pub util: u32,
+}
+
+/// Prints one `gpu <index>, <name>, <MiB>, <MiB used>, <util%>` line per GPU.
+const GPU_PROBE: &str = "command -v nvidia-smi >/dev/null 2>&1 && timeout 5 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r l; do echo \"gpu $l\"; done
+";
 
 const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
@@ -30,7 +48,7 @@ sleep 1
 read -r _ a b c d e f g h _ < /proc/stat
 t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
 echo "cpustat $((t2-t1)) $((i2-i1))"
-echo "lbprobe end"
+@GPU@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
@@ -39,16 +57,33 @@ const WINDOWS_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -s)"
 powershell.exe -NoProfile -NonInteractive -Command '$p = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "loadpct $p"; "memfree_kb " + (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory'
-echo "lbprobe end"
+@GPU@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
 
-pub fn probe_script(os: Os) -> &'static str {
-    match os {
+pub fn probe_script(os: Os) -> String {
+    let s = match os {
         Os::Linux => LINUX_PROBE,
         Os::Windows => WINDOWS_PROBE,
+    };
+    s.replace("@GPU@", GPU_PROBE)
+}
+
+/// `0, NVIDIA GeForce RTX 2070 SUPER, 8192, 1234, 5` (util may be `[N/A]`).
+fn parse_gpu(val: &str) -> Option<Gpu> {
+    let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+    if parts.len() < 5 {
+        return None;
     }
+    let n = parts.len();
+    Some(Gpu {
+        index: parts[0].parse().ok()?,
+        name: parts[1..n - 3].join(","),
+        mem_mb: parts[n - 3].parse().unwrap_or(0),
+        mem_used_mb: parts[n - 2].parse().unwrap_or(0),
+        util: parts[n - 1].parse().unwrap_or(0),
+    })
 }
 
 pub fn parse_probe(output: &str) -> Result<ProbeResult> {
@@ -58,6 +93,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut cpustat = None;
     let mut mem_kb = 0u64;
     let mut uname = String::new();
+    let mut gpus = Vec::new();
     let mut complete = false;
     for line in output.lines() {
         let line = line.trim();
@@ -71,6 +107,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
             "loadpct" => loadpct = val.parse::<f64>().ok(),
             "memfree_kb" => mem_kb = val.parse().unwrap_or(0),
             "uname" => uname = val.to_string(),
+            "gpu" => gpus.extend(parse_gpu(val)),
             "cpustat" => {
                 let mut it = val.split_whitespace().map(|x| x.parse::<f64>());
                 if let (Some(Ok(total)), Some(Ok(idle))) = (it.next(), it.next())
@@ -106,6 +143,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         mem_free_mb: mem_kb / 1024,
         load1,
         uname,
+        gpus,
     })
 }
 
@@ -142,6 +180,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_gpus() {
+        let out = "cores 16\ngpu 0, NVIDIA GeForce RTX 2070 SUPER, 8192, 1234, 5\r\ngpu 1, A100, 40960, 0, [N/A]\ngpu junk\nlbprobe end\n";
+        let p = parse_probe(out).unwrap();
+        assert_eq!(p.gpus.len(), 2);
+        assert_eq!(
+            p.gpus[0],
+            Gpu {
+                index: 0,
+                name: "NVIDIA GeForce RTX 2070 SUPER".into(),
+                mem_mb: 8192,
+                mem_used_mb: 1234,
+                util: 5,
+            }
+        );
+        assert_eq!((p.gpus[1].index, p.gpus[1].util), (1, 0));
+        assert!(
+            parse_probe("cores 2\nlbprobe end\n")
+                .unwrap()
+                .gpus
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gpu_probe_runs_without_nvidia_smi() {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "PATH=/nonexistent:/usr/bin:/bin; {}",
+                probe_script(Os::Linux)
+            ))
+            .output()
+            .unwrap();
+        let p = parse_probe(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        assert!(p.gpus.is_empty());
+    }
+
+    #[test]
     fn falls_back_to_loadavg_and_clamps() {
         let p = parse_probe("cores 4\nload1 9.0\nlbprobe end\n").unwrap();
         assert_eq!(p.busy, 4.0);
@@ -160,6 +236,7 @@ mod tests {
     fn scripts_are_wrapped() {
         for os in [Os::Linux, Os::Windows] {
             let s = probe_script(os);
+            assert!(s.contains("nvidia-smi") && !s.contains("@GPU@"));
             assert!(s.starts_with("main() {"));
             assert!(s.trim_end().ends_with("main </dev/null 2>&1"));
         }
