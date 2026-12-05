@@ -121,16 +121,19 @@ pub async fn ensure_master(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Resul
         Ok(Ok(s)) => Err(anyhow!(
             "ssh {alias} failed (exit {}): {}",
             s.code().unwrap_or(-1),
-            detail
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
+            last_line(&detail)
         )),
         Ok(Err(e)) => Err(anyhow!("cannot run ssh: {e}")),
         Err(_) => Err(anyhow!("ssh {alias} timed out")),
     }
+}
+
+/// The last line of `s` that isn't blank (ssh puts the reason there).
+pub fn last_line(s: &str) -> &str {
+    s.lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 /// A command that reads a bash script on stdin and runs it on `host`.
