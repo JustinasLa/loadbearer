@@ -15,6 +15,7 @@ lb run --priority high -- 'cargo check'           #    quick check jumps the que
 lb shard -n 400 --priority low -- './sim $LB_SHARD'   #  big background sweep: yields to everyone else
 lb shard --auto --gpus 1 -- './render --part $LB_SHARD'  #  one shard per free GPU
 lb run --requires colab --gpus 1 -- 'nvidia-smi'   #    on a Google Colab runtime (only while its notebook runs)
+lb run --secret GH_TOKEN -- './deploy.sh'          #    pass $GH_TOKEN from your env; never saved or shown
 lb hosts                                           # 4. machines, status, free slots
 lb each -- 'uname -a'                              #    once on every online machine
 lb status                                          # 5. recent jobs
@@ -28,6 +29,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
 - `--priority low|normal|high` (default normal, also for batch/shard): queued jobs start highest priority first, then oldest first. Running jobs are never stopped. A waiting job keeps lower-priority jobs off the room it needs, so a wide `--cpus 8` job still gets its turn. Use `low` for big sweeps, `high` only for short jobs someone is waiting on.
 - `--repo URL --rev REV` check out code into the job dir first · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
+- `--secret NAME` (repeatable) passes your `$NAME` to the job without saving or showing it: `lb status`/`--json` show `NAME=***`. Use it for tokens instead of `--env`. `--secret NAME=VALUE` works too but lands in shell history. A queued job with secrets fails (`error_kind` `secrets_lost`) if the daemon restarts before it runs: resubmit it.
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
 - Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
