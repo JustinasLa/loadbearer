@@ -7,7 +7,7 @@
 lb run -- 'cargo test --release'                   # 1. CI step: streams output, exits with the job's code
 lb run --cpus 4 -- 'make -j$LB_CPUS'               #    multi-core job: tell the tool how many cores it got
 lb run --repo https://github.com/me/app.git --rev main --requires linux -- 'make test'
-lb run --repo https://github.com/me/app.git --requires linux -- 'CARGO_TARGET_DIR=$LB_CACHE/target cargo test'  # incremental: 2nd run takes seconds
+lb run --repo https://github.com/me/app.git --requires linux -- 'CARGO_TARGET_DIR=$LB_CACHE/target cargo test'  # deps stay built between jobs
 lb batch jobs.txt                                  # 2. fan out: one command per line, summary at the end
 lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation over all free slots
 lb shard -n 40 --timeout 2h -- 'python sim.py --seed $LB_SHARD'
@@ -54,7 +54,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - A job holds `--cpus` slots but nothing stops it using every core: pass `$LB_CPUS` to parallel tools (`make -j$LB_CPUS`, `cargo build -j $LB_CPUS`, `cargo test -j $LB_CPUS -- --test-threads=$LB_CPUS`, `pytest -n $LB_CPUS`) and ask for as many `--cpus` as it will use.
 - Jobs run at low CPU priority (nice 10; below-normal on Windows; unrelated to `--priority`, which orders the queue) so the machines stay usable; a busy machine gives them less CPU. Timing-sensitive benchmarks: ask the user to set `low_cpu_priority = false` for that host.
 - Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
-- `$LB_CACHE` is a dir on that host kept between jobs: one per `--repo` (or `--cache-key`), else one shared `default`. Put build output there (`CARGO_TARGET_DIR=$LB_CACHE/target`, `npm_config_cache=$LB_CACHE/npm`). It is per host, may be empty (first job there, or evicted when the host's caches pass `cache_max_gb`, 20 GB), and jobs running at once share it: cargo locks its target dir, other tools may need their own lock or a subdir per job.
+- `$LB_CACHE` is a dir on that host kept between jobs: one per `--repo` (or `--cache-key`), else one shared `default`. Put build output there (`CARGO_TARGET_DIR=$LB_CACHE/target`, `npm_config_cache=$LB_CACHE/npm`). Cargo still rebuilds the repo's own crates (a fresh checkout has new mtimes). It is per host, may be empty (first job there, or evicted when the host's caches pass `cache_max_gb`, 20 GB), and jobs running at once share it: cargo locks its target dir, other tools may need their own lock or a subdir per job.
 - No stdin and no local files: use `--repo/--rev`. Private repos need git credentials on each host.
 - A job's log is capped (100 MB by default): past it, the log keeps the first and the last output and says `[lb] ... output cut`. Pipe chatty commands through `tail -n 200`, or save big output somewhere that lasts.
 - Windows hosts have no cargo/Rust: add `--requires linux` for Rust builds.
