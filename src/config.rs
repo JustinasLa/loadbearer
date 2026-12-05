@@ -232,6 +232,10 @@ pub struct Config {
     /// filesystem gets no new jobs.
     #[serde(default = "default_min_free_disk_mb")]
     pub min_free_disk_mb: u64,
+    /// Workers delete a host's `--repo` mirrors that no job has used for
+    /// this many days (0: keep them all).
+    #[serde(default = "default_prune_mirrors_days")]
+    pub prune_mirrors_days: u32,
     /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
     #[serde(default)]
     pub colab_dir: Option<String>,
@@ -278,6 +282,9 @@ fn default_max_log_mb() -> u64 {
 }
 fn default_min_free_disk_mb() -> u64 {
     1024
+}
+fn default_prune_mirrors_days() -> u32 {
+    14
 }
 
 impl Default for Config {
