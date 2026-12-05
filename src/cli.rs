@@ -1279,10 +1279,15 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             gb(h.mem_free_mb),
             gb(h.disk_free_mb),
             gpu_cell(h),
+            if h.tools.is_empty() {
+                "-".into()
+            } else {
+                h.tools.join(",")
+            },
             note.join("; "),
         ]);
     }
-    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU NOTE";
+    let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU TOOLS NOTE";
     print_table(&header.split(' ').collect::<Vec<_>>(), rows);
     if let Ok(h) = c.health().await
         && let (Some(dir), Some(free)) = (h["state_dir"].as_str(), h["state_dir_free_mb"].as_u64())
