@@ -720,6 +720,54 @@ async fn wide_job_is_not_starved_by_smaller_lower_priority_jobs() {
     assert!(before_on_small > 0, "small jobs waited needlessly");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_on_path_become_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("lbfaketool");
+    std::fs::write(&tool, "#!/bin/sh\necho fake tool ran\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // "withtool" has the tool on its job PATH; "dead" never answers a probe.
+    let with_tool = format!("PATH={}:$PATH bash -s", bin.display());
+    let f = start(
+        dir,
+        &[("withtool", 1, with_tool), ("plain", 1, bash())],
+        "tools = ['lbfaketool', 'lbmissingtool']\n[[host]]\nname = 'dead'\nshell = 'exit 1'\n",
+    )
+    .await;
+    let hs = f.client.hosts().await.unwrap();
+    let get = |n: &str| hs.iter().find(|h| h.name == n).unwrap();
+    assert_eq!(get("withtool").tools, ["lbfaketool"]);
+    assert!(get("withtool").tags.contains(&"lbfaketool".to_string()));
+    assert!(get("plain").tools.is_empty());
+    assert!(!get("plain").tags.contains(&"lbfaketool".to_string()));
+
+    // The job runs where the tool is, and finds it on its PATH.
+    let mut s = spec("lbfaketool");
+    s.requires = vec!["lbfaketool".into()];
+    let j = f.client.submit(&s).await.unwrap();
+    let done = wait_done(&f.client, &j.id, 20).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.host.as_deref(), Some("withtool"));
+    assert_eq!(log(&f.client, &j.id).await, "fake tool ran\n");
+
+    let no_host = |e: ClientError| matches!(e, ClientError::Api { ref code, .. } if code == "no_eligible_host");
+    // A tool no probed host has: no eligible host.
+    let mut s = spec("true");
+    s.requires = vec!["lbmissingtool".into(), "withtool".into()];
+    assert!(no_host(f.client.submit(&s).await.unwrap_err()));
+    // A host not probed yet might have it, so the job waits for it...
+    s.requires = vec!["lbmissingtool".into(), "dead".into()];
+    let queued = f.client.submit(&s).await.unwrap();
+    assert_eq!(queued.state, JobState::Queued);
+    f.client.cancel(&queued.id).await.unwrap();
+    // ...but not for a tag that isn't a tool the probe looks for.
+    s.requires = vec!["nope-not-a-tag".into(), "dead".into()];
+    assert!(no_host(f.client.submit(&s).await.unwrap_err()));
+}
+
 fn mode(p: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777

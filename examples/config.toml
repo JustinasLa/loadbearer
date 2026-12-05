@@ -14,13 +14,14 @@ probe_interval_secs = 10
 # max_log_mb = 100            # largest log one job may write; keeps its first and last output
 # min_free_disk_mb = 1024      # hosts with less free disk get no new jobs
 # prune_mirrors_days = 14      # delete --repo mirrors no job has used for this long (0: never)
+# tools = ["cargo", "go", "python3", "node", "docker", "blender"]  # on PATH -> a tag (--requires cargo)
 
 # This box: always on, runs the daemon. No ssh, jobs run locally.
 [[host]]
 name = "contabo"
 os = "linux"
 reserve_cores = 1              # it hosts other services; keep a core free
-tags = ["always-on", "cargo"]
+tags = ["always-on"]
 
 # Desktop PC. Windows 11, default ssh shell is PowerShell; jobs run in Git Bash.
 [[host]]

@@ -251,7 +251,12 @@ pub struct HostInfo {
     pub disk_low: bool,
     pub load1: Option<f64>,
     pub uname: Option<String>,
+    /// Every tag `--requires` matches: config tags, OS, host name, `gpu`,
+    /// `colab` and the tools found on PATH.
     pub tags: Vec<String>,
+    /// The configured tools the last good probe found on the job PATH.
+    #[serde(default)]
+    pub tools: Vec<String>,
     /// GPUs jobs may use, as last probed.
     #[serde(default)]
     pub gpus: Vec<GpuInfo>,

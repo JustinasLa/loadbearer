@@ -1,6 +1,6 @@
 //! `lb doctor`: check everything an agent or human needs and print exact fixes.
 
-use crate::api::HostStatus;
+use crate::api::{HostInfo, HostStatus};
 use crate::cli::{Ctx, print_json};
 use crate::config::Config;
 use serde::Serialize;
@@ -320,6 +320,11 @@ pub async fn run(ctx: &Ctx) -> i32 {
         }
     }
 
+    // Tools: say which configured tools no probed host has.
+    if let (Some(hs), Some(c)) = (&hosts, &cfg) {
+        checks.extend(tools_check(hs, &c.probe_tools()));
+    }
+
     // Agents
     let missing = crate::agents::missing_installs();
     checks.push(check(
@@ -358,4 +363,88 @@ pub async fn run(ctx: &Ctx) -> i32 {
         );
     }
     if ok { 0 } else { 1 }
+}
+
+/// Where each configured tool was found, as tags for `--requires`. Only a
+/// note: a tool no host has is fine until a job needs it. None until a host
+/// has been probed.
+fn tools_check(hosts: &[HostInfo], tools: &[String]) -> Option<Check> {
+    if tools.is_empty() || !hosts.iter().any(|h| h.cores.is_some()) {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for t in tools {
+        let on: Vec<&str> = hosts
+            .iter()
+            .filter(|h| h.tools.contains(t))
+            .map(|h| h.name.as_str())
+            .collect();
+        if on.is_empty() {
+            missing.push(t.as_str());
+        } else {
+            found.push(format!("{t} on {}", on.join(",")));
+        }
+    }
+    let mut detail = found.join("; ");
+    if !missing.is_empty() {
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(&format!(
+            "no host has {} (--requires {} fails with exit 76)",
+            missing.join(", "),
+            missing[0]
+        ));
+    }
+    // Still ok: the fix is only a hint.
+    Some(Check {
+        name: "tools".into(),
+        ok: true,
+        fix: (!missing.is_empty()).then(|| {
+            "install it on a host so the job shell finds it on PATH, or drop it from `tools` in the config"
+                .to_string()
+        }),
+        detail,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(name: &str, probed: bool, tools: &[&str]) -> HostInfo {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "ssh": null, "os": "linux", "status": "online",
+            "enabled": true, "suspect": false,
+            "cores": if probed { Some(4) } else { None }, "slots": null,
+            "reserve": 0, "used": 0, "running_jobs": 0, "external": 0, "free": 0,
+            "busy": null, "mem_free_mb": null, "load1": null, "uname": null,
+            "tags": [], "tools": tools, "last_error": null, "last_probe_secs_ago": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn notes_tools_no_host_has() {
+        let tools: Vec<String> = ["cargo", "node", "blender"].map(String::from).to_vec();
+        let hs = [
+            host("a", true, &["cargo", "node"]),
+            host("b", true, &["node"]),
+        ];
+        let c = tools_check(&hs, &tools).unwrap();
+        assert!(c.ok);
+        assert_eq!(
+            c.detail,
+            "cargo on a; node on a,b; no host has blender (--requires blender fails with exit 76)"
+        );
+        assert!(c.fix.is_some());
+        let all = tools_check(&hs, &tools[..2]).unwrap();
+        assert!(all.fix.is_none());
+        assert!(
+            tools_check(&[host("a", false, &[])], &tools).is_none(),
+            "not probed yet"
+        );
+        assert!(tools_check(&hs, &[]).is_none());
+    }
 }

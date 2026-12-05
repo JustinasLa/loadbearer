@@ -21,8 +21,8 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 
 ## Internals
 
-- **Daemon** (`lb serve`) runs on an always-on machine. It probes every host every `probe_interval_secs` (10 s) with a timeout: core count, busy cores, free memory and free disk (Linux: `nproc`, a 1 s `/proc/stat` sample, `/proc/loadavg`, `MemAvailable`; Windows Git Bash: `nproc` plus PowerShell `Win32_Processor.LoadPercentage` and `Win32_OperatingSystem.FreePhysicalMemory`; both: GNU `df` on the filesystem that holds `base_dir`, or its nearest existing parent). A host with less than `min_free_disk_mb` free gets no new jobs until a later probe finds room; `lb hosts` says so in its NOTE column, and `lb doctor` warns below 5 GB, for the hosts and for the daemon's `state_dir`. A host that fails `offline_after` probes in a row goes offline and comes back on the next good probe.
-- **Scheduler**: a job needs `cpus` slots and must match its `requires` tags (the OS name and the host name always count as tags). A host's capacity is `slots - reserve_cores`; its load is our running cpus plus busy cores that aren't ours (rounded down). Each job goes to the eligible online host with the lowest `(used + external + cpus) / capacity`, so N identical jobs split in proportion to capacity. Jobs that don't fit wait in the queue (see **Queue order**). Slots are bookkeeping, not a hard limit: a job gets its count in `LB_CPUS` and should size its own parallelism with it (`make -j$LB_CPUS`, `cargo test -j $LB_CPUS`); lb sets no tool-specific variables such as `MAKEFLAGS`. A **dedicated** host (Colab hosts by default) only takes jobs that require its name or one of its own tags.
+- **Daemon** (`lb serve`) runs on an always-on machine. It probes every host every `probe_interval_secs` (10 s) with a timeout: core count, busy cores, free memory and free disk (Linux: `nproc`, a 1 s `/proc/stat` sample, `/proc/loadavg`, `MemAvailable`; Windows Git Bash: `nproc` plus PowerShell `Win32_Processor.LoadPercentage` and `Win32_OperatingSystem.FreePhysicalMemory`; both: GNU `df` on the filesystem that holds `base_dir`, or its nearest existing parent; and which of the configured `tools` are on PATH). The probe runs through the same shell as jobs, so it sees the same `PATH`; it looks each tool up with bash's `hash` (no fork) and ignores the Microsoft Store's `python3` stand-in that only says "Python was not found". A host with less than `min_free_disk_mb` free gets no new jobs until a later probe finds room; `lb hosts` says so in its NOTE column, and `lb doctor` warns below 5 GB, for the hosts and for the daemon's `state_dir`. A host that fails `offline_after` probes in a row goes offline and comes back on the next good probe.
+- **Scheduler**: a job needs `cpus` slots and must match its `requires` tags (the OS name and the host name always count as tags, and so does each tool the last good probe found, e.g. `cargo`). Before a host's first good probe it has no tool tags; a job asking for a tool can still be submitted while some host hasn't answered yet, and waits for it. Once every host has been probed, a tool no host has fails with "no eligible host" (exit 76). A host's capacity is `slots - reserve_cores`; its load is our running cpus plus busy cores that aren't ours (rounded down). Each job goes to the eligible online host with the lowest `(used + external + cpus) / capacity`, so N identical jobs split in proportion to capacity. Jobs that don't fit wait in the queue (see **Queue order**). Slots are bookkeeping, not a hard limit: a job gets its count in `LB_CPUS` and should size its own parallelism with it (`make -j$LB_CPUS`, `cargo test -j $LB_CPUS`); lb sets no tool-specific variables such as `MAKEFLAGS`. A **dedicated** host (Colab hosts by default) only takes jobs that require its name or one of its own tags.
 - **Queue order**: each job has a priority, `low`, `normal` (the default, also for `batch` and `shard`) or `high`. The queue is tried highest priority first, then oldest first, then in submission order; a job requeued after a lost connection goes back to that place. The order comes from fields saved in `jobs.json`, so queued jobs keep it across a daemon restart. A job that doesn't fit yet doesn't hold up the jobs behind it, and a running job is never stopped for a more important one. To stop small jobs from taking every slot that frees while a wide job (`--cpus 8`) waits, a waiting job **claims** its cpus and GPUs on every host it could ever run on, and jobs of lower priority only start in the room left after the claims. Jobs of the same priority still fill gaps around it, and lower-priority jobs keep using hosts the waiting job can't run on. `lb status` shows a `PRIO` column when some job isn't normal; `--json` jobs always carry `priority`.
 - **GPUs**: the probe also runs `nvidia-smi` (index, name, memory, utilization). A job with `--gpus N` needs N whole GPUs on one host that are neither held by another lb job nor at 50%+ utilization from other work (a game, another render). It gets them to itself and finds their indices in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with a usable GPU get the tag `gpu`; `gpus = 0` in the config keeps jobs off a host's GPUs.
 - **Colab**: a Google Colab runtime can't take incoming connections, so its notebook opens a reverse ssh tunnel to the daemon's machine and lb reaches it at `root@127.0.0.1:<port>` with a pinned host key. It is online only while the notebook runs. See [COLAB.md](COLAB.md).
@@ -60,6 +60,7 @@ Default path `~/.config/loadbearer/config.toml` (override with `--config` or `LB
 | `min_free_disk_mb` | 1024 | A host with less free disk than this (on its `base_dir` filesystem) gets no new jobs. Running jobs carry on. |
 | `prune_mirrors_days` | 14 | Delete a host's `--repo` mirrors (in `base_dir/cache`) that no job has used for this many days. 0 keeps them all. |
 | `colab_dir` | `colab/` next to the config | Keys and files for Colab hosts. |
+| `tools` | `["cargo", "go", "python3", "node", "docker", "blender"]` | Commands the probe looks for on each host's job `PATH`; each one found becomes a tag. Can't be an OS, `gpu`, `colab` or a host name (a default tool named like a host is left out). `[]` turns it off. |
 
 Each `[[host]]`:
 
@@ -72,7 +73,7 @@ Each `[[host]]`:
 | `slots` | probed cores | Job slots. |
 | `gpus` | NVIDIA GPUs found | GPUs jobs may use. 0 keeps jobs off them. |
 | `reserve_cores` | 0 | Slots kept free (e.g. for other services). |
-| `tags` | `[]` | Extra tags for `--requires`. |
+| `tags` | `[]` | Extra tags for `--requires` (on top of the OS, the name and the tools found). |
 | `enabled` | true | Start drained when false. |
 | `dedicated` | false (true for Colab) | Only take jobs that require this host's name or one of its own tags. |
 | `colab` | none | `{ port = 22001 }`: a Colab runtime whose tunnel lands on that loopback port. Leave `ssh` out. `lb colab setup` adds it. |
@@ -87,8 +88,8 @@ Each `[[host]]`:
 `lb --help` and every `lb <command> --help` include examples; `lb guide` is the short version. Every command takes `--json`.
 
 ```sh
-# CI step: check out a revision, run tests on a Linux host, fail the step if they fail
-lb run --repo https://github.com/me/app.git --rev "$GITHUB_SHA" --requires linux --timeout 30m -- 'cargo test --locked'
+# CI step: check out a revision, run tests on a host with cargo, fail the step if they fail
+lb run --repo https://github.com/me/app.git --rev "$GITHUB_SHA" --requires cargo --timeout 30m -- 'cargo test --locked'
 
 # Batch: one command per line; prints a per-job summary (host, exit code, time)
 printf 'make lint\nmake test\nmake docs\n' | lb batch -
@@ -102,7 +103,7 @@ lb shard -n 400 --priority low -- './sim --part $LB_SHARD'
 lb run --priority high -- 'cargo check'
 
 # Incremental builds: LB_CACHE is kept between jobs (one per repo per host)
-lb run --repo https://github.com/me/app.git --requires linux -- 'CARGO_TARGET_DIR=$LB_CACHE/target cargo test'
+lb run --repo https://github.com/me/app.git --requires cargo -- 'CARGO_TARGET_DIR=$LB_CACHE/target cargo test'
 
 # Every machine once; pin to one machine with --requires <host>
 lb each -- 'uname -a'
@@ -140,7 +141,7 @@ API (JSON): `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or 
 
 ## Limitations
 
-- Windows hosts have no cargo/Rust here, so Rust CI must `--requires linux` until it is installed there.
+- A tool tag only means the command is on the job's `PATH`: not its version, and not that it works (`docker` with Docker Desktop stopped still counts). Tools are found when their name is the command (`python3`, not `python`), and only those in `tools`; add others there or tag hosts by hand.
 - Private repos need git credentials (credential helper or deploy key) on each host.
 - A mirror is pruned by time since a job last used it, not by size, and only on hosts that run jobs. A job that runs longer than `prune_mirrors_days` could lose the mirror its shared clone reads objects from.
 - Jobs get no stdin and no local files: use `--repo`, or write results somewhere shared.
