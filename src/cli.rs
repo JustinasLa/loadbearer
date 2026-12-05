@@ -6,6 +6,7 @@ use crate::api::{
 };
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
+use crate::scheduler::GpuView;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -191,6 +192,12 @@ pub struct JobOpts {
     /// Whole GPUs each job needs to itself (sets CUDA_VISIBLE_DEVICES).
     #[arg(long, value_name = "N")]
     pub gpus: Option<u32>,
+    /// RAM each job needs free on its host (e.g. 512M, 4G).
+    #[arg(long, value_parser = parse_size, value_name = "SIZE")]
+    pub mem: Option<u64>,
+    /// With --gpus: only GPUs with at least this much memory (e.g. 10G).
+    #[arg(long, requires = "gpus", value_parser = parse_size, value_name = "SIZE")]
+    pub gpu_mem: Option<u64>,
     /// Kill a job after it has run this long (e.g. 90, 90s, 10m, 2h).
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
     pub timeout: Option<u64>,
@@ -234,6 +241,8 @@ impl JobOpts {
             name: self.name.clone(),
             cpus: self.cpus,
             gpus: self.gpus,
+            mem_mb: self.mem,
+            gpu_mem_mb: self.gpu_mem,
             requires: self.requires.clone(),
             env: self.env.iter().cloned().collect::<BTreeMap<_, _>>(),
             secrets: Secrets(
@@ -370,6 +379,29 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
         .filter(|n| *n > 0)
         .map(|n| n * mult)
         .ok_or_else(|| format!("{s:?} is not a duration like 90, 90s, 10m, 2h"))
+}
+
+/// A memory size in MiB: `512M`, `4G`, `1.5G`, `2T` (also `4GB`, `4GiB`).
+/// Units are binary; a bare number is rejected so `4` can't mean 4 MiB.
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let bad = || format!("{s:?} is not a size like 512M, 4G or 1.5G");
+    let t = s.trim().to_ascii_uppercase();
+    let t = t
+        .strip_suffix("IB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(&t);
+    let (num, mult) = match t.char_indices().last() {
+        Some((i, 'K')) => (&t[..i], 1.0 / 1024.0),
+        Some((i, 'M')) => (&t[..i], 1.0),
+        Some((i, 'G')) => (&t[..i], 1024.0),
+        Some((i, 'T')) => (&t[..i], 1024.0 * 1024.0),
+        _ => return Err(bad()),
+    };
+    let n: f64 = num.trim().parse().map_err(|_| bad())?;
+    if !n.is_finite() || n <= 0.0 {
+        return Err(bad());
+    }
+    Ok((n * mult).ceil() as u64)
 }
 
 fn parse_env(s: &str) -> Result<(String, String), String> {
@@ -903,19 +935,33 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
         (None, _) => {
             let cpus = a.job.cpus.unwrap_or(1).max(1);
             let gpus = a.job.gpus.unwrap_or(0);
+            let mem = a.job.mem.unwrap_or(0);
+            let gpu_mem = a.job.gpu_mem.unwrap_or(0);
             let hosts = c.hosts().await?;
             let n: u32 = hosts
                 .iter()
                 .filter(|h| takes(h, &a.job.requires))
-                .map(|h| match gpus {
-                    0 => h.free / cpus,
-                    g => (h.free / cpus).min(h.gpus_free / g),
+                .map(|h| {
+                    let mut n = h.free / cpus;
+                    if gpus > 0 {
+                        let free = h
+                            .gpus
+                            .iter()
+                            .filter(|g| g.state == "free" && GpuView::fits(g.mem_mb, gpu_mem))
+                            .count() as u32;
+                        n = n.min(free / gpus);
+                    }
+                    if mem > 0 {
+                        let room = mem_room(h);
+                        n = n.min((room / mem).min(u32::MAX as u64) as u32);
+                    }
+                    n
                 })
                 .sum();
             if n == 0 {
                 return Err(Fail::new(
                     exit::NO_HOST,
-                    "no free slots on matching hosts right now.\nFix: pass -n N to queue N shards anyway, or check `lb hosts`.",
+                    "no room on matching hosts right now (free slots, and GPUs or memory if asked for).\nFix: pass -n N to queue N shards anyway, or check `lb hosts`.",
                 ));
             }
             n
@@ -937,6 +983,11 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     }
     send_here(ctx, &c, &a.job, &mut specs).await?;
     submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}")).await
+}
+
+/// RAM a `--mem` job can count on there now (what the scheduler checks).
+fn mem_room(h: &HostInfo) -> u64 {
+    h.mem_free_mb.unwrap_or(0).saturating_sub(h.mem_reserved_mb)
 }
 
 /// Would `host` take a job with these `requires` (tags and dedicated opt-in)?
@@ -1327,7 +1378,7 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             h.used.to_string(),
             h.free.to_string(),
             h.busy.map(|b| format!("{b:.1}")).unwrap_or("-".into()),
-            gb(h.mem_free_mb),
+            mem_cell(h),
             gb(h.disk_free_mb),
             gpu_cell(h),
             if h.tools.is_empty() {
@@ -1352,6 +1403,15 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
 fn gb(mb: Option<u64>) -> String {
     mb.map(|m| format!("{:.1}G", m as f64 / 1024.0))
         .unwrap_or("-".into())
+}
+
+/// `5.5G/16G`: free for `--mem` jobs now, then physical RAM.
+fn mem_cell(h: &HostInfo) -> String {
+    match (h.mem_free_mb, h.mem_total_mb) {
+        (None, _) => "-".into(),
+        (Some(_), None) => gb(Some(mem_room(h))),
+        (Some(_), Some(t)) => format!("{}/{}G", gb(Some(mem_room(h))), (t as f64 / 1024.0).round()),
+    }
 }
 
 /// `1/1 RTX 2070 SUPER 8G`: free/total, then the model (or `2x A100 40G`).
@@ -1461,6 +1521,40 @@ mod tests {
         assert_eq!(parse_duration("2h"), Ok(7200));
         assert!(parse_duration("abc").is_err());
         assert!(parse_duration("0").is_err());
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("512M"), Ok(512));
+        assert_eq!(parse_size("4G"), Ok(4096));
+        assert_eq!(parse_size("4gb"), Ok(4096));
+        assert_eq!(parse_size(" 4GiB "), Ok(4096));
+        assert_eq!(parse_size("1.5G"), Ok(1536));
+        assert_eq!(parse_size("2T"), Ok(2 * 1024 * 1024));
+        assert_eq!(parse_size("100K"), Ok(1), "rounds up to whole MiB");
+        for bad in ["4", "G", "0G", "-1G", "4X", "", "nanG"] {
+            assert!(parse_size(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mem_flags_build_spec() {
+        let args = "lb run --gpus 1 --mem 4G --gpu-mem 10G -- x";
+        let c = Cli::try_parse_from(args.split(' ')).unwrap();
+        let Cmd::Run(a) = c.cmd else { panic!() };
+        let s = a.job.spec("x".into());
+        assert_eq!((s.mem_mb, s.gpu_mem_mb), (Some(4096), Some(10240)));
+        assert!(
+            Cli::try_parse_from("lb run --gpu-mem 10G -- x".split(' ')).is_err(),
+            "--gpu-mem needs --gpus"
+        );
+        for cmd in ["batch f", "shard -n 2 -- x", "each -- x"] {
+            let args = format!("lb {cmd}");
+            let mut v: Vec<&str> = args.split(' ').collect();
+            v.insert(2, "--mem");
+            v.insert(3, "1G");
+            assert!(Cli::try_parse_from(&v).is_ok(), "{v:?}");
+        }
     }
 
     #[test]
