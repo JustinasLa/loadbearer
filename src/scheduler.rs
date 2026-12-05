@@ -237,7 +237,7 @@ pub fn unplaceable_reason(hosts: &[HostView], d: &Demand) -> String {
 pub fn fmt_mb(mb: u64) -> String {
     if mb < 1024 {
         format!("{mb}M")
-    } else if mb % 1024 == 0 {
+    } else if mb.is_multiple_of(1024) {
         format!("{}G", mb / 1024)
     } else {
         format!("{:.1}G", mb as f64 / 1024.0)

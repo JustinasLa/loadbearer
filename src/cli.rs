@@ -942,20 +942,16 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
                 .iter()
                 .filter(|h| takes(h, &a.job.requires))
                 .map(|h| {
-                    let mut n = h.free / cpus;
-                    if gpus > 0 {
-                        let free = h
-                            .gpus
-                            .iter()
-                            .filter(|g| g.state == "free" && GpuView::fits(g.mem_mb, gpu_mem))
-                            .count() as u32;
-                        n = n.min(free / gpus);
-                    }
-                    if mem > 0 {
-                        let room = mem_room(h);
-                        n = n.min((room / mem).min(u32::MAX as u64) as u32);
-                    }
-                    n
+                    let free_gpus = h
+                        .gpus
+                        .iter()
+                        .filter(|g| g.state == "free" && GpuView::fits(g.mem_mb, gpu_mem))
+                        .count() as u32;
+                    let by_gpu = free_gpus.checked_div(gpus).unwrap_or(u32::MAX);
+                    let by_mem = mem_room(h).checked_div(mem).unwrap_or(u64::MAX);
+                    (h.free / cpus)
+                        .min(by_gpu)
+                        .min(by_mem.min(u32::MAX as u64) as u32)
                 })
                 .sum();
             if n == 0 {
