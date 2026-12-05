@@ -23,6 +23,8 @@ const KEEP_FINISHED: usize = 2000;
 /// How long to wait for a job to exit after asking the host to kill it.
 const KILL_GRACE: Duration = Duration::from_secs(30);
 const MAX_LOG_CHUNK: usize = 256 * 1024;
+/// Concurrent probe/cancel sessions per host.
+const CTL_SESSIONS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -69,6 +71,11 @@ struct HostRt {
     used: u32,
     running: u32,
     mux: Vec<u32>,
+    /// One lock per ssh pool so only one connection sets up its master.
+    mux_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
+    ctl_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Caps concurrent probe/cancel sessions (sshd MaxSessions is 10).
+    ctl_sem: Arc<tokio::sync::Semaphore>,
     probing: bool,
 }
 
@@ -106,6 +113,7 @@ impl HostRt {
             i
         } else {
             self.mux.push(1);
+            self.mux_locks.push(Arc::new(tokio::sync::Mutex::new(())));
             self.mux.len() - 1
         }
     }
@@ -200,6 +208,9 @@ impl Daemon {
                 used: 0,
                 running: 0,
                 mux: Vec::new(),
+                mux_locks: Vec::new(),
+                ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
+                ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
                 probing: false,
             })
             .collect();
@@ -275,9 +286,9 @@ impl Daemon {
                 422,
                 "no_eligible_host",
                 format!(
-                    "no configured host has {} free slot(s) and tags {:?}; see `lb hosts`",
-                    spec.cpus(),
-                    spec.requires
+                    "no configured host has tags {:?} and at least {} slot(s); see `lb hosts` for hosts and tags",
+                    spec.requires,
+                    spec.cpus()
                 ),
             ));
         }
@@ -424,19 +435,19 @@ impl Daemon {
             (h.cfg.clone(), h.used)
         };
         let timeout = Duration::from_secs(self.cfg.probe_timeout_secs);
-        let res =
-            transport::run_script(&cfg, &self.mux_dir(), probe::probe_script(cfg.os), timeout)
-                .await
-                .and_then(|out| {
-                    probe::parse_probe(&out.stdout).map_err(|e| {
-                        let err = out.stderr.trim();
-                        if err.is_empty() {
-                            e
-                        } else {
-                            anyhow::anyhow!("{}", last_line(err))
-                        }
-                    })
-                });
+        let res = self
+            .ctl_script(idx, probe::probe_script(cfg.os), timeout)
+            .await
+            .and_then(|out| {
+                probe::parse_probe(&out.stdout).map_err(|e| {
+                    let err = out.stderr.trim();
+                    if err.is_empty() {
+                        e
+                    } else {
+                        anyhow::anyhow!("{}", last_line(err))
+                    }
+                })
+            });
         let mut inner = self.lock();
         let offline_after = self.cfg.offline_after.max(1);
         let h = &mut inner.hosts[idx];
@@ -584,15 +595,21 @@ impl Daemon {
             repo: job.spec.repo.as_deref(),
             rev: job.spec.rev.as_deref(),
         });
+        if let Err(e) = self.warm(hi, Mux::Job(mux)).await {
+            // The job's own connection attempt will fail and be retried.
+            tracing::debug!(host = %host.name, "ssh master: {e:#}");
+        }
         let outcome = self
-            .execute(&id, &host, mux, &script, stop_rx, job.spec.timeout_secs)
+            .execute(&id, hi, &host, mux, &script, stop_rx, job.spec.timeout_secs)
             .await;
         self.finish_attempt(&id, hi, mux, outcome);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         self: &Arc<Self>,
         id: &str,
+        hi: usize,
         host: &HostConfig,
         mux: usize,
         script: &str,
@@ -647,7 +664,7 @@ impl Daemon {
                             if let Some(s) = s {
                                 stop = Some(s);
                                 self.note(id, "[lb] cancel requested\n");
-                                self.remote_cancel(host, id);
+                                self.remote_cancel(hi, id, true);
                                 kill_at = Some(Instant::now() + KILL_GRACE);
                             }
                         }
@@ -657,7 +674,7 @@ impl Daemon {
                 _ = tokio::time::sleep_until(timeout_at.unwrap_or(far).into()), if timeout_at.is_some() && stop.is_none() => {
                     stop = Some(Stop::Timeout);
                     self.note(id, &format!("[lb] timed out after {}s\n", timeout_secs.unwrap_or(0)));
-                    self.remote_cancel(host, id);
+                    self.remote_cancel(hi, id, true);
                     kill_at = Some(Instant::now() + KILL_GRACE);
                 }
                 _ = tokio::time::sleep_until(kill_at.unwrap_or(far).into()), if kill_at.is_some() => {
@@ -683,15 +700,49 @@ impl Daemon {
         }
     }
 
-    /// Ask the host to kill the job's process tree (best effort, in the background).
-    fn remote_cancel(&self, host: &HostConfig, id: &str) {
-        let host = host.clone();
-        let script = script::cancel_script(host.os, &host.base_dir(), id);
-        let mux_dir = self.mux_dir();
+    /// Bring up the ssh control master for a pool, one connection at a time.
+    async fn warm(&self, hi: usize, mux: Mux) -> Result<()> {
+        let (cfg, lock) = {
+            let inner = self.lock();
+            let h = &inner.hosts[hi];
+            let lock = match mux {
+                Mux::Control => h.ctl_lock.clone(),
+                Mux::Job(n) => h.mux_locks[n].clone(),
+            };
+            (h.cfg.clone(), lock)
+        };
+        if cfg.is_local() {
+            return Ok(());
+        }
+        let _guard = lock.lock().await;
+        transport::ensure_master(&cfg, &self.mux_dir(), mux).await
+    }
+
+    /// Run a short script (probe, cancel) over the host's control connection.
+    async fn ctl_script(
+        &self,
+        hi: usize,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<transport::ScriptOutput> {
+        let (cfg, sem) = {
+            let inner = self.lock();
+            (inner.hosts[hi].cfg.clone(), inner.hosts[hi].ctl_sem.clone())
+        };
+        let _permit = sem.acquire_owned().await?;
+        self.warm(hi, Mux::Control).await?;
+        transport::run_script(&cfg, &self.mux_dir(), script, timeout).await
+    }
+
+    /// Ask the host to kill the job's process tree (best effort, in the
+    /// background). `keep_flag` also stops a job that hasn't started yet.
+    fn remote_cancel(self: &Arc<Self>, hi: usize, id: &str, keep_flag: bool) {
+        let host = self.lock().hosts[hi].cfg.clone();
+        let script = script::cancel_script(host.os, &host.base_dir(), id, keep_flag);
         let log = self.log_path(id);
+        let d = self.clone();
         tokio::spawn(async move {
-            let res =
-                transport::run_script(&host, &mux_dir, &script, Duration::from_secs(30)).await;
+            let res = d.ctl_script(hi, &script, Duration::from_secs(30)).await;
             let line = match res {
                 Ok(o) => format!("[lb] {} on {}\n", o.stdout.trim(), host.name),
                 Err(e) => format!("[lb] cancel on {} failed: {e:#}\n", host.name),
@@ -706,7 +757,6 @@ impl Daemon {
         let now = now_ms();
         let mut notes = String::new();
         let mut reprobe = false;
-        let mut cleanup_host = None;
         {
             let mut inner = self.lock();
             let inner = &mut *inner;
@@ -735,7 +785,6 @@ impl Daemon {
                     host.suspect = true;
                     host.last_error = Some(msg.clone());
                     reprobe = true;
-                    cleanup_host = Some(host.cfg.clone());
                     let retries = job.spec.retries.unwrap_or(retries_default);
                     if job.attempts <= retries {
                         notes += "[lb] requeued on another host\n";
@@ -756,9 +805,10 @@ impl Daemon {
         if !notes.is_empty() {
             self.note(id, &notes);
         }
-        if let Some(h) = cleanup_host {
-            // The connection died; the job may still be running there.
-            self.remote_cancel(&h, id);
+        if o.exit.is_none() {
+            // No exit marker: the job may still be running there, or a cancel
+            // flag may be waiting for a job that never arrived. Clean up both.
+            self.remote_cancel(hi, id, false);
         }
         if reprobe {
             let d = self.clone();
@@ -985,6 +1035,9 @@ mod tests {
             used: 0,
             running: 0,
             mux: Vec::new(),
+            mux_locks: Vec::new(),
+            ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
             probing: false,
         };
         let slots: Vec<usize> = (0..20).map(|_| h.acquire_mux()).collect();
