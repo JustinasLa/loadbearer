@@ -14,7 +14,16 @@ struct Fixture {
 
 /// hosts: (name, slots, shell)
 async fn start(dir: tempfile::TempDir, hosts: &[(&str, u32, String)], extra: &str) -> Fixture {
-    let d = dir.path();
+    let cfg = Config::parse(&config(dir.path(), hosts, extra)).unwrap();
+    let token = cfg.token.clone();
+    let (addr, _daemon) = loadbearer::server::start(cfg).await.unwrap();
+    let client = Client::new(&format!("http://{addr}"), token);
+    wait_online(&client, hosts.len()).await;
+    Fixture { _dir: dir, client }
+}
+
+/// A config with its state and the hosts' dirs in `d`, listening on any port.
+fn config(d: &Path, hosts: &[(&str, u32, String)], extra: &str) -> String {
     let mut toml = format!(
         "listen = \"127.0.0.1:0\"\nprobe_interval_secs = 1\nprobe_timeout_secs = 10\nstate_dir = \"{}\"\n{extra}\n",
         d.join("state").display()
@@ -25,12 +34,7 @@ async fn start(dir: tempfile::TempDir, hosts: &[(&str, u32, String)], extra: &st
             d.join(name).display()
         );
     }
-    let cfg = Config::parse(&toml).unwrap();
-    let token = cfg.token.clone();
-    let (addr, _daemon) = loadbearer::server::start(cfg).await.unwrap();
-    let client = Client::new(&format!("http://{addr}"), token);
-    wait_online(&client, hosts.len()).await;
-    Fixture { _dir: dir, client }
+    toml
 }
 
 async fn wait_online(c: &Client, n: usize) {
@@ -920,4 +924,228 @@ async fn queued_jobs_with_secrets_fail_after_a_restart() {
     assert!(j.error.unwrap().contains("submit it again"));
     let j = wait_done(&f.client, "plain", 30).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+}
+
+fn pgrep(pattern: &str) -> bool {
+    let ps = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .unwrap();
+    !ps.stdout.is_empty()
+}
+
+fn saved_jobs(dir: &Path) -> Vec<Job> {
+    serde_json::from_slice(&std::fs::read(dir.join("state/jobs.json")).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_job_runs_again_after_a_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("h", 2, bash())], "");
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 1).await;
+    // The first attempt hangs; the second one finishes.
+    let sleep = format!("sleep 41.{}", std::process::id());
+    let m = dir.path().join("first-ran");
+    let cmd = format!(
+        "if [ -e '{m}' ]; then echo second; exit 0; fi; touch '{m}'; echo first; {sleep}; echo survived",
+        m = m.display()
+    );
+    let id = c1.submit(&spec(&cmd)).await.unwrap().id;
+    let t = Instant::now();
+    while !log(&c1, &id).await.contains("first") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The next daemon will listen here. A client follows the job there
+    // through the restart, starting while nothing listens.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let c2 = Client::new(&format!("http://127.0.0.1:{port}"), None);
+    let follow_id = id.clone();
+    let follower = tokio::spawn(async move { c2.wait(&follow_id).await });
+
+    // A clean stop (SIGTERM) kills the attempt and saves the job as queued.
+    first.shutdown(Duration::from_secs(15)).await;
+    assert!(!pgrep(&sleep), "the first attempt is still running");
+    let saved = saved_jobs(dir.path());
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].state, JobState::Queued, "{saved:?}");
+    assert_eq!(saved[0].attempts, 1);
+    assert_eq!(saved[0].exit_code, None);
+
+    let toml = toml.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
+    let (_, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(40), follower)
+        .await
+        .expect("the follower never finished")
+        .unwrap()
+        .expect("the follower gave up");
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 2);
+    let c = Client::new(&format!("http://127.0.0.1:{port}"), None);
+    let text = log(&c, &id).await;
+    assert!(text.starts_with("first\n"), "{text}");
+    assert!(text.contains("[lb] the daemon is stopping"), "{text}");
+    assert!(
+        text.contains("runs again when the daemon is back"),
+        "{text}"
+    );
+    assert!(text.ends_with("second\n"), "{text}");
+    assert!(!text.contains("survived"), "{text}");
+}
+
+/// Start a process in its own group that outlives its parent, as a job does
+/// when the daemon dies under it, and record it in the job's pidfile.
+fn orphan(base: &Path, id: &str, sleep: &str) -> u32 {
+    let run = base.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pidfile = run.join(format!("{id}.pid"));
+    let st = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -m; {sleep} </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+            pidfile.display()
+        ))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn alive(pid: u32) -> bool {
+    // A killed process may stay a zombie for a moment: only count live ones.
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        !s.rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z')
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    // `broken` answers probes but no other script, like a host that can't
+    // be reached for the cleanup.
+    let broken = broken_shell(dir.path());
+    let toml = config(dir.path(), &[("h", 2, bash()), ("broken", 1, broken)], "");
+    let base = dir.path().join("h");
+    let tag = std::process::id();
+    // What a daemon that died without a clean stop leaves: jobs still
+    // `running` in jobs.json and their attempts still running on the host.
+    let rerun = orphan(&base, "deadbeef", &format!("sleep 42.{tag}"));
+    let spent = orphan(&base, "feedf00d", &format!("sleep 43.{tag}"));
+    let secret = orphan(&base, "5ec4e700", &format!("sleep 45.{tag}"));
+    let job = |id: &str, host: &str, attempts: u32, cmd: &str| {
+        serde_json::json!({
+            "id": id, "spec": {"command": cmd, "requires": ["h"], "env": {"ORPHAN": rerun.to_string()}},
+            "state": "running", "host": host, "attempts": attempts, "hosts_tried": [host],
+            "exit_code": null, "error": null, "submitted_at": 1, "started_at": 2, "finished_at": null
+        })
+    };
+    let jobs = serde_json::json!([
+        job(
+            "deadbeef",
+            "h",
+            1,
+            "kill -0 $ORPHAN 2>/dev/null && echo orphan-alive; echo rerun"
+        ),
+        job("feedf00d", "h", 3, "echo should-not-run"),
+        job("cafef00d", "gone", 1, "echo moved"),
+        job("0ff11e00", "broken", 1, "echo should-not-run"),
+    ]);
+    let mut jobs = jobs;
+    let mut with_secret = job("5ec4e700", "h", 1, "echo should-not-run");
+    with_secret["spec"]["secrets"] = serde_json::json!({"TOKEN": "***"});
+    jobs.as_array_mut().unwrap().push(with_secret);
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    std::fs::write(dir.path().join("state/jobs.json"), jobs.to_string()).unwrap();
+
+    let (addr, d) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+
+    // Killed first, then run again: the new attempt never sees the old one.
+    let done = wait_done(&c, "deadbeef", 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 2);
+    let text = log(&c, "deadbeef").await;
+    assert!(
+        text.contains("the daemon restarted during attempt 1 on h"),
+        "{text}"
+    );
+    assert!(text.contains("lb-cancel signalled on h"), "{text}");
+    assert!(
+        text.ends_with("rerun\n") && !text.contains("orphan-alive"),
+        "{text}"
+    );
+    assert!(!alive(rerun));
+
+    // Out of retries (the default is 2): the attempt is killed, the job ends.
+    let done = wait_done(&c, "feedf00d", 30).await;
+    assert_eq!(done.state, JobState::Error, "{done:?}");
+    assert_eq!(done.error_kind.as_deref(), Some("daemon_restart"));
+    assert_eq!(done.attempts, 3);
+    let t = Instant::now();
+    while alive(spent) {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "attempt never killed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!log(&c, "feedf00d").await.contains("should-not-run"));
+
+    // Its --secret values were never saved: killed, and not run again.
+    let done = wait_done(&c, "5ec4e700", 30).await;
+    assert_eq!(done.state, JobState::Error, "{done:?}");
+    assert_eq!(done.error_kind.as_deref(), Some("secrets_lost"));
+    let t = Instant::now();
+    while alive(secret) {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "attempt never killed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Its host left the config: nothing to kill, so it just runs again.
+    let done = wait_done(&c, "cafef00d", 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.host.as_deref(), Some("h"));
+    assert!(log(&c, "cafef00d").await.contains("no longer configured"));
+
+    // Its old attempt can't be stopped: the job waits, and stays `running`
+    // in jobs.json so a daemon that dies now still stops it first.
+    let t = Instant::now();
+    while !log(&c, "0ff11e00").await.contains("cannot reach broken") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never tried");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(c.job("0ff11e00").await.unwrap().state, JobState::Queued);
+    d.flush();
+    let saved = saved_jobs(dir.path());
+    let waiting = saved.iter().find(|j| j.id == "0ff11e00").unwrap();
+    assert_eq!(waiting.state, JobState::Running);
+    // `lb cancel` gives up on it.
+    c.cancel("0ff11e00").await.unwrap();
+    let done = wait_done(&c, "0ff11e00", 5).await;
+    assert_eq!(done.state, JobState::Cancelled);
+    assert!(!log(&c, "0ff11e00").await.contains("should-not-run"));
 }

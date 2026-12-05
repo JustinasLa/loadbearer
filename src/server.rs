@@ -262,7 +262,12 @@ pub async fn start(cfg: Config) -> Result<(SocketAddr, Arc<Daemon>)> {
     Ok((addr, d))
 }
 
-/// `lb serve`: run until SIGINT/SIGTERM.
+/// How long a stopping daemon waits for running jobs to confirm they were
+/// stopped. Keep it under `TimeoutStopSec` in deploy/loadbearer.service.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+
+/// `lb serve`: run until SIGINT/SIGTERM, then stop the running jobs so they
+/// run again after the restart. A second signal exits at once.
 pub async fn serve(cfg: Config) -> Result<()> {
     if cfg.hosts.is_empty() {
         anyhow::bail!("the config has no [[host]] entries");
@@ -275,7 +280,11 @@ pub async fn serve(cfg: Config) -> Result<()> {
         _ = term.recv() => {}
     }
     tracing::info!("shutting down");
-    d.flush();
+    tokio::select! {
+        _ = d.shutdown(SHUTDOWN_GRACE) => {}
+        _ = tokio::signal::ctrl_c() => d.flush(),
+        _ = term.recv() => d.flush(),
+    }
     Ok(())
 }
 
