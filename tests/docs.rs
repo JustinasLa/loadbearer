@@ -3,59 +3,8 @@
 use clap::Parser;
 use loadbearer::cli::{Cli, GUIDE, subcommand_names};
 
-/// Minimal shell word splitting: handles '...' and "..." and backslash escapes.
 fn shell_split(s: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                for d in chars.by_ref() {
-                    if d == '\'' {
-                        break;
-                    }
-                    cur.push(d);
-                }
-            }
-            '"' => {
-                in_word = true;
-                while let Some(d) = chars.next() {
-                    match d {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(e) = chars.next() {
-                                cur.push(e);
-                            }
-                        }
-                        _ => cur.push(d),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(e) = chars.next() {
-                    cur.push(e);
-                }
-            }
-            c if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut cur));
-                    in_word = false;
-                }
-            }
-            c => {
-                in_word = true;
-                cur.push(c);
-            }
-        }
-    }
-    if in_word {
-        words.push(cur);
-    }
-    words
+    shlex::split(s).unwrap_or_else(|| panic!("unbalanced quotes in `{s}`"))
 }
 
 /// `lb ...` command lines from the guide's code blocks and inline code spans.
@@ -135,12 +84,4 @@ fn repo_skill_copy_matches_source() {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let copy = std::fs::read_to_string(repo.join(".agents/skills/loadbearer/SKILL.md")).unwrap();
     assert_eq!(copy, loadbearer::agents::SKILL_MD);
-}
-
-#[test]
-fn split_handles_quotes() {
-    assert_eq!(
-        shell_split(r#"lb run -- 'echo $X; y' "a b" c\ d"#),
-        vec!["lb", "run", "--", "echo $X; y", "a b", "c d"]
-    );
 }

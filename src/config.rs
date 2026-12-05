@@ -239,10 +239,6 @@ impl Config {
         }
         Ok(())
     }
-
-    pub fn host(&self, name: &str) -> Option<&HostConfig> {
-        self.hosts.iter().find(|h| h.name == name)
-    }
 }
 
 #[cfg(test)]
@@ -252,12 +248,13 @@ mod tests {
     #[test]
     fn example_config_parses() {
         let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
-        assert_eq!(cfg.hosts.len(), 3);
-        let contabo = cfg.host("contabo").unwrap();
+        let [contabo, pc, _laptop] = &cfg.hosts[..] else {
+            panic!("three hosts");
+        };
+        assert_eq!((contabo.name.as_str(), pc.name.as_str()), ("contabo", "pc"));
         assert!(contabo.is_local());
         assert_eq!(contabo.reserve_cores, 1);
         assert_eq!(contabo.shell(), "bash -s");
-        let pc = cfg.host("pc").unwrap();
         assert_eq!(pc.ssh.as_deref(), Some("justpc"));
         assert_eq!(pc.os, Os::Windows);
         assert_eq!(pc.shell(), WINDOWS_GIT_BASH);

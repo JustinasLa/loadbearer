@@ -5,7 +5,7 @@ use crate::config::{Config, HostConfig, is_safe_name};
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
-use crate::transport::{self, JOBS_PER_MUX, Launch, Mux};
+use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
@@ -100,8 +100,8 @@ impl ApiErr {
     fn bad(msg: impl Into<String>) -> Self {
         Self::new(400, "bad_request", msg)
     }
-    fn not_found(what: &str) -> Self {
-        Self::new(404, "not_found", format!("{what} not found"))
+    fn not_found(what: &str, name: &str) -> Self {
+        Self::new(404, "not_found", format!("{what} {name} not found"))
     }
 }
 
@@ -249,6 +249,22 @@ struct Inner {
     expiry_checked: u64,
 }
 
+impl Inner {
+    fn job(&self, id: &str) -> Result<&Job, ApiErr> {
+        self.jobs
+            .get(id)
+            .ok_or_else(|| ApiErr::not_found("job", id))
+    }
+
+    /// Every job, oldest first.
+    fn all_jobs(&self) -> Vec<Job> {
+        self.order
+            .iter()
+            .filter_map(|id| self.jobs.get(id).cloned())
+            .collect()
+    }
+}
+
 pub struct Daemon {
     pub cfg: Config,
     pub state_dir: PathBuf,
@@ -267,6 +283,16 @@ struct Outcome {
     stderr: String,
     /// The worker confirmed it took the job.
     started: bool,
+}
+
+impl Outcome {
+    /// An attempt that never reached the host.
+    fn failed(stderr: String) -> Outcome {
+        Outcome {
+            stderr,
+            ..Default::default()
+        }
+    }
 }
 
 /// One read of a job's log.
@@ -334,6 +360,13 @@ impl Daemon {
 
     pub fn log_path(&self, id: &str) -> PathBuf {
         self.state_dir.join("logs").join(format!("{id}.log"))
+    }
+
+    fn open_log(&self, id: &str) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_path(id))
     }
 
     /// Start the probe loop, dispatcher and persister.
@@ -438,29 +471,16 @@ impl Daemon {
     }
 
     pub fn jobs(&self) -> Vec<Job> {
-        let inner = self.lock();
-        inner
-            .order
-            .iter()
-            .filter_map(|id| inner.jobs.get(id).cloned())
-            .collect()
+        self.lock().all_jobs()
     }
 
     pub fn job(&self, id: &str) -> Result<Job, ApiErr> {
-        self.lock()
-            .jobs
-            .get(id)
-            .cloned()
-            .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))
+        self.lock().job(id).cloned()
     }
 
     pub fn cancel(&self, id: &str) -> Result<Job, ApiErr> {
         let mut inner = self.lock();
-        let job = inner
-            .jobs
-            .get(id)
-            .cloned()
-            .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))?;
+        let job = inner.job(id)?.clone();
         match job.state {
             JobState::Queued => {
                 inner.queue.retain(|q| q != id);
@@ -490,19 +510,19 @@ impl Daemon {
 
     pub fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> Result<HostInfo, ApiErr> {
         let mut inner = self.lock();
-        let h = inner
+        let hi = inner
             .hosts
-            .iter_mut()
-            .find(|h| h.cfg.name == name)
-            .ok_or_else(|| ApiErr::not_found(&format!("host {name}")))?;
+            .iter()
+            .position(|h| h.cfg.name == name)
+            .ok_or_else(|| ApiErr::not_found("host", name))?;
+        let h = &mut inner.hosts[hi];
         h.enabled = enabled;
         if !enabled {
             h.idle.clear();
         }
         let info = h.info();
-        let hi = inner.hosts.iter().position(|h| h.cfg.name == name);
         drop(inner);
-        if let (true, Some(hi)) = (enabled, hi) {
+        if enabled {
             self.refill(hi);
         }
         self.wake.notify_one();
@@ -513,10 +533,7 @@ impl Daemon {
     pub fn read_log(&self, id: &str, offset: u64) -> Result<LogRead, ApiErr> {
         let (state, host, known) = {
             let inner = self.lock();
-            let j = inner
-                .jobs
-                .get(id)
-                .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))?;
+            let j = inner.job(id)?;
             (j.state, j.host.clone(), inner.log_len.get(id).copied())
         };
         let path = self.log_path(id);
@@ -544,10 +561,7 @@ impl Daemon {
         let inner = self.lock();
         let mut out = Vec::new();
         for (i, (id, offset)) in items.iter().enumerate() {
-            let j = inner
-                .jobs
-                .get(*id)
-                .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))?;
+            let j = inner.job(id)?;
             let len = inner.log_len.get(*id).copied().unwrap_or_else(|| {
                 std::fs::metadata(self.log_path(id))
                     .map(|m| m.len())
@@ -746,15 +760,11 @@ impl Daemon {
     /// Append to a job's log. Callers hold the lock, so a reader never sees a
     /// finished job before the last line about it.
     fn note_locked(&self, inner: &mut Inner, id: &str, text: &str) {
-        let path = self.log_path(id);
-        let ok = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| f.write_all(text.as_bytes()))
-            .is_ok();
-        if ok {
-            Self::grow(inner, &path, id, text.len());
+        let wrote = self
+            .open_log(id)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if wrote.is_ok() {
+            Self::grow(inner, &self.log_path(id), id, text.len());
         }
     }
 
@@ -811,18 +821,9 @@ impl Daemon {
             rev: job.spec.rev.as_deref(),
         });
         let outcome = loop {
-            let log = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.log_path(&id))
-            {
+            let log = match self.open_log(&id) {
                 Ok(f) => f,
-                Err(e) => {
-                    break Outcome {
-                        stderr: format!("cannot open log: {e}"),
-                        ..Default::default()
-                    };
-                }
+                Err(e) => break Outcome::failed(format!("cannot open log: {e}")),
             };
             let (reply, result) = oneshot::channel();
             let mut a = Assignment {
@@ -1004,10 +1005,8 @@ impl Daemon {
                     Ok(s) => s,
                     Err(e) => {
                         if let Some(a) = next.take() {
-                            let _ = a.reply.send(Outcome {
-                                stderr: format!("cannot start transport: {e}"),
-                                ..Default::default()
-                            });
+                            let failed = Outcome::failed(format!("cannot start transport: {e}"));
+                            let _ = a.reply.send(failed);
                         }
                         return;
                     }
@@ -1118,10 +1117,8 @@ impl Daemon {
             let mut s = match Session::spawn(cmd) {
                 Ok(s) => s,
                 Err(e) => {
-                    return Detect::Unreachable(Outcome {
-                        stderr: format!("cannot start transport: {e}"),
-                        ..Default::default()
-                    });
+                    let failed = Outcome::failed(format!("cannot start transport: {e}"));
+                    return Detect::Unreachable(failed);
                 }
             };
             let nonce = format!("{:x}", now_ms());
@@ -1373,38 +1370,24 @@ impl Daemon {
                 .filter(|id| inner.jobs.get(*id).is_some_and(|j| j.state.is_done()))
                 .cloned()
                 .collect();
-            let mut dropped = Vec::new();
-            if finished.len() > KEEP_FINISHED {
-                for id in &finished[..finished.len() - KEEP_FINISHED] {
-                    inner.jobs.remove(id);
-                    inner.log_len.remove(id);
-                    dropped.push(id.clone());
-                }
-                let jobs = &inner.jobs;
-                let order: Vec<String> = inner
-                    .order
-                    .iter()
-                    .filter(|id| jobs.contains_key(*id))
-                    .cloned()
-                    .collect();
-                inner.order = order;
+            let excess = finished.len().saturating_sub(KEEP_FINISHED);
+            let dropped = finished[..excess].to_vec();
+            for id in &dropped {
+                inner.jobs.remove(id);
+                inner.log_len.remove(id);
             }
-            let jobs: Vec<Job> = inner
-                .order
-                .iter()
-                .filter_map(|id| inner.jobs.get(id).cloned())
-                .collect();
-            (jobs, dropped)
+            let Inner { jobs, order, .. } = &mut *inner;
+            order.retain(|id| jobs.contains_key(id));
+            (inner.all_jobs(), dropped)
         };
         for id in dropped {
             let _ = std::fs::remove_file(self.log_path(&id));
         }
-        let path = self.state_dir.join("jobs.json");
         let tmp = self.state_dir.join("jobs.json.tmp");
         match serde_json::to_vec(&jobs) {
             Ok(bytes) => {
                 if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
+                    let _ = std::fs::rename(&tmp, self.state_dir.join("jobs.json"));
                 }
             }
             Err(e) => warn!("cannot serialize jobs: {e}"),
@@ -1471,14 +1454,6 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
         return Err(ApiErr::bad("shards must be at least 1"));
     }
     Ok(())
-}
-
-fn last_line(s: &str) -> &str {
-    s.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim()
 }
 
 fn fmt_code(c: Option<i32>) -> String {

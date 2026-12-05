@@ -4,6 +4,8 @@ use crate::api::{
     ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec, MAX_WAIT_MS,
     WatchItem, WatchRequest, WatchResponse,
 };
+use reqwest::Method;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
 use std::time::Duration;
@@ -91,7 +93,7 @@ impl Client {
         &self.base
     }
 
-    fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    fn req(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.http.request(method, format!("{}{}", self.base, path));
         if let Some(t) = &self.token {
             r = r.bearer_auth(t);
@@ -119,18 +121,11 @@ impl Client {
         }
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
-        Err(match serde_json::from_str::<ApiError>(&text) {
-            Ok(e) => ClientError::Api {
-                status,
-                code: e.code,
-                msg: e.error,
-            },
-            Err(_) => ClientError::Api {
-                status,
-                code: "http".into(),
-                msg: text.chars().take(300).collect(),
-            },
-        })
+        let (code, msg) = match serde_json::from_str::<ApiError>(&text) {
+            Ok(e) => (e.code, e.error),
+            Err(_) => ("http".into(), text.chars().take(300).collect()),
+        };
+        Err(ClientError::Api { status, code, msg })
     }
 
     async fn json<T: DeserializeOwned>(&self, rb: reqwest::RequestBuilder) -> Result<T> {
@@ -140,39 +135,42 @@ impl Client {
             .map_err(|e| ClientError::Other(format!("bad response from daemon: {e}")))
     }
 
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.json(self.req(Method::GET, path)).await
+    }
+
+    async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        self.json(self.req(Method::POST, path).json(body)).await
+    }
+
     pub async fn health(&self) -> Result<serde_json::Value> {
-        self.json(self.req(reqwest::Method::GET, "/health")).await
+        self.get("/health").await
     }
 
     pub async fn submit(&self, spec: &JobSpec) -> Result<Job> {
-        self.json(self.req(reqwest::Method::POST, "/jobs").json(spec))
-            .await
+        self.post("/jobs", spec).await
     }
 
     /// Queue several jobs with one request: all of them, or none.
     pub async fn submit_many(&self, specs: &[JobSpec]) -> Result<Vec<Job>> {
-        self.json(self.req(reqwest::Method::POST, "/jobs/batch").json(specs))
-            .await
+        self.post("/jobs/batch", &specs).await
     }
 
     /// Wait up to `wait_ms` for new output or the end of any of these jobs.
     pub async fn watch(&self, jobs: Vec<WatchItem>, wait_ms: u64) -> Result<WatchResponse> {
-        let req = WatchRequest { jobs, wait_ms };
-        self.json(self.req(reqwest::Method::POST, "/watch").json(&req))
-            .await
+        self.post("/watch", &WatchRequest { jobs, wait_ms }).await
     }
 
     pub async fn jobs(&self) -> Result<Vec<Job>> {
-        self.json(self.req(reqwest::Method::GET, "/jobs")).await
+        self.get("/jobs").await
     }
 
     pub async fn job(&self, id: &str) -> Result<Job> {
-        self.json(self.req(reqwest::Method::GET, &format!("/jobs/{id}")))
-            .await
+        self.get(&format!("/jobs/{id}")).await
     }
 
     pub async fn cancel(&self, id: &str) -> Result<Job> {
-        self.json(self.req(reqwest::Method::POST, &format!("/jobs/{id}/cancel")))
+        self.json(self.req(Method::POST, &format!("/jobs/{id}/cancel")))
             .await
     }
 
@@ -195,7 +193,7 @@ impl Client {
         if let Some(s) = state {
             path += &format!("&state={s}");
         }
-        let resp = self.send(self.req(reqwest::Method::GET, &path)).await?;
+        let resp = self.send(self.req(Method::GET, &path)).await?;
         let header = |name: &str| {
             resp.headers()
                 .get(name)
@@ -223,20 +221,21 @@ impl Client {
     }
 
     pub async fn hosts(&self) -> Result<Vec<HostInfo>> {
-        self.json(self.req(reqwest::Method::GET, "/hosts")).await
+        self.get("/hosts").await
     }
 
     pub async fn set_host(&self, name: &str, enabled: bool) -> Result<HostInfo> {
         let action = if enabled { "enable" } else { "drain" };
-        self.json(self.req(reqwest::Method::POST, &format!("/hosts/{name}/{action}")))
+        self.json(self.req(Method::POST, &format!("/hosts/{name}/{action}")))
             .await
     }
 
     /// Wait until the job is finished.
     pub async fn wait(&self, id: &str) -> Result<Job> {
         loop {
-            let path = format!("/jobs/{id}?wait_ms={MAX_WAIT_MS}");
-            let j: Job = self.json(self.req(reqwest::Method::GET, &path)).await?;
+            let j: Job = self
+                .get(&format!("/jobs/{id}?wait_ms={MAX_WAIT_MS}"))
+                .await?;
             if j.state.is_done() {
                 return Ok(j);
             }

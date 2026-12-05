@@ -1,8 +1,8 @@
 //! HTTP JSON API served by `lb serve`.
 
 use crate::api::{
-    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, JobSpec, MAX_WAIT_MS, WatchRequest,
-    WatchResponse, WatchUpdate,
+    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec, MAX_WAIT_MS,
+    WatchRequest, WatchResponse, WatchUpdate,
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
@@ -36,6 +36,7 @@ impl IntoResponse for ApiErr {
 }
 
 type D = State<Arc<Daemon>>;
+type Res<T> = Result<T, ApiErr>;
 
 pub fn router(d: Arc<Daemon>) -> Router {
     Router::new()
@@ -91,26 +92,49 @@ async fn health(State(d): D) -> Json<serde_json::Value> {
     }))
 }
 
-async fn submit(State(d): D, Json(spec): Json<JobSpec>) -> Response {
-    match d.submit(spec) {
-        Ok(job) => (StatusCode::CREATED, Json(job)).into_response(),
-        Err(e) => e.into_response(),
+async fn submit(State(d): D, Json(spec): Json<JobSpec>) -> Res<(StatusCode, Json<Job>)> {
+    Ok((StatusCode::CREATED, Json(d.submit(spec)?)))
+}
+
+async fn submit_batch(
+    State(d): D,
+    Json(specs): Json<Vec<JobSpec>>,
+) -> Res<(StatusCode, Json<Vec<Job>>)> {
+    Ok((StatusCode::CREATED, Json(d.submit_many(specs)?)))
+}
+
+async fn list_jobs(State(d): D) -> Json<Vec<Job>> {
+    Json(d.jobs())
+}
+
+/// Long-poll state: wakes on any job change until `wait_ms` has passed.
+struct News {
+    rx: tokio::sync::watch::Receiver<u64>,
+    until: Instant,
+    wait: bool,
+}
+
+impl News {
+    fn new(d: &Daemon, wait_ms: u64) -> News {
+        News {
+            rx: d.subscribe(),
+            until: Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS)),
+            wait: wait_ms > 0,
+        }
     }
-}
 
-async fn submit_batch(State(d): D, Json(specs): Json<Vec<JobSpec>>) -> Response {
-    match d.submit_many(specs) {
-        Ok(jobs) => (StatusCode::CREATED, Json(jobs)).into_response(),
-        Err(e) => e.into_response(),
+    /// Call before looking at the daemon, so a change during the look counts.
+    fn seen(&mut self) {
+        self.rx.borrow_and_update();
     }
-}
 
-async fn list_jobs(State(d): D) -> Response {
-    Json(d.jobs()).into_response()
-}
-
-fn deadline(wait_ms: u64) -> Instant {
-    Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS))
+    /// Wait for the next change. False when the caller should answer now.
+    async fn more(&mut self) -> bool {
+        self.wait
+            && tokio::time::timeout_at(self.until, self.rx.changed())
+                .await
+                .is_ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,22 +144,13 @@ struct JobQuery {
     wait_ms: u64,
 }
 
-async fn get_job(State(d): D, Path(id): Path<String>, Query(q): Query<JobQuery>) -> Response {
-    let mut news = d.subscribe();
-    let until = deadline(q.wait_ms);
+async fn get_job(State(d): D, Path(id): Path<String>, Query(q): Query<JobQuery>) -> Res<Json<Job>> {
+    let mut news = News::new(&d, q.wait_ms);
     loop {
-        news.borrow_and_update();
-        match d.job(&id) {
-            Ok(j) if j.state.is_done() || q.wait_ms == 0 => return Json(j).into_response(),
-            Ok(j) => {
-                if tokio::time::timeout_at(until, news.changed())
-                    .await
-                    .is_err()
-                {
-                    return Json(j).into_response();
-                }
-            }
-            Err(e) => return e.into_response(),
+        news.seen();
+        let j = d.job(&id)?;
+        if j.state.is_done() || !news.more().await {
+            return Ok(Json(j));
         }
     }
 }
@@ -151,27 +166,14 @@ struct LogQuery {
     state: Option<String>,
 }
 
-async fn get_log(State(d): D, Path(id): Path<String>, Query(q): Query<LogQuery>) -> Response {
-    let mut news = d.subscribe();
-    let until = deadline(q.wait_ms);
+async fn get_log(State(d): D, Path(id): Path<String>, Query(q): Query<LogQuery>) -> Res<Response> {
+    let mut news = News::new(&d, q.wait_ms);
     let read = loop {
-        news.borrow_and_update();
-        let fresh = match d.changed(&[(&id, q.offset)]) {
-            Ok(c) => !c.is_empty(),
-            Err(e) => return e.into_response(),
-        };
-        let read = match d.read_log(&id, q.offset) {
-            Ok(r) => r,
-            Err(e) => return e.into_response(),
-        };
+        news.seen();
+        let fresh = !d.changed(&[(&id, q.offset)])?.is_empty();
+        let read = d.read_log(&id, q.offset)?;
         let moved = q.state.as_deref().is_some_and(|s| s != read.state.as_str());
-        if fresh || moved || q.wait_ms == 0 {
-            break read;
-        }
-        if tokio::time::timeout_at(until, news.changed())
-            .await
-            .is_err()
-        {
+        if fresh || moved || !news.more().await {
             break read;
         }
     };
@@ -190,75 +192,51 @@ async fn get_log(State(d): D, Path(id): Path<String>, Query(q): Query<LogQuery>)
     if let Some(Ok(host)) = read.host.as_deref().map(HeaderValue::from_str) {
         h.insert(HDR_HOST, host);
     }
-    resp
+    Ok(resp)
 }
 
-async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Response {
-    let mut news = d.subscribe();
-    let until = deadline(req.wait_ms);
+async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Res<Json<WatchResponse>> {
+    let mut news = News::new(&d, req.wait_ms);
     let items: Vec<(&str, u64)> = req.jobs.iter().map(|j| (j.id.as_str(), j.offset)).collect();
+    let mut updates = Vec::new();
+    let mut bytes = 0;
     loop {
-        news.borrow_and_update();
-        let fresh = match d.changed(&items) {
-            Ok(f) => f,
-            Err(e) => return e.into_response(),
-        };
-        if !fresh.is_empty() {
-            let mut updates = Vec::with_capacity(fresh.len());
-            let mut bytes = 0;
-            for i in fresh {
-                let (id, offset) = items[i];
-                let (read, job) = match d.read_log(id, offset).and_then(|r| Ok((r, d.job(id)?))) {
-                    Ok(x) => x,
-                    Err(e) => return e.into_response(),
-                };
-                bytes += read.data.len();
-                updates.push(WatchUpdate {
-                    id: id.to_string(),
-                    data: B64.encode(&read.data),
-                    next_offset: read.next,
-                    done: read.done,
-                    job,
-                });
-                if bytes > WATCH_BYTES {
-                    break; // the caller asks again for the rest
-                }
+        news.seen();
+        for i in d.changed(&items)? {
+            let (id, offset) = items[i];
+            let read = d.read_log(id, offset)?;
+            bytes += read.data.len();
+            updates.push(WatchUpdate {
+                id: id.to_string(),
+                data: B64.encode(&read.data),
+                next_offset: read.next,
+                done: read.done,
+                job: d.job(id)?,
+            });
+            if bytes > WATCH_BYTES {
+                break; // the caller asks again for the rest
             }
-            return Json(WatchResponse { updates }).into_response();
         }
-        if req.wait_ms == 0
-            || tokio::time::timeout_at(until, news.changed())
-                .await
-                .is_err()
-        {
-            return Json(WatchResponse::default()).into_response();
+        if !updates.is_empty() || !news.more().await {
+            return Ok(Json(WatchResponse { updates }));
         }
     }
 }
 
-async fn cancel(State(d): D, Path(id): Path<String>) -> Response {
-    match d.cancel(&id) {
-        Ok(j) => Json(j).into_response(),
-        Err(e) => e.into_response(),
-    }
+async fn cancel(State(d): D, Path(id): Path<String>) -> Res<Json<Job>> {
+    Ok(Json(d.cancel(&id)?))
 }
 
-async fn hosts(State(d): D) -> Response {
-    Json(d.hosts()).into_response()
+async fn hosts(State(d): D) -> Json<Vec<HostInfo>> {
+    Json(d.hosts())
 }
 
-async fn drain(State(d): D, Path(name): Path<String>) -> Response {
-    match d.set_enabled(&name, false) {
-        Ok(h) => Json(h).into_response(),
-        Err(e) => e.into_response(),
-    }
+async fn drain(State(d): D, Path(name): Path<String>) -> Res<Json<HostInfo>> {
+    Ok(Json(d.set_enabled(&name, false)?))
 }
 
-async fn enable(State(d): D, Path(name): Path<String>) -> Response {
-    match d.set_enabled(&name, true) {
-        Ok(h) => Json(h).into_response(),
-        Err(e) => e.into_response(),
-    }
+async fn enable(State(d): D, Path(name): Path<String>) -> Res<Json<HostInfo>> {
+    Ok(Json(d.set_enabled(&name, true)?))
 }
 
 /// Bind, start the daemon and serve in the background. Returns the bound

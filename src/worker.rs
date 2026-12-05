@@ -132,24 +132,21 @@ async fn read_events(mut out: ChildStdout, tx: mpsc::Sender<Ev>) {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 32 * 1024];
     loop {
-        let n = match out.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
+        // A read error ends the stream like a clean close does.
+        let n = out.read(&mut chunk).await.unwrap_or(0);
+        let eof = n == 0;
         pending.extend_from_slice(&chunk[..n]);
         let mut evs = Vec::new();
-        split_events(&mut pending, false, &mut evs);
+        split_events(&mut pending, eof, &mut evs);
+        if eof {
+            evs.push(Ev::Eof);
+        }
         for ev in evs {
             if tx.send(ev).await.is_err() {
                 return;
             }
         }
-    }
-    let mut evs = Vec::new();
-    split_events(&mut pending, true, &mut evs);
-    evs.push(Ev::Eof);
-    for ev in evs {
-        if tx.send(ev).await.is_err() {
+        if eof {
             return;
         }
     }
