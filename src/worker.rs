@@ -262,6 +262,7 @@ mod tests {
             os: crate::config::Os::Linux,
             base_dir: dir.path().to_str().unwrap(),
             wid: "w",
+            low_priority: true,
         });
         s.send(&script).await.unwrap();
         let t = Duration::from_secs(10);

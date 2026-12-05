@@ -1110,6 +1110,7 @@ impl Daemon {
             os: cfg.os,
             base_dir: &cfg.base_dir(),
             wid: &format!("w{:x}-{wid}", now_ms()),
+            low_priority: cfg.low_priority,
         });
         let spawn = |launch: Launch| {
             Session::spawn(transport::command(
