@@ -261,6 +261,7 @@ mod tests {
         let (data, _, _d) = log_with(max, &[&vec![b'y'; 100 * 1024 + 10]]);
         let text = String::from_utf8(data).unwrap();
         assert!(text.contains("nothing more was cut"));
+        assert_eq!(text.matches('y').count(), 100 * 1024 + 10);
     }
 
     #[cfg(unix)]
@@ -275,7 +276,6 @@ mod tests {
             let mode = std::fs::metadata(p).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{}", p.display());
         }
-        assert_eq!(text.matches('y').count(), 100 * 1024 + 10);
     }
 
     #[test]
