@@ -95,11 +95,7 @@ pub fn pick(hosts: &[HostView], d: &Demand) -> Option<usize> {
     let others_could = hosts
         .iter()
         .any(|h| !d.avoid.iter().any(|a| a == h.name) && h.could_fit(d));
-    if others_could {
-        None
-    } else {
-        candidates(&[])
-    }
+    if others_could { None } else { candidates(&[]) }
 }
 
 #[cfg(test)]

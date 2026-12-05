@@ -84,7 +84,10 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         }
     }
     let Some(cores) = cores else {
-        bail!("probe output has no core count: {:?}", truncate(output, 300));
+        bail!(
+            "probe output has no core count: {:?}",
+            truncate(output, 300)
+        );
     };
     if !complete {
         bail!("probe output incomplete: {:?}", truncate(output, 300));
@@ -94,10 +97,8 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         c * (1.0 - idle / total)
     } else if let Some(pct) = loadpct {
         c * pct / 100.0
-    } else if let Some(l) = load1 {
-        l
     } else {
-        0.0
+        load1.unwrap_or(0.0)
     };
     Ok(ProbeResult {
         cores,
