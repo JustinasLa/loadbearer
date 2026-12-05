@@ -49,18 +49,15 @@ pub const TARGETS: &[AgentTarget] = &[
         instructions: "AGENTS.md",
     },
     AgentTarget {
-        // Gemini via Antigravity. T3 runs it with its own per-provider config dir.
+        // Gemini (e.g. Neon) via Antigravity under T3, which runs it with its
+        // own per-provider config dir. Tested: skills are read from
+        // <root>/skills and rules from <root>/AGENTS.md there; ~/.gemini/config
+        // and ~/.gemini/antigravity/skills are not read.
         name: "antigravity",
-        roots: &[
-            Root {
-                path: ".gemini/config",
-                create: true,
-            },
-            Root {
-                path: ".t3/userdata/providers/antigravity/*/config",
-                create: false,
-            },
-        ],
+        roots: &[Root {
+            path: ".t3/userdata/providers/antigravity/*/config",
+            create: false,
+        }],
         skill_dir: "skills/loadbearer",
         instructions: "AGENTS.md",
     },
@@ -339,7 +336,12 @@ mod tests {
             !paths.iter().any(|p| p.starts_with(".codex")),
             "no ~/.codex: skipped"
         );
-        assert!(paths.contains(&".gemini/config/AGENTS.md".to_string()));
+        assert!(!paths.iter().any(|p| p.starts_with(".gemini")));
+        assert!(
+            paths.contains(
+                &".t3/userdata/providers/antigravity/abc123/config/AGENTS.md".to_string()
+            )
+        );
         assert!(
             paths.contains(
                 &".t3/userdata/providers/antigravity/abc123/config/skills/loadbearer/SKILL.md"

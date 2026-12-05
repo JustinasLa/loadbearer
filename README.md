@@ -92,7 +92,7 @@ API (JSON): `POST /jobs`, `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/log?off
 ## Agents
 
 - `lb guide` (alias `lb agent-help`) prints [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md), compiled into the binary.
-- `lb setup-agents` installs [`agent/skills/loadbearer/SKILL.md`](agent/skills/loadbearer/SKILL.md) and a short instructions block between `<!-- loadbearer:start -->`/`<!-- loadbearer:end -->` markers. Re-running it updates the block in place. Run `lb setup-agents --list` to see the targets. Today they are Claude Code (`~/.claude`), Codex (`~/.codex`) and Antigravity (`~/.gemini/config` and T3's provider dirs). Adding an agent is one entry in `TARGETS` in `src/agents.rs`.
+- `lb setup-agents` installs [`agent/skills/loadbearer/SKILL.md`](agent/skills/loadbearer/SKILL.md) and a short instructions block between `<!-- loadbearer:start -->`/`<!-- loadbearer:end -->` markers. Re-running it updates the block in place. Run `lb setup-agents --list` to see the targets. Today they are Claude Code (`~/.claude`), Codex (`~/.codex`) and Antigravity under T3 (`~/.t3/userdata/providers/antigravity/*/config`, the only place it was found to read skills and rules; rerun after T3 recreates that dir). Adding an agent is one entry in `TARGETS` in `src/agents.rs`.
 - Agents working inside this repo find the same skill at `.agents/skills/loadbearer/SKILL.md`.
 
 ## Security
