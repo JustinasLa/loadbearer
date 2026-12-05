@@ -1,0 +1,12 @@
+---
+name: loadbearer
+description: Run shell commands on the user's machines (contabo, pc, laptop) with the `lb` CLI (loadbearer), which spreads work over SSH by free CPU. Use it when running CI, tests, builds, benchmarks or simulations; for heavy, parallel or long-running jobs; when asked to "offload", "spread load", "use my other machines", or to run something on all/each of the user's machines or on a specific one (pc, laptop).
+---
+
+# loadbearer (`lb`)
+
+`lb` is on PATH. A daemon on this box runs each job on whichever machine has room and streams the output back.
+
+1. Run `lb guide` first: it prints the cheat sheet (recipes, flags, exit codes, JSON shapes).
+2. Common: `lb each -- 'uname -a'` (once per machine), `lb run -- 'cmd'` (one job, exit code passes through), `lb shard -n N -- 'cmd $LB_SHARD'`, `lb hosts`.
+3. Single-quote the command. Add `--json` for machine-readable output. If anything fails, run `lb doctor`.
