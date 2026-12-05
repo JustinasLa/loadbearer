@@ -199,7 +199,9 @@ pub fn worker_script(p: &WorkerScript) -> String {
 ///
 /// The worker keeps a pool of empty work dirs (one `mkdir` per POOL jobs) and
 /// removes finished ones in batches (`lb_gc`), so a job itself costs one fork.
-/// `lb_job` returns the job's exit code; it never exits the worker.
+/// `lb_job` returns the job's exit code; it never exits the worker. A
+/// cancelled or timed-out job (the cancel flag is set) reports 143 on every
+/// OS: on Windows the killed process tree's own code is 0 or 1.
 const WORKER_BODY: &str = r#"lb_unlock() { [ -n "$lb_lockdir" ] && rmdir "$lb_lockdir" 2>/dev/null; lb_lockdir=; }
 lb_fail() { echo "loadbearer: $*"; lb_unlock; return @SETUP_FAILED@; }
 lb_mkpool() {
@@ -258,6 +260,7 @@ lb_job() {
   [ -e "$lb_cancel" ] && lb_kill "$lb_pid"
   wait "$lb_pid"
   lb_rc=$?
+  [ -e "$lb_cancel" ] && lb_rc=143
   : > "$lb_pidfile"
   kill -KILL -- "-$lb_pid" 2>/dev/null
   return "$lb_rc"
@@ -737,7 +740,12 @@ mod tests {
             low_priority: true,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
-        script += &job_line(&job("k1", "sleep 30 & sleep 30; echo survived"));
+        // Exits 0 when killed, like a taskkilled tree on Windows can: the
+        // cancel still reports 143.
+        script += &job_line(&job(
+            "k1",
+            "trap 'exit 0' TERM; sleep 30 & sleep 30; echo survived",
+        ));
         script += &job_line(&job("k2", "echo after"));
         let b2 = b.clone();
         let canceller = std::thread::spawn(move || {
