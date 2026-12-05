@@ -201,6 +201,15 @@ pub struct HostInfo {
     pub free: u32,
     pub busy: Option<f64>,
     pub mem_free_mb: Option<u64>,
+    /// Free and total space on the filesystem that holds the host's
+    /// `base_dir`, as last probed.
+    #[serde(default)]
+    pub disk_free_mb: Option<u64>,
+    #[serde(default)]
+    pub disk_total_mb: Option<u64>,
+    /// Free disk is below `min_free_disk_mb`, so no new jobs go here.
+    #[serde(default)]
+    pub disk_low: bool,
     pub load1: Option<f64>,
     pub uname: Option<String>,
     pub tags: Vec<String>,

@@ -4,6 +4,7 @@
 //! Windows only needs trimming.
 
 use crate::config::Os;
+use crate::script::sh_path;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +21,11 @@ pub struct ProbeResult {
     /// NVIDIA GPUs from nvidia-smi; empty when there is none or no driver.
     #[serde(default)]
     pub gpus: Vec<Gpu>,
+    /// Free and total space on the filesystem that holds `base_dir`.
+    #[serde(default)]
+    pub disk_free_mb: Option<u64>,
+    #[serde(default)]
+    pub disk_total_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -37,6 +43,13 @@ pub struct Gpu {
 const GPU_PROBE: &str = "command -v nvidia-smi >/dev/null 2>&1 && timeout 5 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r l; do echo \"gpu $l\"; done
 ";
 
+/// Prints `disk_kb <free> <total>` for the filesystem that holds the base
+/// dir (or its nearest existing parent). GNU df on Linux and in Git Bash.
+const DISK_PROBE: &str = r#"lb_d=@BASE@
+while [ ! -d "$lb_d" ] && [ "$lb_d" != / ] && [ "$lb_d" != . ]; do lb_d=$(dirname "$lb_d"); done
+df -k --output=avail,size "$lb_d" 2>/dev/null | { read -r _; read -r a t && echo "disk_kb $a $t"; }
+"#;
+
 const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -sr)"
@@ -48,7 +61,7 @@ sleep 1
 read -r _ a b c d e f g h _ < /proc/stat
 t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
 echo "cpustat $((t2-t1)) $((i2-i1))"
-@GPU@echo "lbprobe end"
+@GPU@@DISK@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
@@ -57,17 +70,19 @@ const WINDOWS_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -s)"
 powershell.exe -NoProfile -NonInteractive -Command '$p = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "loadpct $p"; "memfree_kb " + (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory'
-@GPU@echo "lbprobe end"
+@GPU@@DISK@echo "lbprobe end"
 }
 main </dev/null 2>&1
 "#;
 
-pub fn probe_script(os: Os) -> String {
+/// The probe for a host whose working root is `base_dir`.
+pub fn probe_script(os: Os, base_dir: &str) -> String {
     let s = match os {
         Os::Linux => LINUX_PROBE,
         Os::Windows => WINDOWS_PROBE,
     };
     s.replace("@GPU@", GPU_PROBE)
+        .replace("@DISK@", &DISK_PROBE.replace("@BASE@", &sh_path(base_dir)))
 }
 
 /// `0, NVIDIA GeForce RTX 2070 SUPER, 8192, 1234, 5` (util may be `[N/A]`).
@@ -94,6 +109,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut mem_kb = 0u64;
     let mut uname = String::new();
     let mut gpus = Vec::new();
+    let mut disk = None;
     let mut complete = false;
     for line in output.lines() {
         let line = line.trim();
@@ -108,6 +124,14 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
             "memfree_kb" => mem_kb = val.parse().unwrap_or(0),
             "uname" => uname = val.to_string(),
             "gpu" => gpus.extend(parse_gpu(val)),
+            "disk_kb" => {
+                let mut it = val.split_whitespace().map(|x| x.parse::<u64>());
+                if let (Some(Ok(free)), Some(Ok(total))) = (it.next(), it.next())
+                    && total > 0
+                {
+                    disk = Some((free / 1024, total / 1024));
+                }
+            }
             "cpustat" => {
                 let mut it = val.split_whitespace().map(|x| x.parse::<f64>());
                 if let (Some(Ok(total)), Some(Ok(idle))) = (it.next(), it.next())
@@ -144,7 +168,30 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         load1,
         uname,
         gpus,
+        disk_free_mb: disk.map(|d| d.0),
+        disk_total_mb: disk.map(|d| d.1),
     })
+}
+
+/// Free and total MB on the filesystem that holds `path`, from GNU df.
+pub async fn local_disk(path: &std::path::Path) -> Option<(u64, u64)> {
+    let out = tokio::process::Command::new("df")
+        .args(["-k", "--output=avail,size"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .map(str::parse::<u64>);
+    match (it.next(), it.next()) {
+        (Some(Ok(free)), Some(Ok(total))) if total > 0 => Some((free / 1024, total / 1024)),
+        _ => None,
+    }
 }
 
 fn truncate(s: &str, n: usize) -> &str {
@@ -209,12 +256,29 @@ mod tests {
             .arg("-c")
             .arg(format!(
                 "PATH=/nonexistent:/usr/bin:/bin; {}",
-                probe_script(Os::Linux)
+                probe_script(Os::Linux, "/nonexistent/lb")
             ))
             .output()
             .unwrap();
         let p = parse_probe(&String::from_utf8_lossy(&out.stdout)).unwrap();
         assert!(p.gpus.is_empty());
+        // The base dir doesn't exist: its nearest parent (/) is measured.
+        let (free, total) = (p.disk_free_mb.unwrap(), p.disk_total_mb.unwrap());
+        assert!(total > 0 && free <= total, "{free} {total}");
+    }
+
+    #[tokio::test]
+    async fn measures_local_disk() {
+        let (free, total) = local_disk(std::path::Path::new("/")).await.unwrap();
+        assert!(total > 0 && free <= total);
+    }
+
+    #[test]
+    fn parses_disk() {
+        let p = parse_probe("cores 2\ndisk_kb 1048576 4194304\r\nlbprobe end\n").unwrap();
+        assert_eq!((p.disk_free_mb, p.disk_total_mb), (Some(1024), Some(4096)));
+        let p = parse_probe("cores 2\ndisk_kb x\nlbprobe end\n").unwrap();
+        assert_eq!(p.disk_free_mb, None);
     }
 
     #[test]
@@ -235,8 +299,9 @@ mod tests {
     #[test]
     fn scripts_are_wrapped() {
         for os in [Os::Linux, Os::Windows] {
-            let s = probe_script(os);
-            assert!(s.contains("nvidia-smi") && !s.contains("@GPU@"));
+            let s = probe_script(os, "~/.loadbearer");
+            assert!(s.contains("nvidia-smi") && !s.contains("@GPU@") && !s.contains("@DISK@"));
+            assert!(s.contains("\"$HOME\"/$'.loadbearer'"));
             assert!(s.starts_with("main() {"));
             assert!(s.trim_end().ends_with("main </dev/null 2>&1"));
         }

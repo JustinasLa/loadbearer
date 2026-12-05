@@ -85,10 +85,14 @@ async fn auth(State(d): D, req: Request, next: Next) -> Response {
 }
 
 async fn health(State(d): D) -> Json<serde_json::Value> {
+    let disk = crate::probe::local_disk(&d.state_dir).await;
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "hosts": d.cfg.hosts.len(),
+        "state_dir": d.state_dir.display().to_string(),
+        "state_dir_free_mb": disk.map(|x| x.0),
+        "state_dir_total_mb": disk.map(|x| x.1),
     }))
 }
 

@@ -140,13 +140,15 @@ struct HostRt {
     mode: Option<Mode>,
     /// Only one worker at a time finds that out.
     detect_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `min_free_disk_mb` from the config.
+    min_disk_mb: u64,
     idle: Vec<IdleWorker>,
     /// Warm workers that are starting and not idle yet.
     warming: u32,
 }
 
 impl HostRt {
-    fn new(cfg: HostConfig) -> HostRt {
+    fn new(cfg: HostConfig, min_disk_mb: u64) -> HostRt {
         HostRt {
             tags: cfg.all_tags(),
             opt_in: cfg.is_dedicated().then(|| cfg.opt_in_tags()),
@@ -171,6 +173,7 @@ impl HostRt {
             detect_lock: Arc::new(tokio::sync::Mutex::new(())),
             idle: Vec::new(),
             warming: 0,
+            min_disk_mb,
             cfg,
         }
     }
@@ -228,7 +231,19 @@ impl HostRt {
     }
 
     fn schedulable(&self) -> bool {
-        self.status == HostStatus::Online && self.enabled && !self.suspect && self.slots().is_some()
+        self.status == HostStatus::Online
+            && self.enabled
+            && !self.suspect
+            && self.slots().is_some()
+            && !self.disk_low()
+    }
+
+    /// The last probe found less free disk than `min_free_disk_mb`.
+    fn disk_low(&self) -> bool {
+        self.probe
+            .as_ref()
+            .and_then(|p| p.disk_free_mb)
+            .is_some_and(|f| f < self.min_disk_mb)
     }
 
     fn view(&self) -> HostView<'_> {
@@ -308,6 +323,9 @@ impl HostRt {
             free: if view.schedulable { view.free() } else { 0 },
             busy: self.probe.as_ref().map(|p| (p.busy * 10.0).round() / 10.0),
             mem_free_mb: self.probe.as_ref().map(|p| p.mem_free_mb),
+            disk_free_mb: self.probe.as_ref().and_then(|p| p.disk_free_mb),
+            disk_total_mb: self.probe.as_ref().and_then(|p| p.disk_total_mb),
+            disk_low: self.disk_low(),
             load1: self.probe.as_ref().and_then(|p| p.load1),
             uname: self.probe.as_ref().map(|p| p.uname.clone()),
             tags: self.tags.clone(),
@@ -445,7 +463,12 @@ impl Daemon {
                 }
             }
         }
-        let hosts = cfg.hosts.iter().cloned().map(HostRt::new).collect();
+        let hosts = cfg
+            .hosts
+            .iter()
+            .cloned()
+            .map(|h| HostRt::new(h, cfg.min_free_disk_mb))
+            .collect();
         let mut inner = Inner {
             hosts,
             jobs: HashMap::new(),
@@ -737,7 +760,7 @@ impl Daemon {
         };
         let timeout = Duration::from_secs(self.cfg.probe_timeout_secs);
         let res = self
-            .ctl_script(idx, &probe::probe_script(cfg.os), timeout)
+            .ctl_script(idx, &probe::probe_script(cfg.os, &cfg.base_dir()), timeout)
             .await
             .and_then(|out| {
                 probe::parse_probe(&out.stdout).map_err(|e| {
@@ -1819,7 +1842,7 @@ mod tests {
     #[test]
     fn mux_pools_cap_sessions() {
         let cfg: HostConfig = toml::from_str("name='h'").unwrap();
-        let mut h = HostRt::new(cfg);
+        let mut h = HostRt::new(cfg, 1024);
         let slots: Vec<usize> = (0..20).map(|_| h.acquire_mux()).collect();
         assert_eq!(slots.iter().filter(|s| **s == 0).count(), 8);
         assert_eq!(slots.iter().filter(|s| **s == 2).count(), 4);

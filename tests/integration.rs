@@ -491,6 +491,66 @@ async fn a_huge_log_is_cut_and_followers_keep_up() {
     assert_eq!(tails, 0, "the tail file is removed");
 }
 
+/// A host whose `df` reports the free KB written in `<dir>/free_kb`.
+fn small_disk_shell(dir: &Path) -> String {
+    let bin = dir.join("dfbin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(dir.join("free_kb"), "102400").unwrap();
+    let df = bin.join("df");
+    std::fs::write(
+        &df,
+        format!(
+            "#!/bin/sh\necho 'Avail 1K-blocks'\necho \"$(cat {}) 10485760\"\n",
+            dir.join("free_kb").display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&df, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("PATH={}:$PATH bash -s", bin.display())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_low_on_disk_gets_no_new_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = small_disk_shell(dir.path());
+    let free_kb = dir.path().join("free_kb");
+    let f = start(
+        dir,
+        &[("roomy", 2, bash()), ("full", 2, shell)],
+        "min_free_disk_mb = 500",
+    )
+    .await;
+    let hs = f.client.hosts().await.unwrap();
+    let full = hs.iter().find(|h| h.name == "full").unwrap();
+    assert_eq!(
+        (full.disk_free_mb, full.disk_total_mb),
+        (Some(100), Some(10240))
+    );
+    assert!(full.disk_low && full.free == 0, "{full:?}");
+    let roomy = hs.iter().find(|h| h.name == "roomy").unwrap();
+    assert!(
+        !roomy.disk_low && roomy.disk_free_mb.unwrap() > 0,
+        "{roomy:?}"
+    );
+
+    // Plain jobs go elsewhere; one pinned to the full host waits.
+    let a = f.client.submit(&spec("echo $LB_HOST")).await.unwrap();
+    let mut pinned = spec("echo $LB_HOST");
+    pinned.requires = vec!["full".into()];
+    let b = f.client.submit(&pinned).await.unwrap();
+    let ja = wait_done(&f.client, &a.id, 30).await;
+    assert_eq!(ja.host.as_deref(), Some("roomy"));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.client.job(&b.id).await.unwrap().state, JobState::Queued);
+
+    // Once there is room again, the waiting job runs there.
+    std::fs::write(&free_kb, "2097152").unwrap();
+    let jb = wait_done(&f.client, &b.id, 30).await;
+    assert_eq!(jb.state, JobState::Succeeded, "{jb:?}");
+    assert_eq!(log(&f.client, &b.id).await, "full\n");
+}
+
 /// A host whose `nvidia-smi` reports two idle GPUs.
 fn gpu_shell(dir: &Path) -> String {
     let bin = dir.join("fakebin");
