@@ -22,6 +22,10 @@ pub struct JobSpec {
     pub requires: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Environment variables whose values the daemon keeps only in memory:
+    /// never in jobs.json, its log or its answers, which show `SECRET_MASK`.
+    #[serde(default, skip_serializing_if = "Secrets::is_empty")]
+    pub secrets: Secrets,
     /// Git URL to check out into the job's working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
@@ -91,6 +95,37 @@ impl Priority {
             Priority::Normal => "normal",
             Priority::High => "high",
         }
+    }
+}
+
+/// What a secret's value looks like once the daemon has it.
+pub const SECRET_MASK: &str = "***";
+
+/// Secret environment variables, name to value. `Debug` shows names only.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct Secrets(pub BTreeMap<String, String>);
+
+impl Secrets {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The same names, every value replaced by `SECRET_MASK`.
+    pub fn masked(&self) -> Secrets {
+        Secrets(
+            self.0
+                .keys()
+                .map(|k| (k.clone(), SECRET_MASK.to_string()))
+                .collect(),
+        )
+    }
+}
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, SECRET_MASK)))
+            .finish()
     }
 }
 
@@ -303,6 +338,20 @@ mod tests {
         let s: JobSpec = serde_json::from_str(r#"{"command":"x","priority":"high"}"#).unwrap();
         assert_eq!(s.priority(), Priority::High);
         assert!(Priority::Low < Priority::Normal && Priority::Normal < Priority::High);
+    }
+
+    #[test]
+    fn secrets_debug_hides_values() {
+        let mut s: JobSpec =
+            serde_json::from_str(r#"{"command":"x","secrets":{"TOKEN":"hunter2"}}"#).unwrap();
+        assert_eq!(s.secrets.0["TOKEN"], "hunter2");
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("hunter2") && dbg.contains("TOKEN"), "{dbg}");
+        s.secrets = s.secrets.masked();
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"command":"x","secrets":{"TOKEN":"***"}}"#
+        );
     }
 
     #[test]

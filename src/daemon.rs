@@ -1,6 +1,8 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
-use crate::api::{GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, now_ms};
+use crate::api::{
+    GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, SECRET_MASK, now_ms,
+};
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
 use crate::probe::{self, ProbeResult};
@@ -9,7 +11,7 @@ use crate::script::{self, JobLine, Marker, WorkerScript};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -334,6 +336,9 @@ struct Inner {
     log_len: HashMap<String, u64>,
     /// When queue timeouts were last checked (unix ms).
     expiry_checked: u64,
+    /// `--secret` values of unfinished jobs, by job id. Only ever in memory:
+    /// the jobs themselves hold `SECRET_MASK`.
+    secrets: HashMap<String, BTreeMap<String, String>>,
 }
 
 impl Inner {
@@ -455,6 +460,7 @@ impl Daemon {
             dirty: false,
             log_len: HashMap::new(),
             expiry_checked: 0,
+            secrets: HashMap::new(),
         };
         load_jobs(&state_dir, &mut inner);
         Ok(Arc::new(Daemon {
@@ -558,8 +564,13 @@ impl Daemon {
         }
         let now = now_ms();
         let mut jobs = Vec::with_capacity(specs.len());
-        for spec in specs {
+        for mut spec in specs {
             let id = self.new_id(&inner);
+            if !spec.secrets.is_empty() {
+                let masked = spec.secrets.masked();
+                let values = std::mem::replace(&mut spec.secrets, masked);
+                inner.secrets.insert(id.clone(), values.0);
+            }
             let job = Job {
                 id: id.clone(),
                 spec,
@@ -983,6 +994,8 @@ impl Daemon {
             env.push(("LB_GPUS".to_string(), ids));
         }
         env.extend(job.spec.env.clone());
+        // Jobs whose secrets were lost in a restart fail on load, so they're here.
+        env.extend(self.lock().secrets.get(&id).cloned().unwrap_or_default());
         let line = script::job_line(&JobLine {
             job_id: &id,
             command: &job.spec.command,
@@ -1558,8 +1571,14 @@ impl Daemon {
                 inner.jobs.remove(id);
                 inner.log_len.remove(id);
             }
-            let Inner { jobs, order, .. } = &mut *inner;
+            let Inner {
+                jobs,
+                order,
+                secrets,
+                ..
+            } = &mut *inner;
             order.retain(|id| jobs.contains_key(id));
+            secrets.retain(|id, _| jobs.get(id).is_some_and(|j| !j.state.is_done()));
             (inner.all_jobs(), dropped)
         };
         for id in dropped {
@@ -1682,6 +1701,15 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner) {
         return;
     };
     for mut job in jobs {
+        if !job.state.is_done() && !job.spec.secrets.is_empty() {
+            // Its --secret values were never written down, so it can't run.
+            job.state = JobState::Error;
+            job.error_kind = Some("secrets_lost".into());
+            job.error = Some(
+                "the daemon restarted before this job finished and --secret values are never saved; submit it again".into(),
+            );
+            job.finished_at = Some(now_ms());
+        }
         match job.state {
             JobState::Queued => inner.queue.push_back(job.id.clone()),
             JobState::Running => {
@@ -1717,11 +1745,21 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
         }
     }
     for k in spec.env.keys() {
-        let ok = !k.is_empty()
-            && !k.starts_with(|c: char| c.is_ascii_digit())
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !ok {
+        if !is_env_name(k) {
             return Err(ApiErr::bad(format!("env name {k:?} is not valid")));
+        }
+    }
+    for (k, v) in &spec.secrets.0 {
+        if !is_env_name(k) {
+            return Err(ApiErr::bad(format!("secret name {k:?} is not valid")));
+        }
+        if spec.env.contains_key(k) {
+            return Err(ApiErr::bad(format!("{k} is both an env and a secret")));
+        }
+        if v == SECRET_MASK {
+            return Err(ApiErr::bad(format!(
+                "secret {k} has the masked value {SECRET_MASK}; pass the real value"
+            )));
         }
     }
     if let (Some(s), Some(n)) = (spec.shard, spec.shards)
@@ -1733,6 +1771,12 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
         return Err(ApiErr::bad("shards must be at least 1"));
     }
     Ok(())
+}
+
+pub fn is_env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn fmt_code(c: Option<i32>) -> String {
@@ -1811,9 +1855,27 @@ mod tests {
         bad.shard = Some(3);
         bad.shards = Some(3);
         assert!(validate_spec(&bad).is_err());
-        let mut bad = ok;
+        let mut bad = ok.clone();
         bad.requires = vec!["a b".into()];
         assert!(validate_spec(&bad).is_err());
+        let mut sec = ok;
+        sec.secrets.0.insert("TOKEN".into(), "hunter2".into());
+        assert!(validate_spec(&sec).is_ok());
+        for (env, name, value) in [
+            (None, "1X", "hunter2"),
+            (None, "", "hunter2"),
+            (Some("TOKEN"), "TOKEN", "hunter2"),
+            (None, "TOKEN", SECRET_MASK),
+        ] {
+            let mut bad = sec.clone();
+            bad.secrets.0.clear();
+            bad.secrets.0.insert(name.into(), value.into());
+            if let Some(e) = env {
+                bad.env.insert(e.into(), "v".into());
+            }
+            let e = validate_spec(&bad).unwrap_err();
+            assert!(!e.msg.contains("hunter2"), "{}", e.msg);
+        }
     }
 
     #[test]
