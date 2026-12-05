@@ -718,7 +718,9 @@ async fn wide_job_is_not_starved_by_smaller_lower_priority_jobs() {
         }
     }
     assert!(before_on_small > 0, "small jobs waited needlessly");
+}
 
+#[tokio::test(flavor = "multi_thread")]
 async fn tools_on_path_become_tags() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

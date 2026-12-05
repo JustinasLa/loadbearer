@@ -73,7 +73,7 @@ pub enum Cmd {
     Serve,
     /// Run one job and stream its output; exits with the job's exit code.
     #[command(
-        after_help = "Examples:\n  lb run -- 'cargo test --release'\n  lb run --repo https://github.com/me/app.git --rev main --requires linux --timeout 30m -- 'make test'\n  lb run --detach --name nightly -- './bench.sh'"
+        after_help = "Examples:\n  lb run -- 'cargo test --release'\n  lb run --repo https://github.com/me/app.git --rev main --requires cargo --timeout 30m -- 'cargo test'\n  lb run --detach --name nightly -- './bench.sh'"
     )]
     Run(RunArgs),
     /// Run every line of a file (or - for stdin) as a job; wait and summarise.
@@ -181,7 +181,8 @@ pub struct ColabSetupArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct JobOpts {
-    /// Host tag the job needs (repeatable or comma-separated). OS and host names are tags.
+    /// Host tag the job needs (repeatable or comma-separated). OS and host names are
+    /// tags, and so are tools found on the host's PATH (e.g. cargo, python3, docker).
     #[arg(long, value_delimiter = ',', value_name = "TAG")]
     pub requires: Vec<String>,
     /// Slots each job needs (the job sees the number in LB_CPUS).
