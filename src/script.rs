@@ -528,7 +528,6 @@ pub fn data_lines(raw: &[u8]) -> String {
     out
 }
 
-
 /// Asks a worker to answer with a `LB-PONG <nonce>` marker.
 pub fn ping_line(nonce: &str) -> String {
     line(&format!("lb_op=ping lb_arg={}", ansi_quote(nonce)))

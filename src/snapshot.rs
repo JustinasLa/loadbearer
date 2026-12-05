@@ -107,8 +107,10 @@ pub fn take(dir: &Path) -> Result<Snapshot, String> {
         &[],
         None,
     )?));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = TempIndex(std::env::temp_dir().join(format!(
-        "lb-index-{}-{}",
+        "lb-index-{}-{}-{seq}",
         std::process::id(),
         crate::api::now_ms()
     )));
