@@ -1,0 +1,195 @@
+//! JSON types shared by the daemon and the CLI.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// What to run. Everything but `command` is optional.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JobSpec {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Slots the job needs (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// Host tags the job needs, e.g. ["windows"] or ["cargo"].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Git URL to check out into the job's working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// Kill the job after this many seconds of running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Give up if no host has taken the job after this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<u32>,
+    /// Requeues after transport failures (default: config max_retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// Free-form label shared by jobs submitted together (batch/shard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+impl JobSpec {
+    pub fn cpus(&self) -> u32 {
+        self.cpus.unwrap_or(1).max(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    /// Never got a real exit code: transport failures, no host, daemon restart.
+    Error,
+}
+
+impl JobState {
+    pub fn is_done(self) -> bool {
+        !matches!(self, JobState::Queued | JobState::Running)
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Succeeded => "succeeded",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+            JobState::TimedOut => "timed_out",
+            JobState::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub spec: JobSpec,
+    pub state: JobState,
+    /// Host of the current or last attempt.
+    pub host: Option<String>,
+    pub attempts: u32,
+    #[serde(default)]
+    pub hosts_tried: Vec<String>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    /// Machine-readable reason for `error` (e.g. "no_eligible_host", "transport").
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    /// Unix milliseconds.
+    pub submitted_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+}
+
+impl Job {
+    pub fn duration_secs(&self) -> Option<f64> {
+        let end = self.finished_at?;
+        Some(end.saturating_sub(self.started_at?) as f64 / 1000.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostStatus {
+    Unknown,
+    Online,
+    Offline,
+}
+
+impl HostStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostStatus::Unknown => "unknown",
+            HostStatus::Online => "online",
+            HostStatus::Offline => "offline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub name: String,
+    pub ssh: Option<String>,
+    pub os: String,
+    pub status: HostStatus,
+    /// false while drained.
+    pub enabled: bool,
+    /// Set after a transport failure until the next good probe.
+    pub suspect: bool,
+    pub cores: Option<u32>,
+    pub slots: Option<u32>,
+    pub reserve: u32,
+    /// cpus held by our running jobs.
+    pub used: u32,
+    pub running_jobs: u32,
+    /// Busy cores that aren't ours.
+    pub external: u32,
+    /// Slots free for new 1-cpu jobs right now (0 unless schedulable).
+    pub free: u32,
+    pub busy: Option<f64>,
+    pub mem_free_mb: Option<u64>,
+    pub load1: Option<f64>,
+    pub uname: Option<String>,
+    pub tags: Vec<String>,
+    pub last_error: Option<String>,
+    pub last_probe_secs_ago: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+    /// "bad_request", "not_found", "unauthorized", "no_eligible_host", "conflict".
+    pub code: String,
+}
+
+pub const HDR_NEXT_OFFSET: &str = "x-lb-next-offset";
+pub const HDR_DONE: &str = "x-lb-done";
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_json_roundtrip_and_defaults() {
+        let s: JobSpec = serde_json::from_str(r#"{"command":"make test"}"#).unwrap();
+        assert_eq!(s.cpus(), 1);
+        assert!(s.requires.is_empty());
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"command":"make test"}"#);
+        assert!(serde_json::from_str::<JobSpec>(r#"{"command":"x","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn states() {
+        assert!(!JobState::Running.is_done());
+        assert!(JobState::TimedOut.is_done());
+        assert_eq!(
+            serde_json::to_string(&JobState::TimedOut).unwrap(),
+            "\"timed_out\""
+        );
+    }
+}
