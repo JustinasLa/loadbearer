@@ -1,0 +1,37 @@
+# loadbearer config. Default location: ~/.config/loadbearer/config.toml
+#
+# The daemon (`lb serve`) runs on an always-on machine and reaches the others
+# over ssh, using the aliases and keys from ~/.ssh/config. Nothing needs to be
+# installed on the other machines: Linux needs bash, Windows needs Git Bash.
+
+listen = "127.0.0.1:7878"      # keep it on loopback; set `token` if you expose it
+# token = "long-random-string" # required when listen is not loopback
+probe_interval_secs = 10
+# probe_timeout_secs = 20
+# offline_after = 3            # failed probes before an online host goes offline
+# max_retries = 2              # requeues after an ssh/transport failure
+# state_dir = "~/.local/state/loadbearer"   # logs, job history, ssh sockets
+
+# This box: always on, runs the daemon. No ssh, jobs run locally.
+[[host]]
+name = "contabo"
+os = "linux"
+reserve_cores = 1              # it hosts other services; keep a core free
+tags = ["always-on", "cargo"]
+
+# Desktop PC. Windows 11, default ssh shell is PowerShell; jobs run in Git Bash.
+[[host]]
+name = "pc"
+ssh = "justpc"
+os = "windows"                 # shell defaults to C:\PROGRA~1\Git\bin\bash.exe -s
+tags = ["desktop"]
+
+# Laptop. Windows 11, default ssh shell is cmd. May be asleep; that's fine.
+[[host]]
+name = "laptop"
+ssh = "justino"
+os = "windows"
+tags = ["laptop"]
+# slots = 22                   # defaults to the probed core count
+# respect_external_load = true # subtract CPU use that isn't ours
+# enabled = true
