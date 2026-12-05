@@ -227,12 +227,27 @@ impl HostRt {
             .collect()
     }
 
-    /// Config tags, plus `gpu` once a usable GPU has been found.
+    /// Config tags, plus `gpu` once a usable GPU has been found and the
+    /// tools the last good probe found on PATH.
     fn refresh_tags(&mut self) {
-        self.tags = self.cfg.all_tags();
-        if !self.gpu_ids().is_empty() && !self.tags.iter().any(|t| t == GPU_TAG) {
-            self.tags.push(GPU_TAG.to_string());
+        let mut tags = self.cfg.all_tags();
+        let mut add = |t: &str| {
+            if !tags.iter().any(|x| x == t) {
+                tags.push(t.to_string());
+            }
+        };
+        if !self.gpu_ids().is_empty() {
+            add(GPU_TAG);
         }
+        for t in self.tools() {
+            add(t);
+        }
+        self.tags = tags;
+    }
+
+    /// Tools the last good probe found (none before the first one).
+    fn tools(&self) -> &[String] {
+        self.probe.as_ref().map_or(&[], |p| &p.tools)
     }
 
     fn schedulable(&self) -> bool {
@@ -334,6 +349,7 @@ impl HostRt {
             load1: self.probe.as_ref().and_then(|p| p.load1),
             uname: self.probe.as_ref().map(|p| p.uname.clone()),
             tags: self.tags.clone(),
+            tools: self.tools().to_vec(),
             gpus: self.gpu_infos(),
             gpus_free: if view.schedulable { view.gpus_free } else { 0 },
             last_error: self.last_error.clone(),
@@ -417,6 +433,8 @@ impl Inner {
 pub struct Daemon {
     pub cfg: Config,
     pub state_dir: PathBuf,
+    /// Commands the probe looks for; each one found is a tag on that host.
+    tools: Vec<String>,
     inner: Mutex<Inner>,
     wake: Notify,
     seq: AtomicU64,
@@ -500,6 +518,7 @@ impl Daemon {
         };
         load_jobs(&state_dir, &mut inner, cfg.max_retries);
         Ok(Arc::new(Daemon {
+            tools: cfg.probe_tools(),
             cfg,
             state_dir,
             inner: Mutex::new(inner),
@@ -562,17 +581,31 @@ impl Daemon {
         }
         let mut inner = self.lock();
         {
-            // Hosts not probed yet might still fit, so assume they could.
-            let views: Vec<HostView> = inner
+            // Hosts not probed yet might still fit, so assume they could:
+            // any number of GPUs, and every tool the probe looks for.
+            let unprobed_tags: Vec<Vec<String>> = inner
                 .hosts
                 .iter()
                 .map(|h| {
+                    let mut t = h.tags.clone();
+                    if h.probe.is_none() {
+                        t.extend(self.tools.iter().cloned());
+                    }
+                    t
+                })
+                .collect();
+            let views: Vec<HostView> = inner
+                .hosts
+                .iter()
+                .zip(&unprobed_tags)
+                .map(|(h, tags)| {
                     let mut v = h.view();
                     if h.slots().is_none() {
                         v.slots = u32::MAX / 2;
                     }
                     if h.probe.is_none() {
                         v.gpus = u32::MAX / 2;
+                        v.tags = tags;
                     }
                     v
                 })
