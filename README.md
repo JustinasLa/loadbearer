@@ -1,116 +1,80 @@
+<div align="center">
+
 # loadbearer
 
-Spread CI jobs and simulations across your machines over SSH, in proportion to each machine's free capacity. One small daemon schedules; nothing is installed on the other machines.
+**Turn the computers you already own into one big one.**
 
-## Quick start
+Type one command. loadbearer runs it on whichever of your machines has the most room,
+or splits a big job across all of them, and brings the results back to your screen.
+
+</div>
+
+<p align="center"><img src="docs/img/hero.svg" alt="One command split across a Linux server, a Windows PC and a Windows laptop, in proportion to how much free CPU each has" width="100%"></p>
+
+## Why
+
+Most people have a desktop, a laptop and maybe a server, and most of the time all but one of them sit idle. Meanwhile the one you're on grinds through tests, builds or simulations.
+
+loadbearer puts the idle ones to work. It keeps an eye on how busy each machine is and sends work where there's room, so a pile of work that would queue up on one computer runs on all of them at once.
+
+## How it works
+
+<p align="center"><img src="docs/img/how-it-works.svg" alt="Step 1: you type one command. Step 2: loadbearer picks the machine with the most free CPU. Step 3: the output and exit code come back to you." width="100%"></p>
+
+A small background service runs on one always-on machine. It reaches the others over SSH, the same secure connection you'd use to log in to them yourself. **Nothing gets installed on the other machines.**
+
+## See it
+
+Real output from three real machines: a Linux server, a Windows desktop and a Windows laptop.
+
+<p align="center"><img src="docs/img/terminal.svg" alt="Terminal output of lb hosts, lb shard -n 24 and lb run" width="100%"></p>
+
+The 24 jobs were split 4 / 10 / 10. The server keeps a core free for its other work, and loadbearer noticed 3 of the laptop's cores were busy with something else, so it got fewer jobs than its 22 cores would suggest.
+
+## What you can do with it
+
+| | |
+|---|---|
+| 🧪 **Run tests and builds** on the least busy machine, from your terminal or from CI. | 🧮 **Split a simulation** into 64 pieces and run them on every core you own. |
+| 🖥️ **Run something on every machine** at once, e.g. check updates or disk space. | 🤖 **Let AI coding agents** (Claude Code, Codex, Antigravity) offload heavy work for you. |
+
+## What makes it nice
+
+- **Nothing to install elsewhere.** Linux machines just need bash; Windows machines need Git for Windows. No agents, no containers, no WSL.
+- **Fair by default.** Work is split by how much free CPU each machine *actually* has right now, including load from things that aren't loadbearer.
+- **Shrugs off flaky machines.** If a laptop goes to sleep mid-job, the job reruns on another machine. When the laptop wakes up, it's used again.
+- **Fast.** A job starts in milliseconds: about 7 ms on the local machine and 40-60 ms on the others. 300 small jobs across three machines finish in a quarter of a second.
+- **Private.** Everything stays on your own machines. The control service only listens on the local machine unless you deliberately open it up (and then needs a password-like token).
+- **Plays well with scripts.** A job's success or failure becomes the command's own, so `lb run -- make test` drops into any script or CI pipeline unchanged.
+
+## Get started
+
+You need: a Linux machine that's always on (it runs the scheduler), SSH access from it to your other machines, and Rust to build.
 
 ```sh
 cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
 sudo ln -sf ~/.local/bin/lb /usr/local/bin/lb        # so non-login shells (and agents) find it
-mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/config.toml   # edit hosts
+mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/config.toml   # list your machines
 cp deploy/loadbearer.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now loadbearer
 lb doctor                                           # checks everything, prints fixes
-lb hosts                                            # all machines online?
-lb each -- 'uname -a'                               # once on every machine
-lb run -- 'cargo test'                              # one job; exits with its exit code
 ```
 
-AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` installs a skill and instructions for Claude Code, Codex and Antigravity (see [Agents](#agents)).
-
-## How it works
-
-- **Daemon** (`lb serve`) runs on an always-on machine. It probes every host every `probe_interval_secs` (10 s) with a timeout: core count, busy cores and free memory (Linux: `nproc`, a 1 s `/proc/stat` sample, `/proc/loadavg`, `MemAvailable`; Windows Git Bash: `nproc` plus PowerShell `Win32_Processor.LoadPercentage` and `Win32_OperatingSystem.FreePhysicalMemory`). A host that fails `offline_after` probes in a row goes offline and comes back on the next good probe.
-- **Scheduler**: a job needs `cpus` slots and must match its `requires` tags (the OS name and the host name always count as tags). A host's capacity is `slots - reserve_cores`; its load is our running cpus plus busy cores that aren't ours (rounded down). Each job goes to the eligible online host with the lowest `(used + external + cpus) / capacity`, so N identical jobs split in proportion to capacity. Jobs that don't fit wait in the queue.
-- **Agentless execution**: the daemon pipes a generated bash script to `ssh <alias> <shell>` (or runs the shell locally) and keeps that shell open as a **worker**. The script is wrapped in `main() { ... }; main` so bash parses it all first; after that the worker reads one line per job from the same stdin, so a job costs a network round trip and one fork instead of a new ssh session and a new shell. Lines are plain ASCII (`$'...'` quoting) and the command runs with `eval` in a subshell, with stdin on `/dev/null`. Each job gets a fresh directory under `~/.loadbearer/work`, deleted afterwards (workers make and delete them in batches). With `--repo/--rev` it updates a mirror in `~/.loadbearer/cache` (guarded by a portable `mkdir` lock with a stale timeout), makes a shared clone and checks out `rev` (then `origin/rev`) detached. Jobs see `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS` and any `--env`.
-- **Workers**: each host keeps `warm_sessions` (2) idle workers open, so the first job doesn't wait for a session either. A burst starts more, one per running job; a worker runs one job at a time, is reused as soon as its job ends, and extra idle ones close after a minute. A worker that died while idle (a laptop that slept) is replaced without counting as a failed attempt. The first worker on a host checks that the shell really can read from a stdin that stays open. Windows hosts whose ssh default shell is PowerShell can't (bash started there reads garbage from an empty stdin), so there PowerShell starts bash and forwards the lines; a shell that can't do either gets one ssh session per job. `lb hosts --json` shows which as `session_mode` (`worker`, `worker-powershell`, `per-job`).
-- **Exit codes and failures**: the command runs as a `set -m` background job (its own process group) with a pidfile; the worker prints `\x1eLB-EXIT <code>` when it ends and then kills whatever the job left running in the background. A job that ends without that marker lost its connection: the host is marked suspect and re-probed, a cleanup kill runs there, and the job is requeued on another host up to `max_retries` times. Output (stdout + stderr) goes to `state_dir/logs/<id>.log` with markers stripped.
-- **Cancel and timeout**: Linux sends `kill -TERM -- -<pgid>`, then `KILL`; Windows runs `taskkill //F //T //PID <winpid>`, which also kills native child processes. A cancel flag stops jobs that haven't started their command yet.
-- **SSH**: the system `ssh` binary, so `~/.ssh/config`, keys and `known_hosts` apply. `BatchMode=yes`, host key checking stays on, and `ControlMaster`/`ControlPersist` sockets are reused: one pool per 8 workers (under sshd's `MaxSessions=10`), each brought up one at a time so a burst of jobs doesn't trip `MaxStartups`.
-
-## Requirements
-
-- Coordinator: Linux with `ssh`, systemd (user units) for the service.
-- Linux hosts: `bash`, coreutils, `git` for `--repo`.
-- Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed.
-
-## Config
-
-Default path `~/.config/loadbearer/config.toml` (override with `--config` or `LB_CONFIG`). See [`examples/config.toml`](examples/config.toml).
-
-| Key | Default | Meaning |
-|---|---|---|
-| `listen` | `127.0.0.1:7878` | API address. Keep it on loopback. |
-| `token` | none | Bearer token; required if `listen` isn't loopback. |
-| `probe_interval_secs` | 10 | Seconds between probes. |
-| `probe_timeout_secs` | 20 | Probe timeout. |
-| `offline_after` | 3 | Failed probes before an online host goes offline. |
-| `max_retries` | 2 | Requeues after a lost connection. |
-| `state_dir` | `~/.local/state/loadbearer` | Logs, `jobs.json`, ssh sockets. |
-
-Each `[[host]]`:
-
-| Key | Default | Meaning |
-|---|---|---|
-| `name` | required | Also a tag. |
-| `ssh` | none (local) | ssh alias from `~/.ssh/config`. |
-| `os` | `linux` | `linux` or `windows` (also a tag). |
-| `shell` | `bash -s` / Git Bash | Command that reads a bash script on stdin. |
-| `slots` | probed cores | Job slots. |
-| `reserve_cores` | 0 | Slots kept free (e.g. for other services). |
-| `tags` | `[]` | Extra tags for `--requires`. |
-| `enabled` | true | Start drained when false. |
-| `respect_external_load` | true | Subtract CPU use that isn't ours. |
-| `base_dir` | `~/.loadbearer` | Work, run and cache dirs on the host. |
-| `warm_sessions` | 2 | Idle worker shells kept open so a job starts without a new ssh session. 0 opens one only when a job needs it. |
-
-## CLI
-
-`lb --help` and every `lb <command> --help` include examples; `lb guide` is the short version. Every command takes `--json`.
+Then try it:
 
 ```sh
-# CI step: check out a revision, run tests on a Linux host, fail the step if they fail
-lb run --repo https://github.com/me/app.git --rev "$GITHUB_SHA" --requires linux --timeout 30m -- 'cargo test --locked'
-
-# Batch: one command per line; prints a per-job summary (host, exit code, time)
-printf 'make lint\nmake test\nmake docs\n' | lb batch -
-
-# Simulation sharding: N copies with LB_SHARD=0..N-1 and LB_SHARDS=N
-lb shard -n 64 --timeout 2h -- './sim --part $LB_SHARD --of $LB_SHARDS --out /shared/run1'
-lb shard --auto -- 'python sweep.py --seed $LB_SHARD'     # N = free slots right now
-
-# Every machine once; pin to one machine with --requires <host>
-lb each -- 'uname -a'
-lb run --requires pc -- 'nvidia-smi'
-
-# Inspect
-lb hosts; lb status; lb logs <id> -f; lb cancel <id>; lb drain laptop; lb enable laptop
+lb hosts                                            # are all machines online?
+lb each -- 'uname -a'                               # once on every machine
+lb run -- 'cargo test'                              # one job on the best machine
+lb shard -n 64 -- './sim --part $LB_SHARD'          # 64 pieces across everything
 ```
 
-Exit codes are stable: `lb run` exits with the job's own code; otherwise 69 daemon unreachable, 76 no eligible host, 78 config error, 124 timed out, 125 job setup failed, 130 cancelled, 255 connection lost on every retry. `batch`/`shard`/`each` exit 0 only if every job succeeded.
+The config is a short list of your machines. See [`examples/config.toml`](examples/config.toml).
 
-API (JSON): `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or none), `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/log?offset=N` (raw bytes; `x-lb-next-offset`, `x-lb-done`, `x-lb-state` and `x-lb-host` headers), `POST /watch` (`{"jobs":[{"id","offset"}],"wait_ms"}`: new output, base64, for whichever of the jobs has any), `POST /jobs/{id}/cancel`, `GET /hosts`, `POST /hosts/{name}/drain`, `POST /hosts/{name}/enable`, `GET /health`. Nothing polls on a timer: `wait_ms` (up to 25 s) on `GET /jobs/{id}`, on the log and on `/watch` makes the daemon hold the request until the job finishes or prints something, which is how the CLI follows jobs.
+For AI agents: `lb guide` prints a one-page cheat sheet, and `lb setup-agents` teaches Claude Code, Codex and Antigravity how to use it.
 
-## Agents
+## Learn more
 
-- `lb guide` (alias `lb agent-help`) prints [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md), compiled into the binary.
-- `lb setup-agents` installs [`agent/skills/loadbearer/SKILL.md`](agent/skills/loadbearer/SKILL.md) and a short instructions block between `<!-- loadbearer:start -->`/`<!-- loadbearer:end -->` markers. Re-running it updates the block in place. Run `lb setup-agents --list` to see the targets. Today they are Claude Code (`~/.claude`), Codex (`~/.codex`) and Antigravity under T3 (`~/.t3/userdata/providers/antigravity/*/config`, the only place it was found to read skills and rules; rerun after T3 recreates that dir). Adding an agent is one entry in `TARGETS` in `src/agents.rs`.
-- Agents working inside this repo find the same skill at `.agents/skills/loadbearer/SKILL.md`.
-
-## Security
-
-- The API listens on `127.0.0.1` by default and nothing is exposed publicly. If you bind elsewhere, `token` is required and every request needs `Authorization: Bearer <token>` (only `/health` is open). Prefer an SSH tunnel or Tailscale over opening the port.
-- Anyone who can reach the API can run commands on every configured machine as your user. Treat the token like an SSH key and keep the config `chmod 600`.
-- SSH runs with `BatchMode=yes` and normal host key checking. Control sockets live in `state_dir/mux` (mode 700).
-
-## Limitations
-
-- Windows hosts have no cargo/Rust here, so Rust CI must `--requires linux` until it is installed there.
-- Private repos need git credentials (credential helper or deploy key) on each host.
-- Jobs get no stdin and no local files: use `--repo`, or write results somewhere shared.
-- Load comes from probes up to `probe_interval_secs` old.
-- Jobs that were running when the daemon restarted are marked `error`; queued jobs survive restarts.
-
-## Development
-
-See [AGENTS.md](AGENTS.md). Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
+- **[Reference](docs/REFERENCE.md)**: how scheduling works, every config option, all commands, the HTTP API, security and limitations.
+- **[Agent guide](docs/AGENT_GUIDE.md)**: the cheat sheet `lb guide` prints.
+- **[Contributing](AGENTS.md)**: code layout and how to run the tests.
