@@ -1,0 +1,166 @@
+//! Runs a bash script on a host: `sh -c <shell>` locally, or the system `ssh`
+//! binary for remote hosts so ~/.ssh/config, keys and known_hosts apply.
+
+use crate::config::HostConfig;
+use anyhow::{Context, Result, anyhow};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+/// Jobs per multiplexed ssh connection. sshd's MaxSessions defaults to 10;
+/// stay under it and leave room.
+pub const JOBS_PER_MUX: u32 = 8;
+
+/// Which ssh control socket a command uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mux {
+    /// Probes and cancels.
+    Control,
+    /// The Nth job connection pool.
+    Job(usize),
+}
+
+pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
+    let tag = match mux {
+        Mux::Control => "ctl".to_string(),
+        Mux::Job(n) => format!("j{n}"),
+    };
+    let mut args: Vec<String> = vec!["-T".into()];
+    for o in [
+        "BatchMode=yes".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "ServerAliveCountMax=4".to_string(),
+        "ControlMaster=auto".to_string(),
+        format!("ControlPath={}/%C-{tag}", mux_dir.display()),
+        "ControlPersist=120".to_string(),
+    ] {
+        args.push("-o".into());
+        args.push(o);
+    }
+    args.push(alias.to_string());
+    args.push(shell.to_string());
+    args
+}
+
+/// A command that reads a bash script on stdin and runs it on `host`.
+pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Command {
+    let mut cmd = match &host.ssh {
+        Some(alias) => {
+            let mut c = Command::new("ssh");
+            c.args(ssh_args(alias, &host.shell(), mux_dir, mux));
+            c
+        }
+        None => {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(host.shell());
+            c
+        }
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+#[derive(Debug)]
+pub struct ScriptOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a short script (probe, cancel) to completion with a timeout.
+pub async fn run_script(
+    host: &HostConfig,
+    mux_dir: &Path,
+    script: &str,
+    timeout: Duration,
+) -> Result<ScriptOutput> {
+    let mut child = command(host, mux_dir, Mux::Control)
+        .spawn()
+        .with_context(|| format!("cannot start transport for {}", host.name))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let script = script.to_string();
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(script.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    });
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let work = async {
+        let mut o = Vec::new();
+        let mut e = Vec::new();
+        let (r1, r2, status) = tokio::join!(
+            out.read_to_end(&mut o),
+            err.read_to_end(&mut e),
+            child.wait()
+        );
+        r1?;
+        r2?;
+        let status = status?;
+        anyhow::Ok(ScriptOutput {
+            code: status.code(),
+            stdout: String::from_utf8_lossy(&o).into_owned(),
+            stderr: String::from_utf8_lossy(&e).into_owned(),
+        })
+    };
+    let res = tokio::time::timeout(timeout, work).await;
+    writer.abort();
+    match res {
+        Ok(r) => r,
+        Err(_) => Err(anyhow!("timed out after {}s", timeout.as_secs())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_args_keep_batchmode_and_mux() {
+        let a = ssh_args(
+            "justpc",
+            r"C:\PROGRA~1\Git\bin\bash.exe -s",
+            Path::new("/s/mux"),
+            Mux::Job(1),
+        );
+        assert!(a.contains(&"BatchMode=yes".to_string()));
+        assert!(a.contains(&"ControlPath=/s/mux/%C-j1".to_string()));
+        assert!(!a.iter().any(|x| x.contains("StrictHostKeyChecking")));
+        assert_eq!(a[a.len() - 2], "justpc");
+        assert_eq!(a[a.len() - 1], r"C:\PROGRA~1\Git\bin\bash.exe -s");
+    }
+
+    #[tokio::test]
+    async fn local_script_runs() {
+        let host: HostConfig = toml::from_str("name='l'").unwrap();
+        let out = run_script(
+            &host,
+            Path::new("/tmp"),
+            "echo hi; echo err >&2; exit 3",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.code, Some(3));
+        assert_eq!(out.stdout, "hi\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[tokio::test]
+    async fn local_script_times_out() {
+        let host: HostConfig = toml::from_str("name='l'").unwrap();
+        let r = run_script(
+            &host,
+            Path::new("/tmp"),
+            "sleep 5",
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(r.is_err());
+    }
+}
