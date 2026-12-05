@@ -1135,6 +1135,7 @@ mod tests {
                 base_dir: &b,
                 wid: "w1",
                 low_cpu_priority: false,
+                cache_max_kb: 1 << 30,
                 prune_mirrors_days: days,
             });
             for l in lines {
