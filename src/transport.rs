@@ -47,6 +47,35 @@ fn common_opts(mux_dir: &Path, mux: Mux, master: &str) -> Vec<String> {
     args
 }
 
+/// How a host's shell is started so it can read lines from a stdin that
+/// stays open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Launch {
+    /// Run the shell command as it is.
+    Plain,
+    /// Windows hosts whose ssh default shell is PowerShell: bash started
+    /// there sees garbage whenever its stdin is empty, so PowerShell starts
+    /// bash itself and forwards stdin to it line by line.
+    Pump,
+}
+
+/// PowerShell that starts `shell` and forwards its own stdin to it, or None
+/// if `shell` can't be split into a program and arguments safely.
+pub fn pump_command(shell: &str) -> Option<String> {
+    let (exe, args) = shell.trim().split_once(' ').unwrap_or((shell.trim(), ""));
+    if exe.is_empty() || shell.contains(['"', '\'', '`', '$']) {
+        return None;
+    }
+    Some(format!(
+        "$s=New-Object Diagnostics.ProcessStartInfo '{exe}','{args}';\
+         $s.UseShellExecute=$false;$s.RedirectStandardInput=$true;\
+         $p=[Diagnostics.Process]::Start($s);$w=$p.StandardInput;\
+         foreach($l in $input){{$w.Write($l+[char]10);$w.Flush()}};\
+         $w.Close();$p.WaitForExit();exit $p.ExitCode",
+        args = args.trim()
+    ))
+}
+
 pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
     let mut args: Vec<String> = vec!["-T".into()];
     args.extend(common_opts(mux_dir, mux, "auto"));
@@ -105,11 +134,15 @@ pub async fn ensure_master(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Resul
 }
 
 /// A command that reads a bash script on stdin and runs it on `host`.
-pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Command {
+pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux, launch: Launch) -> Command {
     let mut cmd = match &host.ssh {
         Some(alias) => {
+            let shell = match launch {
+                Launch::Plain => host.shell(),
+                Launch::Pump => pump_command(&host.shell()).unwrap_or_else(|| host.shell()),
+            };
             let mut c = Command::new("ssh");
-            c.args(ssh_args(alias, &host.shell(), mux_dir, mux));
+            c.args(ssh_args(alias, &shell, mux_dir, mux));
             c
         }
         None => {
@@ -139,7 +172,7 @@ pub async fn run_script(
     script: &str,
     timeout: Duration,
 ) -> Result<ScriptOutput> {
-    let mut child = command(host, mux_dir, Mux::Control)
+    let mut child = command(host, mux_dir, Mux::Control, Launch::Plain)
         .spawn()
         .with_context(|| format!("cannot start transport for {}", host.name))?;
     let mut stdin = child.stdin.take().expect("piped");
@@ -192,6 +225,16 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains("StrictHostKeyChecking")));
         assert_eq!(a[a.len() - 2], "justpc");
         assert_eq!(a[a.len() - 1], r"C:\PROGRA~1\Git\bin\bash.exe -s");
+    }
+
+    #[test]
+    fn pump_wraps_the_shell_for_powershell() {
+        let p = pump_command(r"C:\PROGRA~1\Git\bin\bash.exe -s").unwrap();
+        assert!(p.contains(r"ProcessStartInfo 'C:\PROGRA~1\Git\bin\bash.exe','-s';"));
+        assert!(p.contains("foreach($l in $input){$w.Write($l+[char]10);$w.Flush()};"));
+        assert!(!p.contains('"') && !p.contains('\n') && p.is_ascii());
+        assert!(pump_command("bash -c 'x'").is_none());
+        assert!(pump_command("").is_none());
     }
 
     #[tokio::test]

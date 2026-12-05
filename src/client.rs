@@ -1,6 +1,9 @@
 //! HTTP client for the daemon API, used by the CLI.
 
-use crate::api::{ApiError, HDR_DONE, HDR_NEXT_OFFSET, HostInfo, Job, JobSpec};
+use crate::api::{
+    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec, MAX_WAIT_MS,
+    WatchItem, WatchRequest, WatchResponse,
+};
 use serde::de::DeserializeOwned;
 use std::fmt;
 use std::time::Duration;
@@ -61,13 +64,16 @@ pub struct LogChunk {
     pub data: Vec<u8>,
     pub next_offset: u64,
     pub done: bool,
+    /// The job's state and host when the daemon answered.
+    pub state: Option<String>,
+    pub host: Option<String>,
 }
 
 impl Client {
     pub fn new(base: &str, token: Option<String>) -> Client {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_millis(MAX_WAIT_MS + 15_000))
             .build()
             .expect("http client");
         Client {
@@ -139,6 +145,19 @@ impl Client {
             .await
     }
 
+    /// Queue several jobs with one request: all of them, or none.
+    pub async fn submit_many(&self, specs: &[JobSpec]) -> Result<Vec<Job>> {
+        self.json(self.req(reqwest::Method::POST, "/jobs/batch").json(specs))
+            .await
+    }
+
+    /// Wait up to `wait_ms` for new output or the end of any of these jobs.
+    pub async fn watch(&self, jobs: Vec<WatchItem>, wait_ms: u64) -> Result<WatchResponse> {
+        let req = WatchRequest { jobs, wait_ms };
+        self.json(self.req(reqwest::Method::POST, "/watch").json(&req))
+            .await
+    }
+
     pub async fn jobs(&self) -> Result<Vec<Job>> {
         self.json(self.req(reqwest::Method::GET, "/jobs")).await
     }
@@ -153,13 +172,26 @@ impl Client {
             .await
     }
 
+    /// The job's log from `offset`, without waiting.
     pub async fn log(&self, id: &str, offset: u64) -> Result<LogChunk> {
-        let resp = self
-            .send(self.req(
-                reqwest::Method::GET,
-                &format!("/jobs/{id}/log?offset={offset}"),
-            ))
-            .await?;
+        self.log_wait(id, offset, 0, None).await
+    }
+
+    /// The job's log from `offset`. With nothing new, the daemon waits up to
+    /// `wait_ms` for output, for the job to end, or for its state to stop
+    /// being `state`.
+    pub async fn log_wait(
+        &self,
+        id: &str,
+        offset: u64,
+        wait_ms: u64,
+        state: Option<&str>,
+    ) -> Result<LogChunk> {
+        let mut path = format!("/jobs/{id}/log?offset={offset}&wait_ms={wait_ms}");
+        if let Some(s) = state {
+            path += &format!("&state={s}");
+        }
+        let resp = self.send(self.req(reqwest::Method::GET, &path)).await?;
         let header = |name: &str| {
             resp.headers()
                 .get(name)
@@ -170,6 +202,8 @@ impl Client {
             .and_then(|v| v.parse().ok())
             .unwrap_or(offset);
         let done = header(HDR_DONE).as_deref() == Some("true");
+        let state = header(HDR_STATE);
+        let host = header(HDR_HOST);
         let data = resp
             .bytes()
             .await
@@ -179,6 +213,8 @@ impl Client {
             data,
             next_offset,
             done,
+            state,
+            host,
         })
     }
 
@@ -192,14 +228,14 @@ impl Client {
             .await
     }
 
-    /// Poll until the job is finished.
+    /// Wait until the job is finished.
     pub async fn wait(&self, id: &str) -> Result<Job> {
         loop {
-            let j = self.job(id).await?;
+            let path = format!("/jobs/{id}?wait_ms={MAX_WAIT_MS}");
+            let j: Job = self.json(self.req(reqwest::Method::GET, &path)).await?;
             if j.state.is_done() {
                 return Ok(j);
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
 }

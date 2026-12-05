@@ -81,7 +81,7 @@ async fn splits_jobs_two_to_one_and_all_succeed() {
     .await;
     let mut ids = Vec::new();
     for i in 0..6 {
-        let mut s = spec("sleep 1; echo \"done $LB_SHARD on $LB_HOST\"");
+        let mut s = spec("sleep 1; touch made-here; echo \"done $LB_SHARD on $LB_HOST\"");
         s.shard = Some(i);
         s.shards = Some(6);
         ids.push(f.client.submit(&s).await.unwrap().id);
@@ -99,10 +99,24 @@ async fn splits_jobs_two_to_one_and_all_succeed() {
     let small = per_host.get("small").copied().unwrap_or(0);
     assert_eq!(big + small, 6);
     assert!((3..=5).contains(&big) && small >= 1, "split {per_host:?}");
-    // Work dirs are cleaned up.
-    for h in ["big", "small"] {
-        let work = f._dir.path().join(h).join("work");
-        assert_eq!(std::fs::read_dir(work).unwrap().count(), 0);
+    // Finished jobs leave nothing behind: idle workers delete their dirs
+    // (the empty ones that remain are waiting for the next jobs).
+    let t = Instant::now();
+    loop {
+        let left: Vec<_> = ["big", "small"]
+            .iter()
+            .flat_map(|h| std::fs::read_dir(f._dir.path().join(h).join("work")).unwrap())
+            .map(|d| d.unwrap().path())
+            .filter(|d| std::fs::read_dir(d).unwrap().count() > 0)
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "left behind: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -151,13 +165,14 @@ async fn timeout_kills_the_job() {
     assert!(log(&f.client, &j.id).await.contains("timed out"));
 }
 
-/// A shell that answers probes but drops every job without an exit marker,
-/// like an ssh connection that dies mid-job.
+/// A shell that answers probes but drops every worker with ssh's exit code
+/// for a failed connection.
 fn broken_shell(dir: &Path) -> String {
     let p = dir.join("broken-shell.sh");
+    // Workers keep stdin open, so take what arrives within a moment.
     std::fs::write(
         &p,
-        "script=$(cat)\ncase \"$script\" in\n  *LB-EXIT*) echo 'Connection reset by peer' >&2; exit 255;;\n  *) printf '%s\\n' \"$script\" | bash -s;;\nesac\n",
+        "IFS= read -r -t 0.3 -d '' script\ncase \"$script\" in\n  *lbprobe*) printf '%s\\n' \"$script\" | bash -s;;\n  *) echo 'Connection reset by peer' >&2; exit 255;;\nesac\n",
     )
     .unwrap();
     format!("bash {}", p.display())

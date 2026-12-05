@@ -1,14 +1,15 @@
 //! The `lb` command line. Never interactive; `--json` everywhere.
 
-use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState};
+use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, WatchItem};
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
 
 pub const GUIDE: &str = include_str!("../docs/AGENT_GUIDE.md");
 
@@ -553,9 +554,35 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
     let mut off = 0u64;
     let mut cancelled = false;
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
-    let mut announced = false;
+    let mut state = "queued".to_string();
     loop {
-        let chunk = c.log(&job.id, off).await?;
+        // The daemon answers as soon as there is output or the state changes.
+        let chunk = tokio::select! {
+            chunk = c.log_wait(&job.id, off, MAX_WAIT_MS, Some(&state)) => chunk?,
+            _ = &mut ctrl_c, if !cancelled => {
+                eprintln!("lb: cancelling job {} (Ctrl-C again to stop waiting)", job.id);
+                c.cancel(&job.id).await?;
+                cancelled = true;
+                let id = job.id.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("lb: stopped waiting; job {id} may still be stopping");
+                    std::process::exit(exit::CANCELLED);
+                });
+                continue;
+            }
+        };
+        if let Some(new) = &chunk.state
+            && *new != state
+        {
+            if !ctx.json
+                && new == "running"
+                && let Some(h) = &chunk.host
+            {
+                eprintln!("lb: job {} running on {h}", job.id);
+            }
+            state = new.clone();
+        }
         if !chunk.data.is_empty() {
             if ctx.json {
                 let _ = std::io::stderr().write_all(&chunk.data);
@@ -568,30 +595,6 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
         off = chunk.next_offset;
         if chunk.done {
             break;
-        }
-        if !announced
-            && !ctx.json
-            && let Ok(j) = c.job(&job.id).await
-            && let Some(h) = &j.host
-        {
-            eprintln!("lb: job {} running on {h}", job.id);
-            announced = true;
-        }
-        if chunk.data.is_empty() {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                _ = &mut ctrl_c, if !cancelled => {
-                    eprintln!("lb: cancelling job {} (Ctrl-C again to stop waiting)", job.id);
-                    c.cancel(&job.id).await?;
-                    cancelled = true;
-                    let id = job.id.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::signal::ctrl_c().await;
-                        eprintln!("lb: stopped waiting; job {id} may still be stopping");
-                        std::process::exit(exit::CANCELLED);
-                    });
-                }
-            }
         }
     }
     let job = c.wait(&job.id).await?;
@@ -760,19 +763,14 @@ async fn submit_and_wait(
     label: impl Fn(usize, &Job) -> String,
 ) -> R<i32> {
     let c = ctx.client()?;
-    let mut jobs: Vec<Job> = Vec::new();
-    for s in specs {
-        match c.submit(&s).await {
-            Ok(j) => jobs.push(j),
-            Err(e) => {
-                for j in &jobs {
-                    let _ = c.cancel(&j.id).await;
-                }
-                return Err(e.into());
-            }
-        }
-    }
+    // One request: either every job is queued or none is.
+    let mut jobs: Vec<Job> = c.submit_many(&specs).await?;
     let n = jobs.len();
+    let index: HashMap<String, usize> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| (j.id.clone(), i))
+        .collect();
     let mut offsets = vec![0u64; n];
     let mut partial: Vec<Vec<u8>> = vec![Vec::new(); n];
     let mut outputs: Vec<Vec<u8>> = vec![Vec::new(); n];
@@ -780,48 +778,49 @@ async fn submit_and_wait(
     let mut cancelled = false;
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     while done.iter().any(|d| !d) {
-        let mut got = false;
-        for i in 0..n {
-            if done[i] {
+        let pending: Vec<WatchItem> = (0..n)
+            .filter(|i| !done[*i])
+            .map(|i| WatchItem {
+                id: jobs[i].id.clone(),
+                offset: offsets[i],
+            })
+            .collect();
+        // The daemon answers as soon as any of them has output or finishes.
+        let news = tokio::select! {
+            news = c.watch(pending, MAX_WAIT_MS) => news?,
+            _ = &mut ctrl_c, if !cancelled => {
+                eprintln!("lb: cancelling {n} jobs");
+                for j in &jobs {
+                    let _ = c.cancel(&j.id).await;
+                }
+                cancelled = true;
                 continue;
             }
-            let chunk = c.log(&jobs[i].id, offsets[i]).await?;
-            offsets[i] = chunk.next_offset;
-            if !chunk.data.is_empty() {
-                got = true;
-                // The host changes when a job is retried elsewhere.
-                if jobs[i].host.is_none() || chunk.data.windows(5).any(|w| w == b"[lb] ") {
-                    jobs[i] = c.job(&jobs[i].id).await?;
-                }
-                outputs[i].extend_from_slice(&chunk.data);
+        };
+        for u in news.updates {
+            let Some(&i) = index.get(&u.id) else {
+                continue;
+            };
+            let data = B64.decode(u.data.as_bytes()).unwrap_or_default();
+            offsets[i] = u.next_offset;
+            jobs[i] = u.job;
+            if !data.is_empty() {
+                outputs[i].extend_from_slice(&data);
                 if outputs[i].len() > 2 * OUTPUT_TAIL {
                     let cut = outputs[i].len() - OUTPUT_TAIL;
                     outputs[i].drain(..cut);
                 }
                 if !quiet {
-                    partial[i].extend_from_slice(&chunk.data);
+                    partial[i].extend_from_slice(&data);
                     let prefix = line_prefix(&label(i, &jobs[i]), jobs[i].host.as_deref());
                     emit_lines(ctx.json, &prefix, &mut partial[i], false);
                 }
             }
-            if chunk.done {
+            if u.done {
                 done[i] = true;
-                jobs[i] = c.job(&jobs[i].id).await?;
                 if !quiet {
                     let prefix = line_prefix(&label(i, &jobs[i]), jobs[i].host.as_deref());
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
-                }
-            }
-        }
-        if !got && done.iter().any(|d| !d) {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
-                _ = &mut ctrl_c, if !cancelled => {
-                    eprintln!("lb: cancelling {n} jobs");
-                    for j in &jobs {
-                        let _ = c.cancel(&j.id).await;
-                    }
-                    cancelled = true;
                 }
             }
         }
@@ -1091,15 +1090,14 @@ async fn logs(ctx: &Ctx, a: LogsArgs) -> R<i32> {
     let mut off = 0;
     let mut so = std::io::stdout();
     loop {
-        let chunk = c.log(&a.id, off).await?;
+        // Following: the daemon holds the request until there is more.
+        let wait = if a.follow { MAX_WAIT_MS } else { 0 };
+        let chunk = c.log_wait(&a.id, off, wait, None).await?;
         let _ = so.write_all(&chunk.data);
         let _ = so.flush();
         off = chunk.next_offset;
         if chunk.done || (!a.follow && chunk.data.is_empty()) {
             break;
-        }
-        if chunk.data.is_empty() {
-            tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
     if a.follow {

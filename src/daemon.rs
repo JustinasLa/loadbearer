@@ -4,8 +4,9 @@ use crate::api::{HostInfo, HostStatus, Job, JobSpec, JobState, now_ms};
 use crate::config::{Config, HostConfig, is_safe_name};
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, HostView};
-use crate::script::{self, JobScript, Marker};
-use crate::transport::{self, JOBS_PER_MUX, Mux};
+use crate::script::{self, JobLine, Marker, WorkerScript};
+use crate::transport::{self, JOBS_PER_MUX, Launch, Mux};
+use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
@@ -14,9 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, watch};
-use tracing::{info, warn};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tracing::{debug, info, warn};
 
 /// Finished jobs kept in memory and in jobs.json.
 const KEEP_FINISHED: usize = 2000;
@@ -25,6 +25,57 @@ const KILL_GRACE: Duration = Duration::from_secs(30);
 const MAX_LOG_CHUNK: usize = 256 * 1024;
 /// Concurrent probe/cancel sessions per host.
 const CTL_SESSIONS: usize = 6;
+/// How long a new worker may take to start its shell and report ready.
+const WORKER_READY: Duration = Duration::from_secs(30);
+/// How long a worker may take to answer the ping that checks its stdin.
+const WORKER_PONG: Duration = Duration::from_secs(6);
+/// Pause before that ping, so the worker is already waiting on an empty stdin
+/// (the case that fails under a PowerShell default shell).
+const PING_SETTLE: Duration = Duration::from_millis(300);
+/// How long a worker may tidy up after a job before we stop reusing it.
+const READY_AFTER_JOB: Duration = Duration::from_secs(120);
+/// An idle worker deletes the work dirs of its finished jobs after this long.
+const GC_AFTER_IDLE: Duration = Duration::from_millis(200);
+/// Idle workers beyond a host's `warm_sessions` close after this long.
+const IDLE_TTL: Duration = Duration::from_secs(60);
+/// How long a retiring worker gets to delete its dirs before it is killed.
+const WORKER_EXIT: Duration = Duration::from_secs(10);
+
+/// How jobs reach a host's shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Long-lived workers that take one line per job.
+    Stream(Launch),
+    /// The shell can't read from a stdin that stays open: one session per
+    /// job, with the script and the job written at once.
+    Oneshot,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mode::Stream(Launch::Plain) => "worker",
+            Mode::Stream(Launch::Pump) => "worker-powershell",
+            Mode::Oneshot => "per-job",
+        }
+    }
+}
+
+/// A worker waiting for a job. Dropping it closes the worker.
+struct IdleWorker {
+    id: u64,
+    tx: mpsc::Sender<Assignment>,
+}
+
+/// One attempt at a job, handed to a worker.
+struct Assignment {
+    job_id: String,
+    line: String,
+    log: std::fs::File,
+    stop_rx: watch::Receiver<Option<Stop>>,
+    timeout_secs: Option<u64>,
+    reply: oneshot::Sender<Outcome>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -77,9 +128,42 @@ struct HostRt {
     /// Caps concurrent probe/cancel sessions (sshd MaxSessions is 10).
     ctl_sem: Arc<tokio::sync::Semaphore>,
     probing: bool,
+    /// None until the first worker has found out what the host's shell can do.
+    mode: Option<Mode>,
+    /// Only one worker at a time finds that out.
+    detect_lock: Arc<tokio::sync::Mutex<()>>,
+    idle: Vec<IdleWorker>,
+    /// Warm workers that are starting and not idle yet.
+    warming: u32,
 }
 
 impl HostRt {
+    fn new(cfg: HostConfig) -> HostRt {
+        HostRt {
+            tags: cfg.all_tags(),
+            status: HostStatus::Unknown,
+            enabled: cfg.enabled,
+            suspect: false,
+            probe: None,
+            probed_at: None,
+            used_at_probe: 0,
+            failures: 0,
+            last_error: None,
+            used: 0,
+            running: 0,
+            mux: Vec::new(),
+            mux_locks: Vec::new(),
+            ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
+            probing: false,
+            mode: None,
+            detect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            idle: Vec::new(),
+            warming: 0,
+            cfg,
+        }
+    }
+
     fn slots(&self) -> Option<u32> {
         self.cfg.slots.or(self.probe.as_ref().map(|p| p.cores))
     }
@@ -147,6 +231,8 @@ impl HostRt {
             tags: self.tags.clone(),
             last_error: self.last_error.clone(),
             last_probe_secs_ago: self.probed_at.map(|t| t.elapsed().as_secs()),
+            idle_workers: self.idle.len() as u32,
+            session_mode: self.mode.map(|m| m.as_str().to_string()),
         }
     }
 }
@@ -158,6 +244,11 @@ struct Inner {
     queue: VecDeque<String>,
     stops: HashMap<String, watch::Sender<Option<Stop>>>,
     dirty: bool,
+    /// Log sizes of jobs this daemon has written to, so waiting readers
+    /// don't have to stat files.
+    log_len: HashMap<String, u64>,
+    /// When queue timeouts were last checked (unix ms).
+    expiry_checked: u64,
 }
 
 pub struct Daemon {
@@ -166,13 +257,35 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     wake: Notify,
     seq: AtomicU64,
+    /// Bumped whenever a job's state or log changes; long-polls wait on it.
+    events: watch::Sender<u64>,
 }
 
+#[derive(Default)]
 struct Outcome {
     exit: Option<i32>,
     stop: Option<Stop>,
     transport_code: Option<i32>,
     stderr: String,
+    /// The worker confirmed it took the job.
+    started: bool,
+}
+
+/// One read of a job's log.
+pub struct LogRead {
+    pub data: Vec<u8>,
+    pub next: u64,
+    /// The job is finished and this read reached the end of its log.
+    pub done: bool,
+    pub state: JobState,
+    pub host: Option<String>,
+}
+
+enum Detect {
+    Stream(Launch, Session),
+    Oneshot,
+    /// The host can't be reached at all, so nothing was learned.
+    Unreachable(Outcome),
 }
 
 impl Daemon {
@@ -191,29 +304,7 @@ impl Daemon {
                 std::fs::Permissions::from_mode(0o700),
             );
         }
-        let hosts = cfg
-            .hosts
-            .iter()
-            .map(|h| HostRt {
-                cfg: h.clone(),
-                tags: h.all_tags(),
-                status: HostStatus::Unknown,
-                enabled: h.enabled,
-                suspect: false,
-                probe: None,
-                probed_at: None,
-                used_at_probe: 0,
-                failures: 0,
-                last_error: None,
-                used: 0,
-                running: 0,
-                mux: Vec::new(),
-                mux_locks: Vec::new(),
-                ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
-                ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
-                probing: false,
-            })
-            .collect();
+        let hosts = cfg.hosts.iter().cloned().map(HostRt::new).collect();
         let mut inner = Inner {
             hosts,
             jobs: HashMap::new(),
@@ -221,6 +312,8 @@ impl Daemon {
             queue: VecDeque::new(),
             stops: HashMap::new(),
             dirty: false,
+            log_len: HashMap::new(),
+            expiry_checked: 0,
         };
         load_jobs(&state_dir, &mut inner);
         Ok(Arc::new(Daemon {
@@ -229,6 +322,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             wake: Notify::new(),
             seq: AtomicU64::new(0),
+            events: watch::channel(0).0,
         }))
     }
 
@@ -262,58 +356,75 @@ impl Daemon {
     // ---------- API ----------
 
     pub fn submit(&self, spec: JobSpec) -> Result<Job, ApiErr> {
-        validate_spec(&spec)?;
-        let mut inner = self.lock();
-        let demand = Demand {
-            cpus: spec.cpus(),
-            requires: &spec.requires,
-            avoid: &[],
-        };
-        // Hosts not probed yet might still fit, so assume they could.
-        let views: Vec<HostView> = inner
-            .hosts
-            .iter()
-            .map(|h| {
-                let mut v = h.view();
-                if h.slots().is_none() {
-                    v.slots = u32::MAX / 2;
-                }
-                v
-            })
-            .collect();
-        if !scheduler::placeable(&views, &demand) {
-            return Err(ApiErr::new(
-                422,
-                "no_eligible_host",
-                format!(
-                    "no configured host has tags {:?} and at least {} slot(s); see `lb hosts` for hosts and tags",
-                    spec.requires,
-                    spec.cpus()
-                ),
-            ));
+        Ok(self.submit_many(vec![spec])?.remove(0))
+    }
+
+    /// Queue several jobs, or none of them if one is invalid.
+    pub fn submit_many(&self, specs: Vec<JobSpec>) -> Result<Vec<Job>, ApiErr> {
+        if specs.is_empty() {
+            return Err(ApiErr::bad("no jobs given"));
         }
-        let id = self.new_id(&inner);
-        let job = Job {
-            id: id.clone(),
-            spec,
-            state: JobState::Queued,
-            host: None,
-            attempts: 0,
-            hosts_tried: Vec::new(),
-            exit_code: None,
-            error: None,
-            error_kind: None,
-            submitted_at: now_ms(),
-            started_at: None,
-            finished_at: None,
-        };
-        inner.jobs.insert(id.clone(), job.clone());
-        inner.order.push(id.clone());
-        inner.queue.push_back(id);
+        let mut inner = self.lock();
+        {
+            // Hosts not probed yet might still fit, so assume they could.
+            let views: Vec<HostView> = inner
+                .hosts
+                .iter()
+                .map(|h| {
+                    let mut v = h.view();
+                    if h.slots().is_none() {
+                        v.slots = u32::MAX / 2;
+                    }
+                    v
+                })
+                .collect();
+            for spec in &specs {
+                validate_spec(spec)?;
+                let demand = Demand {
+                    cpus: spec.cpus(),
+                    requires: &spec.requires,
+                    avoid: &[],
+                };
+                if !scheduler::placeable(&views, &demand) {
+                    return Err(ApiErr::new(
+                        422,
+                        "no_eligible_host",
+                        format!(
+                            "no configured host has tags {:?} and at least {} slot(s); see `lb hosts` for hosts and tags",
+                            spec.requires,
+                            spec.cpus()
+                        ),
+                    ));
+                }
+            }
+        }
+        let now = now_ms();
+        let mut jobs = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let id = self.new_id(&inner);
+            let job = Job {
+                id: id.clone(),
+                spec,
+                state: JobState::Queued,
+                host: None,
+                attempts: 0,
+                hosts_tried: Vec::new(),
+                exit_code: None,
+                error: None,
+                error_kind: None,
+                submitted_at: now,
+                started_at: None,
+                finished_at: None,
+            };
+            inner.jobs.insert(id.clone(), job.clone());
+            inner.order.push(id.clone());
+            inner.queue.push_back(id);
+            jobs.push(job);
+        }
         inner.dirty = true;
         drop(inner);
         self.wake.notify_one();
-        Ok(job)
+        Ok(jobs)
     }
 
     fn new_id(&self, inner: &Inner) -> String {
@@ -355,13 +466,14 @@ impl Daemon {
         match job.state {
             JobState::Queued => {
                 inner.queue.retain(|q| q != id);
+                self.note_locked(&mut inner, id, "[lb] cancelled while queued\n");
                 let j = inner.jobs.get_mut(id).expect("present");
                 j.state = JobState::Cancelled;
                 j.finished_at = Some(now_ms());
                 let j = j.clone();
                 inner.dirty = true;
                 drop(inner);
-                self.note(id, "[lb] cancelled while queued\n");
+                self.bump();
                 Ok(j)
             }
             JobState::Running => {
@@ -378,7 +490,7 @@ impl Daemon {
         self.lock().hosts.iter().map(|h| h.info()).collect()
     }
 
-    pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<HostInfo, ApiErr> {
+    pub fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> Result<HostInfo, ApiErr> {
         let mut inner = self.lock();
         let h = inner
             .hosts
@@ -386,28 +498,77 @@ impl Daemon {
             .find(|h| h.cfg.name == name)
             .ok_or_else(|| ApiErr::not_found(&format!("host {name}")))?;
         h.enabled = enabled;
+        if !enabled {
+            h.idle.clear();
+        }
         let info = h.info();
+        let hi = inner.hosts.iter().position(|h| h.cfg.name == name);
         drop(inner);
+        if let (true, Some(hi)) = (enabled, hi) {
+            self.refill(hi);
+        }
         self.wake.notify_one();
         Ok(info)
     }
 
-    /// Up to `max` log bytes from `offset`, the next offset, and whether the
-    /// job is finished and all of its log has been read.
-    pub fn read_log(&self, id: &str, offset: u64) -> Result<(Vec<u8>, u64, bool), ApiErr> {
-        let finished = self.job(id)?.state.is_done();
+    /// Up to `MAX_LOG_CHUNK` log bytes from `offset`.
+    pub fn read_log(&self, id: &str, offset: u64) -> Result<LogRead, ApiErr> {
+        let (state, host, known) = {
+            let inner = self.lock();
+            let j = inner
+                .jobs
+                .get(id)
+                .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))?;
+            (j.state, j.host.clone(), inner.log_len.get(id).copied())
+        };
         let path = self.log_path(id);
-        let mut buf = Vec::new();
-        let mut len = 0;
-        if let Ok(mut f) = std::fs::File::open(&path) {
-            len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if offset < len {
-                let _ = f.seek(SeekFrom::Start(offset));
-                let _ = f.take(MAX_LOG_CHUNK as u64).read_to_end(&mut buf);
+        let len = known.unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+        let mut data = Vec::new();
+        if offset < len
+            && let Ok(mut f) = std::fs::File::open(&path)
+        {
+            let _ = f.seek(SeekFrom::Start(offset));
+            let _ = f.take(MAX_LOG_CHUNK as u64).read_to_end(&mut data);
+        }
+        let next = offset + data.len() as u64;
+        Ok(LogRead {
+            data,
+            next,
+            done: state.is_done() && next >= len,
+            state,
+            host,
+        })
+    }
+
+    /// Which of these (job, offset) pairs have something new: more log, or
+    /// a finished job. Cheap, so many waiting readers can ask after every change.
+    pub fn changed(&self, items: &[(&str, u64)]) -> Result<Vec<usize>, ApiErr> {
+        let inner = self.lock();
+        let mut out = Vec::new();
+        for (i, (id, offset)) in items.iter().enumerate() {
+            let j = inner
+                .jobs
+                .get(*id)
+                .ok_or_else(|| ApiErr::not_found(&format!("job {id}")))?;
+            let len = inner.log_len.get(*id).copied().unwrap_or_else(|| {
+                std::fs::metadata(self.log_path(id))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            });
+            if len > *offset || j.state.is_done() {
+                out.push(i);
             }
         }
-        let next = offset + buf.len() as u64;
-        Ok((buf, next, finished && next >= len))
+        Ok(out)
+    }
+
+    /// A receiver that changes whenever any job's state or log does.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.events.subscribe()
+    }
+
+    fn bump(&self) {
+        self.events.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     // ---------- probing ----------
@@ -456,6 +617,8 @@ impl Daemon {
             Ok(p) => {
                 if h.status != HostStatus::Online {
                     info!(host = %cfg.name, cores = p.cores, "host online");
+                    // It may have come back different: check its shell again.
+                    h.mode = None;
                 }
                 h.status = HostStatus::Online;
                 h.failures = 0;
@@ -467,6 +630,8 @@ impl Daemon {
             }
             Err(e) => {
                 h.failures += 1;
+                // Idle workers there may be dead too; new ones start when it answers.
+                h.idle.clear();
                 h.last_error = Some(format!("probe failed: {e:#}"));
                 if h.status == HostStatus::Unknown
                     || (h.status == HostStatus::Online && h.failures >= offline_after)
@@ -477,6 +642,7 @@ impl Daemon {
             }
         }
         drop(inner);
+        self.refill(idx);
         self.wake.notify_one();
     }
 
@@ -493,80 +659,134 @@ impl Daemon {
     }
 
     fn dispatch_once(self: &Arc<Self>) {
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if inner.queue.is_empty() {
+            return;
+        }
         let now = now_ms();
-        let queued: Vec<String> = inner.queue.iter().cloned().collect();
-        let mut expired = Vec::new();
-        for id in queued {
-            let Some(job) = inner.jobs.get(&id) else {
+        // Queue timeouts only need a look about once a second.
+        let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000;
+        if check_expiry {
+            inner.expiry_checked = now;
+        }
+        let has_room = |hosts: &[HostRt]| {
+            hosts.iter().any(|h| {
+                let v = h.view();
+                v.schedulable && v.free() > 0
+            })
+        };
+        let mut room = has_room(&inner.hosts);
+        let mut changed = false;
+        let mut waiting = VecDeque::with_capacity(inner.queue.len());
+        while let Some(id) = inner.queue.pop_front() {
+            if !room && !check_expiry {
+                // Every host is full: the rest of the queue waits too.
+                waiting.push_back(id);
+                waiting.append(&mut inner.queue);
+                break;
+            }
+            let Some(job) = inner.jobs.get_mut(&id) else {
                 continue;
             };
-            let spec = job.spec.clone();
-            let avoid = job.hosts_tried.clone();
-            let demand = Demand {
-                cpus: spec.cpus(),
-                requires: &spec.requires,
-                avoid: &avoid,
+            let picked = if room {
+                let views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
+                scheduler::pick(
+                    &views,
+                    &Demand {
+                        cpus: job.spec.cpus(),
+                        requires: &job.spec.requires,
+                        avoid: &job.hosts_tried,
+                    },
+                )
+            } else {
+                None
             };
-            let views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
-            let Some(hi) = scheduler::pick(&views, &demand) else {
-                if let Some(t) = spec.queue_timeout_secs
+            let Some(hi) = picked else {
+                if check_expiry
+                    && let Some(t) = job.spec.queue_timeout_secs
                     && now.saturating_sub(job.submitted_at) > t * 1000
                 {
-                    expired.push(id);
+                    job.state = JobState::Error;
+                    job.error_kind = Some("no_eligible_host".into());
+                    job.error = Some("no eligible host had room before the queue timeout".into());
+                    job.finished_at = Some(now);
+                    changed = true;
+                } else {
+                    waiting.push_back(id);
                 }
                 continue;
             };
-            drop(views);
-            inner.queue.retain(|q| q != &id);
             let host = &mut inner.hosts[hi];
-            host.used += spec.cpus();
+            host.used += job.spec.cpus();
             host.running += 1;
-            let mux = host.acquire_mux();
-            let host_name = host.cfg.name.clone();
+            let worker = host.idle.pop();
             let (tx, rx) = watch::channel(None);
             inner.stops.insert(id.clone(), tx);
-            let job = inner.jobs.get_mut(&id).expect("present");
             job.state = JobState::Running;
-            job.host = Some(host_name.clone());
+            job.host = Some(host.cfg.name.clone());
             job.attempts += 1;
-            job.hosts_tried.push(host_name);
+            job.hosts_tried.push(host.cfg.name.clone());
             if job.started_at.is_none() {
                 job.started_at = Some(now);
             }
-            inner.dirty = true;
+            changed = true;
+            room = has_room(&inner.hosts);
             let d = self.clone();
-            tokio::spawn(async move { d.run_attempt(id, hi, mux, rx).await });
+            tokio::spawn(async move { d.run_attempt(id, hi, worker, rx).await });
         }
-        for id in expired {
-            inner.queue.retain(|q| q != &id);
-            if let Some(j) = inner.jobs.get_mut(&id) {
-                j.state = JobState::Error;
-                j.error_kind = Some("no_eligible_host".into());
-                j.error = Some("no eligible host had room before the queue timeout".into());
-                j.finished_at = Some(now);
-                inner.dirty = true;
-            }
+        inner.queue = waiting;
+        if changed {
+            inner.dirty = true;
+            drop(guard);
+            self.bump();
         }
     }
 
     // ---------- running ----------
 
-    fn note(&self, id: &str, text: &str) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+    /// Append to a job's log. Callers hold the lock, so a reader never sees a
+    /// finished job before the last line about it.
+    fn note_locked(&self, inner: &mut Inner, id: &str, text: &str) {
+        let path = self.log_path(id);
+        let ok = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.log_path(id))
-        {
-            let _ = f.write_all(text.as_bytes());
+            .open(&path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .is_ok();
+        if ok {
+            Self::grow(inner, &path, id, text.len());
         }
+    }
+
+    fn note(&self, id: &str, text: &str) {
+        self.note_locked(&mut self.lock(), id, text);
+        self.bump();
+    }
+
+    fn grow(inner: &mut Inner, path: &Path, id: &str, n: usize) {
+        match inner.log_len.get_mut(id) {
+            Some(len) => *len += n as u64,
+            None => {
+                // First write since this daemon started: the file may be older.
+                let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(n as u64);
+                inner.log_len.insert(id.to_string(), len);
+            }
+        }
+    }
+
+    /// A worker wrote `n` bytes to the job's log.
+    fn log_grew(&self, id: &str, n: usize) {
+        Self::grow(&mut self.lock(), &self.log_path(id), id, n);
+        self.bump();
     }
 
     async fn run_attempt(
         self: Arc<Self>,
         id: String,
         hi: usize,
-        mux: usize,
+        mut worker: Option<IdleWorker>,
         stop_rx: watch::Receiver<Option<Stop>>,
     ) {
         let (host, job) = {
@@ -583,11 +803,8 @@ impl Daemon {
             );
         }
         let env: Vec<(String, String)> = job.spec.env.clone().into_iter().collect();
-        let script = script::job_script(&JobScript {
+        let line = script::job_line(&JobLine {
             job_id: &id,
-            host: &host.name,
-            os: Some(host.os),
-            base_dir: &host.base_dir(),
             command: &job.spec.command,
             env: &env,
             shard: job.spec.shard.unwrap_or(0),
@@ -595,76 +812,377 @@ impl Daemon {
             repo: job.spec.repo.as_deref(),
             rev: job.spec.rev.as_deref(),
         });
-        if let Err(e) = self.warm(hi, Mux::Job(mux)).await {
-            // The job's own connection attempt will fail and be retried.
-            tracing::debug!(host = %host.name, "ssh master: {e:#}");
-        }
-        let outcome = self
-            .execute(&id, hi, &host, mux, &script, stop_rx, job.spec.timeout_secs)
-            .await;
-        self.finish_attempt(&id, hi, mux, outcome);
+        let outcome = loop {
+            let log = match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_path(&id))
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    break Outcome {
+                        stderr: format!("cannot open log: {e}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            let (reply, result) = oneshot::channel();
+            let mut a = Assignment {
+                job_id: id.clone(),
+                line: line.clone(),
+                log,
+                stop_rx: stop_rx.clone(),
+                timeout_secs: job.spec.timeout_secs,
+                reply,
+            };
+            let reused = worker.is_some();
+            if let Some(w) = worker.take() {
+                match w.tx.try_send(a) {
+                    Ok(()) => {}
+                    // It closed just now: use a new one.
+                    Err(e) => {
+                        a = e.into_inner();
+                        self.spawn_worker(hi, Some(a));
+                    }
+                }
+            } else {
+                self.spawn_worker(hi, Some(a));
+            }
+            let o = result.await.unwrap_or_default();
+            if reused && o.exit.is_none() && !o.started && o.stop.is_none() {
+                // The idle worker was already dead (its connection dropped
+                // while it waited). Make sure nothing of the job runs there,
+                // then try once more on a new worker.
+                debug!(host = %host.name, job = %id, "idle worker was gone; retrying");
+                let cancel = script::cancel_script(host.os, &host.base_dir(), &id, false);
+                let _ = self.ctl_script(hi, &cancel, Duration::from_secs(30)).await;
+                continue;
+            }
+            break o;
+        };
+        self.finish_attempt(&id, hi, outcome);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute(
-        self: &Arc<Self>,
-        id: &str,
-        hi: usize,
-        host: &HostConfig,
-        mux: usize,
-        script: &str,
-        mut stop_rx: watch::Receiver<Option<Stop>>,
-        timeout_secs: Option<u64>,
-    ) -> Outcome {
-        let fail = |msg: String| Outcome {
-            exit: None,
-            stop: None,
-            transport_code: None,
-            stderr: msg,
-        };
-        let log = match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.log_path(id))
-        {
-            Ok(f) => f,
-            Err(e) => return fail(format!("cannot open log: {e}")),
-        };
-        let mut child = match transport::command(host, &self.mux_dir(), Mux::Job(mux)).spawn() {
-            Ok(c) => c,
-            Err(e) => return fail(format!("cannot start transport: {e}")),
-        };
-        let mut stdin = child.stdin.take().expect("piped");
-        let script = script.to_string();
-        tokio::spawn(async move {
-            let _ = stdin.write_all(script.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
-        let stdout = child.stdout.take().expect("piped");
-        let reader = tokio::spawn(pump_output(stdout, log));
-        let mut stderr = child.stderr.take().expect("piped");
-        let err_reader = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
-            String::from_utf8_lossy(&buf).into_owned()
-        });
+    /// Start a worker on a host: for one job (`first`), or warm with none.
+    fn spawn_worker(self: &Arc<Self>, hi: usize, first: Option<Assignment>) {
+        let mux = self.lock().hosts[hi].acquire_mux();
+        let d = self.clone();
+        tokio::spawn(async move { d.worker_main(hi, mux, first).await });
+    }
 
+    /// Bring a host's idle workers up to its `warm_sessions`.
+    fn refill(self: &Arc<Self>, hi: usize) {
+        let mut inner = self.lock();
+        let h = &mut inner.hosts[hi];
+        if !h.schedulable() || h.mode == Some(Mode::Oneshot) {
+            return;
+        }
+        // Until the first worker has shown what the shell can do, start one.
+        let want = match h.mode {
+            Some(_) => h.cfg.warm_sessions,
+            None => h.cfg.warm_sessions.min(1),
+        };
+        let mut start = Vec::new();
+        while (h.idle.len() as u32) + h.warming < want {
+            h.warming += 1;
+            start.push(h.acquire_mux());
+        }
+        drop(inner);
+        for mux in start {
+            let d = self.clone();
+            tokio::spawn(async move { d.worker_main(hi, mux, None).await });
+        }
+    }
+
+    /// Take a worker off its host's idle list. False if it isn't there:
+    /// a job claimed it, or the host dropped its idle workers.
+    fn unlist(&self, hi: usize, wid: u64) -> bool {
+        let mut inner = self.lock();
+        let idle = &mut inner.hosts[hi].idle;
+        let before = idle.len();
+        idle.retain(|w| w.id != wid);
+        idle.len() != before
+    }
+
+    async fn worker_main(self: Arc<Self>, hi: usize, mux: usize, first: Option<Assignment>) {
+        let wid = self.seq.fetch_add(1, Ordering::Relaxed);
+        // A warm worker counts as "warming" until it is idle for the first time.
+        let mut warming = first.is_none();
+        self.worker_life(hi, wid, mux, first, &mut warming).await;
+        let mut inner = self.lock();
+        let h = &mut inner.hosts[hi];
+        h.idle.retain(|w| w.id != wid);
+        h.release_mux(mux);
+        if warming {
+            h.warming = h.warming.saturating_sub(1);
+        }
+    }
+
+    async fn worker_life(
+        self: &Arc<Self>,
+        hi: usize,
+        wid: u64,
+        mux: usize,
+        mut next: Option<Assignment>,
+        warming: &mut bool,
+    ) {
+        let (cfg, detect_lock) = {
+            let inner = self.lock();
+            let h = &inner.hosts[hi];
+            (h.cfg.clone(), h.detect_lock.clone())
+        };
+        if let Err(e) = self.warm(hi, Mux::Job(mux)).await {
+            // The session's own connection attempt will fail and be reported.
+            debug!(host = %cfg.name, "ssh master: {e:#}");
+        }
+        let prelude = script::worker_script(&WorkerScript {
+            host: &cfg.name,
+            os: cfg.os,
+            base_dir: &cfg.base_dir(),
+            wid: &format!("w{:x}-{wid}", now_ms()),
+        });
+        let spawn = |launch: Launch| {
+            Session::spawn(transport::command(
+                &cfg,
+                &self.mux_dir(),
+                Mux::Job(mux),
+                launch,
+            ))
+        };
+
+        // Find out (once per host) how its shell takes job lines.
+        let mut sess: Option<Session> = None;
+        let mut ready = false;
+        let mode = {
+            let _one = detect_lock.lock().await;
+            let known = self.lock().hosts[hi].mode;
+            match known {
+                Some(m) => m,
+                None => {
+                    let found = match self.detect(&cfg, mux, &prelude).await {
+                        Detect::Stream(launch, s) => {
+                            sess = Some(s);
+                            ready = true;
+                            Mode::Stream(launch)
+                        }
+                        Detect::Oneshot => Mode::Oneshot,
+                        Detect::Unreachable(o) => {
+                            if let Some(a) = next.take() {
+                                let _ = a.reply.send(o);
+                            }
+                            return;
+                        }
+                    };
+                    info!(host = %cfg.name, mode = found.as_str(), "session mode");
+                    self.lock().hosts[hi].mode = Some(found);
+                    found
+                }
+            }
+        };
+
+        let launch = match mode {
+            Mode::Stream(launch) => launch,
+            Mode::Oneshot => {
+                // Script and job in one write, then EOF, as the shell needs.
+                let Some(a) = next.take() else { return };
+                let Ok(mut s) = spawn(Launch::Plain) else {
+                    return;
+                };
+                let text = format!("{prelude}{}", a.line);
+                let sent = s.send(&text).await.is_ok();
+                s.close_stdin();
+                self.run_job(hi, &mut s, a, sent).await;
+                let _ =
+                    tokio::time::timeout(WORKER_EXIT, async { while s.next().await != Ev::Eof {} })
+                        .await;
+                return;
+            }
+        };
+        let mut sess = match sess {
+            Some(s) => s,
+            None => {
+                let Ok(mut s) = spawn(launch) else { return };
+                if s.send(&prelude).await.is_err() && next.is_none() {
+                    return;
+                }
+                s
+            }
+        };
+        if next.is_none() && !ready && sess.wait_marker(WORKER_READY).await != Some(Marker::Ready) {
+            return;
+        }
+
+        // Jobs left dirs behind that an idle worker should delete.
+        let mut dirty = false;
+        'life: loop {
+            if let Some(a) = next.take() {
+                let sent = sess.send(&a.line).await.is_ok();
+                if !self.run_job(hi, &mut sess, a, sent).await {
+                    break;
+                }
+                dirty = true;
+                if sess.wait_marker(READY_AFTER_JOB).await != Some(Marker::Ready) {
+                    break;
+                }
+            }
+            let (tx, mut rx) = mpsc::channel::<Assignment>(1);
+            {
+                let mut inner = self.lock();
+                let h = &mut inner.hosts[hi];
+                if *warming {
+                    *warming = false;
+                    h.warming = h.warming.saturating_sub(1);
+                }
+                if !h.schedulable() {
+                    break;
+                }
+                h.idle.push(IdleWorker { id: wid, tx });
+            }
+            let mut idle_until = Instant::now() + IDLE_TTL;
+            loop {
+                tokio::select! {
+                    a = rx.recv() => match a {
+                        Some(a) => { next = Some(a); break; }
+                        None => break 'life,
+                    },
+                    ev = sess.next() => if ev == Ev::Eof { break 'life },
+                    _ = tokio::time::sleep(GC_AFTER_IDLE), if dirty => {
+                        if !self.unlist(hi, wid) {
+                            // Claimed in the meantime: the job comes first.
+                            match rx.recv().await {
+                                Some(a) => { next = Some(a); break; }
+                                None => break 'life,
+                            }
+                        }
+                        if sess.send(&script::gc_line()).await.is_err()
+                            || sess.wait_marker(READY_AFTER_JOB).await != Some(Marker::Ready)
+                        {
+                            break 'life;
+                        }
+                        dirty = false;
+                        break; // and go back on the idle list
+                    }
+                    _ = tokio::time::sleep_until(idle_until.into()) => {
+                        let surplus = {
+                            let inner = self.lock();
+                            let h = &inner.hosts[hi];
+                            h.idle.len() as u32 > h.cfg.warm_sessions || !h.schedulable()
+                        };
+                        if !surplus {
+                            idle_until = Instant::now() + IDLE_TTL;
+                        } else if self.unlist(hi, wid) {
+                            break 'life;
+                        } else {
+                            match rx.recv().await {
+                                Some(a) => { next = Some(a); break; }
+                                None => break 'life,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Let the worker delete its dirs and exit by itself.
+        sess.close_stdin();
+        let _ = tokio::time::timeout(WORKER_EXIT, async { while sess.next().await != Ev::Eof {} })
+            .await;
+    }
+
+    /// Try the ways of starting a streaming worker in turn. A worker passes
+    /// if it reports ready and then answers a line sent a moment later.
+    async fn detect(&self, cfg: &HostConfig, mux: usize, prelude: &str) -> Detect {
+        let mut ways = vec![Launch::Plain];
+        if cfg.os == crate::config::Os::Windows
+            && !cfg.is_local()
+            && transport::pump_command(&cfg.shell()).is_some()
+        {
+            ways.push(Launch::Pump);
+        }
+        for launch in ways {
+            let cmd = transport::command(cfg, &self.mux_dir(), Mux::Job(mux), launch);
+            let mut s = match Session::spawn(cmd) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Detect::Unreachable(Outcome {
+                        stderr: format!("cannot start transport: {e}"),
+                        ..Default::default()
+                    });
+                }
+            };
+            let nonce = format!("{:x}", now_ms());
+            let passed = s.send(prelude).await.is_ok()
+                && s.wait_marker(WORKER_READY).await == Some(Marker::Ready)
+                && {
+                    tokio::time::sleep(PING_SETTLE).await;
+                    s.send(&script::ping_line(&nonce)).await.is_ok()
+                }
+                && s.wait_marker(WORKER_PONG).await == Some(Marker::Pong(nonce));
+            if passed {
+                return Detect::Stream(launch, s);
+            }
+            // ssh exits with 255 when the connection itself failed.
+            let code = s.exit_code().await;
+            if code == Some(255) {
+                return Detect::Unreachable(Outcome {
+                    transport_code: code,
+                    stderr: s.stderr(),
+                    ..Default::default()
+                });
+            }
+            debug!(host = %cfg.name, ?launch, ?code, "worker check failed");
+        }
+        Detect::Oneshot
+    }
+
+    /// Run one job on a worker that has been sent its line (`sent`), copy
+    /// its output to the log and report the outcome. True if the worker can
+    /// take another job afterwards.
+    async fn run_job(
+        self: &Arc<Self>,
+        hi: usize,
+        sess: &mut Session,
+        a: Assignment,
+        sent: bool,
+    ) -> bool {
+        let Assignment {
+            job_id: id,
+            mut log,
+            mut stop_rx,
+            timeout_secs,
+            reply,
+            ..
+        } = a;
         let far = Instant::now() + Duration::from_secs(10 * 365 * 86400);
         let timeout_at = timeout_secs.map(|s| Instant::now() + Duration::from_secs(s));
+        let mut exit: Option<i32> = None;
+        let mut started = false;
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
         let mut watching = true;
-        let status = loop {
+        while sent {
             tokio::select! {
-                st = child.wait() => break st.ok(),
+                ev = sess.next() => match ev {
+                    Ev::Out(bytes) => {
+                        if log.write_all(&bytes).is_ok() {
+                            self.log_grew(&id, bytes.len());
+                        }
+                    }
+                    Ev::Marker(Marker::Start) => started = true,
+                    Ev::Marker(Marker::Exit(code)) => {
+                        exit = Some(code);
+                        break;
+                    }
+                    Ev::Marker(Marker::BadLine) | Ev::Eof => break,
+                    Ev::Marker(_) => {}
+                },
                 ch = stop_rx.changed(), if watching && stop.is_none() => {
                     match ch {
                         Ok(()) => {
                             let s = *stop_rx.borrow();
                             if let Some(s) = s {
                                 stop = Some(s);
-                                self.note(id, "[lb] cancel requested\n");
-                                self.remote_cancel(hi, id, true);
+                                self.note(&id, "[lb] cancel requested\n");
+                                self.remote_cancel(hi, &id, true);
                                 kill_at = Some(Instant::now() + KILL_GRACE);
                             }
                         }
@@ -673,31 +1191,30 @@ impl Daemon {
                 }
                 _ = tokio::time::sleep_until(timeout_at.unwrap_or(far).into()), if timeout_at.is_some() && stop.is_none() => {
                     stop = Some(Stop::Timeout);
-                    self.note(id, &format!("[lb] timed out after {}s\n", timeout_secs.unwrap_or(0)));
-                    self.remote_cancel(hi, id, true);
+                    self.note(&id, &format!("[lb] timed out after {}s\n", timeout_secs.unwrap_or(0)));
+                    self.remote_cancel(hi, &id, true);
                     kill_at = Some(Instant::now() + KILL_GRACE);
                 }
                 _ = tokio::time::sleep_until(kill_at.unwrap_or(far).into()), if kill_at.is_some() => {
-                    let _ = child.start_kill();
+                    sess.kill();
                     kill_at = None;
                 }
             }
+        }
+        let _ = log.flush();
+        let (transport_code, stderr) = match exit {
+            Some(_) => (None, String::new()),
+            None => (sess.exit_code().await, sess.stderr()),
         };
-        let exit = match tokio::time::timeout(Duration::from_secs(5), reader).await {
-            Ok(Ok(code)) => code,
-            _ => None,
-        };
-        let stderr = tokio::time::timeout(Duration::from_secs(2), err_reader)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        Outcome {
+        let reusable = exit.is_some() && stop.is_none();
+        let _ = reply.send(Outcome {
             exit,
             stop,
-            transport_code: status.and_then(|s| s.code()),
+            transport_code,
             stderr,
-        }
+            started,
+        });
+        reusable
     }
 
     /// Bring up the ssh control master for a pool, one connection at a time.
@@ -739,7 +1256,7 @@ impl Daemon {
     fn remote_cancel(self: &Arc<Self>, hi: usize, id: &str, keep_flag: bool) {
         let host = self.lock().hosts[hi].cfg.clone();
         let script = script::cancel_script(host.os, &host.base_dir(), id, keep_flag);
-        let log = self.log_path(id);
+        let id = id.to_string();
         let d = self.clone();
         tokio::spawn(async move {
             let res = d.ctl_script(hi, &script, Duration::from_secs(30)).await;
@@ -747,19 +1264,16 @@ impl Daemon {
                 Ok(o) => format!("[lb] {} on {}\n", o.stdout.trim(), host.name),
                 Err(e) => format!("[lb] cancel on {} failed: {e:#}\n", host.name),
             };
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(log) {
-                let _ = f.write_all(line.as_bytes());
-            }
+            d.note(&id, &line);
         });
     }
 
-    fn finish_attempt(self: &Arc<Self>, id: &str, hi: usize, mux: usize, o: Outcome) {
+    fn finish_attempt(self: &Arc<Self>, id: &str, hi: usize, o: Outcome) {
         let now = now_ms();
-        let mut notes = String::new();
         let mut reprobe = false;
         {
-            let mut inner = self.lock();
-            let inner = &mut *inner;
+            let mut guard = self.lock();
+            let inner = &mut *guard;
             inner.stops.remove(id);
             let retries_default = self.cfg.max_retries;
             let Some(job) = inner.jobs.get_mut(id) else {
@@ -768,13 +1282,14 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
-            host.release_mux(mux);
             job.exit_code = o.exit;
-            match (o.stop, o.exit) {
-                (Some(Stop::Cancel), _) => job.state = JobState::Cancelled,
-                (Some(Stop::Timeout), _) => job.state = JobState::TimedOut,
-                (None, Some(0)) => job.state = JobState::Succeeded,
-                (None, Some(_)) => job.state = JobState::Failed,
+            let mut notes = String::new();
+            let mut requeue = false;
+            let state = match (o.stop, o.exit) {
+                (Some(Stop::Cancel), _) => JobState::Cancelled,
+                (Some(Stop::Timeout), _) => JobState::TimedOut,
+                (None, Some(0)) => JobState::Succeeded,
+                (None, Some(_)) => JobState::Failed,
                 (None, None) => {
                     let why = match last_line(o.stderr.trim()) {
                         "" => format!("exit {}", fmt_code(o.transport_code)),
@@ -783,28 +1298,36 @@ impl Daemon {
                     let msg = format!("lost connection to {} ({why})", host.cfg.name);
                     notes += &format!("[lb] {msg}\n");
                     host.suspect = true;
+                    host.idle.clear();
                     host.last_error = Some(msg.clone());
                     reprobe = true;
                     let retries = job.spec.retries.unwrap_or(retries_default);
                     if job.attempts <= retries {
                         notes += "[lb] requeued on another host\n";
-                        job.state = JobState::Queued;
-                        inner.queue.push_front(id.to_string());
+                        requeue = true;
+                        JobState::Queued
                     } else {
-                        job.state = JobState::Error;
                         job.error_kind = Some("transport".into());
                         job.error = Some(msg);
+                        JobState::Error
                     }
                 }
+            };
+            // The log gets its last lines before the job shows as finished.
+            if !notes.is_empty() {
+                self.note_locked(inner, id, &notes);
             }
-            if job.state.is_done() {
+            let job = inner.jobs.get_mut(id).expect("present");
+            job.state = state;
+            if state.is_done() {
                 job.finished_at = Some(now);
+            }
+            if requeue {
+                inner.queue.push_front(id.to_string());
             }
             inner.dirty = true;
         }
-        if !notes.is_empty() {
-            self.note(id, &notes);
-        }
+        self.bump();
         if o.exit.is_none() {
             // No exit marker: the job may still be running there, or a cancel
             // flag may be waiting for a job that never arrived. Clean up both.
@@ -836,6 +1359,7 @@ impl Daemon {
             if finished.len() > KEEP_FINISHED {
                 for id in &finished[..finished.len() - KEEP_FINISHED] {
                     inner.jobs.remove(id);
+                    inner.log_len.remove(id);
                     dropped.push(id.clone());
                 }
                 let jobs = &inner.jobs;
@@ -898,54 +1422,6 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner) {
         inner.order.push(job.id.clone());
         inner.jobs.insert(job.id.clone(), job);
     }
-}
-
-/// Copy job output to the log, stripping markers. Returns the exit code from
-/// the `LB-EXIT` marker, if the job got that far.
-async fn pump_output(mut out: tokio::process::ChildStdout, mut log: std::fs::File) -> Option<i32> {
-    let mut exit = None;
-    let mut pending: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 16 * 1024];
-    let handle = |line: &[u8], log: &mut std::fs::File, exit: &mut Option<i32>| {
-        let (text, marker) = script::split_marker(line);
-        if !text.is_empty() {
-            let _ = log.write_all(text);
-        }
-        if let Some(Marker::Exit(c)) = marker {
-            *exit = Some(c);
-        }
-    };
-    loop {
-        let n = match out.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        pending.extend_from_slice(&chunk[..n]);
-        while let Some(nl) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=nl).collect();
-            handle(&line, &mut log, &mut exit);
-        }
-        // Stream partial lines right away, but hold back a possible marker.
-        match pending.iter().position(|b| *b == script::MARK) {
-            None => {
-                let _ = log.write_all(&pending);
-                pending.clear();
-            }
-            Some(p) => {
-                let _ = log.write_all(&pending[..p]);
-                pending.drain(..p);
-                if pending.len() > 4096 {
-                    let _ = log.write_all(&pending);
-                    pending.clear();
-                }
-            }
-        }
-    }
-    if !pending.is_empty() {
-        handle(&pending, &mut log, &mut exit);
-    }
-    let _ = log.flush();
-    exit
 }
 
 fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
@@ -1021,45 +1497,11 @@ mod tests {
     #[test]
     fn mux_pools_cap_sessions() {
         let cfg: HostConfig = toml::from_str("name='h'").unwrap();
-        let mut h = HostRt {
-            tags: cfg.all_tags(),
-            cfg,
-            status: HostStatus::Online,
-            enabled: true,
-            suspect: false,
-            probe: None,
-            probed_at: None,
-            used_at_probe: 0,
-            failures: 0,
-            last_error: None,
-            used: 0,
-            running: 0,
-            mux: Vec::new(),
-            mux_locks: Vec::new(),
-            ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
-            ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
-            probing: false,
-        };
+        let mut h = HostRt::new(cfg);
         let slots: Vec<usize> = (0..20).map(|_| h.acquire_mux()).collect();
         assert_eq!(slots.iter().filter(|s| **s == 0).count(), 8);
         assert_eq!(slots.iter().filter(|s| **s == 2).count(), 4);
         h.release_mux(0);
         assert_eq!(h.acquire_mux(), 0);
-    }
-
-    #[tokio::test]
-    async fn pump_strips_markers_and_keeps_partial_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let log = std::fs::File::create(&path).unwrap();
-        let mut child = tokio::process::Command::new("printf")
-            .arg("\\036LB-START\\nhello\\nno newline\\036LB-EXIT 4\\n")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = child.stdout.take().unwrap();
-        let code = pump_output(out, log).await;
-        assert_eq!(code, Some(4));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\nno newline");
     }
 }

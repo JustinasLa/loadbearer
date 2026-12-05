@@ -53,6 +53,10 @@ pub struct HostConfig {
     /// Remote working root. Defaults to `~/.loadbearer`.
     #[serde(default)]
     pub base_dir: Option<String>,
+    /// Idle worker shells kept open so a job starts without a new ssh
+    /// session. 0 opens one only when a job needs it.
+    #[serde(default = "default_warm_sessions")]
+    pub warm_sessions: u32,
 }
 
 impl HostConfig {
@@ -114,6 +118,10 @@ pub struct Config {
 fn yes() -> bool {
     true
 }
+fn default_warm_sessions() -> u32 {
+    2
+}
+
 fn default_os() -> Os {
     Os::Linux
 }
