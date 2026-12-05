@@ -1773,7 +1773,7 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
     Ok(())
 }
 
-pub fn is_env_name(k: &str) -> bool {
+fn is_env_name(k: &str) -> bool {
     !k.is_empty()
         && !k.starts_with(|c: char| c.is_ascii_digit())
         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
