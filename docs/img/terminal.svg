@@ -7,7 +7,6 @@
 <rect x="10" y="8" width="150" height="28" rx="7" fill="#1c2128"/>
 <g transform="translate(20,13) scale(0.7083333333333334)" fill="none" stroke="#dbe1e7" stroke-width="1.70" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/></g>
 <text x="44" y="27" class="s" font-size="13" font-weight="600" fill="#f1f3f5">Terminal</text>
-<text x="1022" y="27" class="s" font-size="12.5" fill="#9aa3ab" text-anchor="end">real output · contabo, pc, laptop, colab</text>
 <text x="22" y="76" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb hosts</tspan></text>
 <text x="22" y="97" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE</tspan></text>
 <text x="22" y="118" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">contabo  <tspan fill="#00bc7d">online</tspan>  linux    8      8(-1)  0     7     0.2   20.4G     -</tspan></text>

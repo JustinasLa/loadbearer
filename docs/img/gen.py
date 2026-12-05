@@ -114,18 +114,18 @@ class Anim:
         return self.add(prop, [(0, outside), (t0, outside), (t0 + .2, inside), (t1, inside), (t1 + .2, outside), (CYCLE, outside)])
 
 
-def gpu_bar(x, y, label, fill_anim="", busy_anim=None):
+def gpu_bar(x, y, label, fill_anim="", text_anim="", busy_anim=None):
     """A GPU as one wide cell, labelled; lights up green while a job holds it."""
-    s = f'<rect {fill_anim} x="{x}" y="{y}" width="172" height="14" rx="3" fill="{IDLE}"/>'
-    s += f'<text x="{x + 7}" y="{y + 10.5}" class="s" font-size="10" font-weight="600" fill="{MUTED}">GPU · {esc(label)}</text>'
+    s = f'<rect {fill_anim} x="{x}" y="{y}" width="172" height="20" rx="4" fill="{IDLE}"/>'
+    s += f'<text {text_anim} x="{x + 8}" y="{y + 14.5}" class="s" font-size="12.5" font-weight="600" fill="{MUTED}">GPU · {esc(label)}</text>'
     if busy_anim:
-        s += f'<text {busy_anim} opacity="0" x="{x + 165}" y="{y + 10.5}" class="s" font-size="10" font-weight="700" fill="#04261b" text-anchor="end">training</text>'
+        s += f'<text {busy_anim} opacity="0" x="{x + 164}" y="{y + 14.5}" class="s" font-size="12.5" font-weight="700" fill="#04261b" text-anchor="end">training</text>'
     return s
 
 
 def hero():
-    W, H = 1200, 540
-    top, bottom = 58, 480  # canvas band between header and footer
+    W, H = 1200, 558
+    top, bottom = 58, 498  # canvas band between header and footer
     a = Anim()
     body = []
     body.append(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="14" fill="{PANEL}" stroke="{PANEL_EDGE}"/>')
@@ -139,7 +139,7 @@ def hero():
     for x, label in [(50, "You"), (370, "Scheduler"), (750, "Machines")]:
         body.append(f'<text x="{x}" y="{top + 34}" class="s" font-size="13" fill="{MUTED}">{label}</text>')
 
-    mid = top + 226
+    mid = top + 235
     # you
     ux, uw, uh = 40, 210, 52
     body.append(f'<rect x="{ux}" y="{mid - uh / 2}" width="{uw}" height="{uh}" rx="26" fill="{NODE}" stroke="{NODE_EDGE_HI}"/>')
@@ -154,13 +154,13 @@ def hero():
     body.append(f'<text x="{sx + sw / 2}" y="{mid + 52}" class="s" font-size="12.5" fill="{MUTED}" text-anchor="middle">sends work where there\'s room</text>')
 
     # machines: name, icon, kind, cores, jobs, busy elsewhere, kept free, cores taken over from pc
-    mx, mw, mh = 740, 440, 80
+    mx, mw, mh = 740, 440, 86
     machines = [
         ("contabo", "server", "Linux server · no GPU", 8, 4, 0, 1, 3),
         ("pc", "monitor", "Windows PC · 1 GPU", 16, 10, 0, 0, 0),
         ("laptop", "laptop", "Windows laptop · 1 GPU", 22, 10, 3, 0, 7),
     ]
-    ys = [top + 48 + i * 92 for i in range(4)]
+    ys = [top + 48 + i * 96 for i in range(4)]
 
     # stagger job starts across machines in proportion, like the real run
     def interleave(counts, t0, step):
@@ -196,25 +196,25 @@ def hero():
             labels.append(f'<g {a.window(T_MOVE, T_BACK)} opacity="0">{pill_label(lx, cy, f"{jobs + extra} jobs")}</g>')
 
         n = [f'<rect x="{mx}" y="{y}" width="{mw}" height="{mh}" rx="12" fill="{NODE}" stroke="{NODE_EDGE}"/>']
-        n.append(tile(mx + 16, y + 14, ic))
-        dot = f'<circle cx="{mx + 46}" cy="{y + 44}" r="4.5" fill="{GREEN}" stroke="{NODE}" stroke-width="2"'
+        n.append(tile(mx + 16, y + 17, ic))
+        dot = f'<circle cx="{mx + 46}" cy="{y + 47}" r="4.5" fill="{GREEN}" stroke="{NODE}" stroke-width="2"'
         n.append(dot + (f' {off(ORANGE, GREEN, "fill")}/>' if name == "pc" else "/>"))
-        n.append(f'<text x="{mx + 62}" y="{y + 28}" class="s" font-size="15" font-weight="700" fill="{TEXT}">{name}</text>')
-        n.append(f'<text x="{mx + 62}" y="{y + 46}" class="s" font-size="12" fill="{MUTED}">{kind}</text>')
+        n.append(f'<text x="{mx + 62}" y="{y + 30}" class="s" font-size="16" font-weight="700" fill="{TEXT}">{name}</text>')
+        n.append(f'<text x="{mx + 62}" y="{y + 50}" class="s" font-size="13" fill="{MUTED}">{kind}</text>')
         note = f"{cores} cores" + (" · 1 kept free" if res else f" · {ext} busy elsewhere" if ext else "")
         if name == "pc":
-            n.append(f'<text {off(0)} x="{mx + 62}" y="{y + 65}" class="s" font-size="12" fill="{DIM}">{note}</text>')
-            n.append(f'<text {off(1)} opacity="0" x="{mx + 62}" y="{y + 65}" class="s" font-size="12" font-weight="600" fill="{ORANGE}">offline · jobs moved</text>')
+            n.append(f'<text {off(0)} x="{mx + 62}" y="{y + 71}" class="s" font-size="13" fill="{DIM}">{note}</text>')
+            n.append(f'<text {off(1)} opacity="0" x="{mx + 62}" y="{y + 71}" class="s" font-size="13" font-weight="600" fill="{ORANGE}">offline · jobs moved</text>')
         else:
-            n.append(f'<text x="{mx + 62}" y="{y + 65}" class="s" font-size="12" fill="{DIM}">{note}</text>')
+            n.append(f'<text x="{mx + 62}" y="{y + 71}" class="s" font-size="13" fill="{DIM}">{note}</text>')
         cols, cell, gap = 11, 12, 4
         gx = mx + mw - 18 - (cols * (cell + gap) - gap)
         rows = (cores + cols - 1) // cols
         gpu = {"pc": "RTX 2070 SUPER", "laptop": "RTX 4050 Laptop"}.get(name)
-        block = rows * (cell + gap) - gap + (20 if gpu else 0)
+        block = rows * (cell + gap) - gap + (26 if gpu else 0)
         gy = y + (mh - block) / 2
         if gpu:
-            n.append(gpu_bar(gx, gy + block - 14, gpu))
+            n.append(gpu_bar(gx, gy + block - 20, gpu))
         first = iter(starts[i])
         later = iter(enumerate(moved[i]))
         for c in range(cores):
@@ -246,15 +246,15 @@ def hero():
     labels.append(f'<g {a.window(T_GPU, T_GPU_END, 0, 1)}>{pill_label(mx - 62, cy, "opt-in", active=False, dashed=False)}</g>')
     labels.append(f'<g {gpu_on} opacity="0">{pill_label(mx - 62, cy, "1 GPU job")}</g>')
     n = [f'<rect x="{mx}" y="{y}" width="{mw}" height="{mh}" rx="12" fill="{NODE}" stroke="{NODE_EDGE}"/>']
-    n.append(tile(mx + 16, y + 14, "cloud", GREEN))
-    n.append(f'<text x="{mx + 62}" y="{y + 28}" class="s" font-size="15" font-weight="700" fill="{TEXT}">colab</text>')
-    n.append(f'<text x="{mx + 62}" y="{y + 46}" class="s" font-size="12" fill="{MUTED}">Google Colab · paid GPU</text>')
-    n.append(f'<text x="{mx + 62}" y="{y + 65}" class="s" font-size="12" fill="{DIM}">only takes --requires colab jobs</text>')
+    n.append(tile(mx + 16, y + 17, "cloud", GREEN))
+    n.append(f'<text x="{mx + 62}" y="{y + 30}" class="s" font-size="16" font-weight="700" fill="{TEXT}">colab</text>')
+    n.append(f'<text x="{mx + 62}" y="{y + 50}" class="s" font-size="13" fill="{MUTED}">Google Colab · paid GPU</text>')
+    n.append(f'<text x="{mx + 62}" y="{y + 71}" class="s" font-size="13" fill="{DIM}">only --requires colab jobs</text>')
     gx = mx + mw - 18 - 172
-    gy = y + (mh - 32) / 2
+    gy = y + (mh - 38) / 2
     n.append(f'<rect {a.job(T_GPU, T_GPU_END)} x="{gx}" y="{gy}" width="12" height="12" rx="3" fill="{IDLE}"/>'
              f'<rect x="{gx + 16}" y="{gy}" width="12" height="12" rx="3" fill="{IDLE}"/>')
-    n.append(gpu_bar(gx, gy + 18, "Tesla T4", a.job(T_GPU, T_GPU_END), a.window(T_GPU, T_GPU_END)))
+    n.append(gpu_bar(gx, gy + 18, "A100", a.job(T_GPU, T_GPU_END), a.window(T_GPU, T_GPU_END, "#04261b", MUTED, "fill"), a.window(T_GPU, T_GPU_END)))
     nodes.append("".join(n))
 
     body += edges + labels + nodes
@@ -263,15 +263,15 @@ def hero():
     body.append(f'<line x1="1" y1="{bottom}" x2="{W - 1}" y2="{bottom}" stroke="{RULE}"/>')
     fy = bottom + 34
     body.append(f'<line x1="18" y1="{fy - 4}" x2="36" y2="{fy - 4}" stroke="{GREEN}" stroke-width="2"/>'
-                f'<text x="42" y="{fy}" class="s" font-size="12" fill="{MUTED}">Jobs sent</text>'
+                f'<text x="42" y="{fy}" class="s" font-size="13" fill="{MUTED}">Jobs sent</text>'
                 f'<line x1="122" y1="{fy - 4}" x2="140" y2="{fy - 4}" stroke="{LINE}" stroke-width="1.5"/>'
-                f'<text x="146" y="{fy}" class="s" font-size="12" fill="{MUTED}">Opt-in only</text>'
+                f'<text x="146" y="{fy}" class="s" font-size="13" fill="{MUTED}">Opt-in only</text>'
                 f'<line x1="240" y1="{fy - 4}" x2="258" y2="{fy - 4}" stroke="{LINE}" stroke-width="1.5" stroke-dasharray="4 3"/>'
-                f'<text x="264" y="{fy}" class="s" font-size="12" fill="{MUTED}">Offline</text>')
+                f'<text x="264" y="{fy}" class="s" font-size="13" fill="{MUTED}">Offline</text>')
     x = 345
     for fill, label, wdt in [(GREEN, "Your jobs", 100), (ORANGE, "Busy with other work", 170), ("url(#hatch)", "Kept free", 100)]:
         body.append(f'<rect x="{x}" y="{fy - 10}" width="11" height="11" rx="3" fill="{fill}"/>'
-                    f'<text x="{x + 17}" y="{fy}" class="s" font-size="12" fill="{MUTED}">{label}</text>')
+                    f'<text x="{x + 17}" y="{fy}" class="s" font-size="13" fill="{MUTED}">{label}</text>')
         x += wdt
 
     out = head(W, H, "24 jobs split across contabo, pc and laptop while a training job runs on a Colab GPU; pc goes offline and its jobs move to contabo and laptop")
@@ -400,7 +400,6 @@ def terminal():
     out.append(f'<rect x="10" y="8" width="150" height="28" rx="7" fill="{FIELD}"/>')
     out.append(icon("terminal", 20, 13, 17, BODY))
     out.append(f'<text x="44" y="27" class="s" font-size="13" font-weight="600" fill="{TEXT}">Terminal</text>')
-    out.append(f'<text x="{W - 18}" y="27" class="s" font-size="12.5" fill="{MUTED}" text-anchor="end">real output · contabo, pc, laptop, colab</text>')
     for k, line in enumerate(lines):
         out.append(f'<text x="22" y="{top + k * lh}" class="m" font-size="13" xml:space="preserve">{colorize(line)}</text>')
     out.append("</svg>")
