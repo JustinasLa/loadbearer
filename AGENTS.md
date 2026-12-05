@@ -15,6 +15,7 @@ Layout:
 - `docs/AGENT_GUIDE.md` is compiled into `lb guide`; `agent/skills/loadbearer/SKILL.md` and `agent/instructions-block.md` are compiled into `lb setup-agents`. `.agents/skills/loadbearer/SKILL.md` links to the same skill.
 - `tests/integration.rs` runs the daemon in-process with local fake hosts; `tests/docs.rs` checks the guide covers every subcommand and that its examples parse.
 - `deploy/loadbearer.service` is the systemd user unit.
+- `README.md` is the plain-language product page; technical detail goes in `docs/REFERENCE.md`. The README pictures in `docs/img/` come from `docs/img/gen.py` (`python3 docs/img/gen.py docs/img`).
 
 Test: `cargo test`. Rust is in `~/.cargo` (`source ~/.cargo/env` first).
 
