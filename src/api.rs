@@ -17,6 +17,14 @@ pub struct JobSpec {
     /// CUDA_VISIBLE_DEVICES and LB_GPUS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpus: Option<u32>,
+    /// RAM in MiB the job needs free on its host. Only hosts with that much
+    /// free (minus memory promised to jobs the last probe doesn't show yet)
+    /// take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_mb: Option<u64>,
+    /// With `gpus`: only GPUs with at least this much memory (MiB) in total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_mem_mb: Option<u64>,
     /// Host tags the job needs, e.g. ["windows"] or ["cargo"].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
@@ -69,6 +77,12 @@ impl JobSpec {
     }
     pub fn gpus(&self) -> u32 {
         self.gpus.unwrap_or(0)
+    }
+    pub fn mem_mb(&self) -> u64 {
+        self.mem_mb.unwrap_or(0)
+    }
+    pub fn gpu_mem_mb(&self) -> u64 {
+        self.gpu_mem_mb.unwrap_or(0)
     }
     pub fn priority(&self) -> Priority {
         self.priority.unwrap_or_default()
@@ -246,6 +260,7 @@ pub struct HostInfo {
     /// Slots free for new 1-cpu jobs right now (0 unless schedulable).
     pub free: u32,
     pub busy: Option<f64>,
+    /// Free RAM at the last probe (Linux MemAvailable).
     pub mem_free_mb: Option<u64>,
     /// Free and total space on the filesystem that holds the host's
     /// `base_dir`, as last probed.
@@ -256,6 +271,13 @@ pub struct HostInfo {
     /// Free disk is below `min_free_disk_mb`, so no new jobs go here.
     #[serde(default)]
     pub disk_low: bool,
+    /// Physical RAM; None until probed (or if the probe can't tell).
+    #[serde(default)]
+    pub mem_total_mb: Option<u64>,
+    /// RAM promised to `--mem` jobs that the last probe doesn't show yet.
+    /// A `--mem` job needs `mem_free_mb - mem_reserved_mb` free.
+    #[serde(default)]
+    pub mem_reserved_mb: u64,
     pub load1: Option<f64>,
     pub uname: Option<String>,
     /// Every tag `--requires` matches: config tags, OS, host name, `gpu`,

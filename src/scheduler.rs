@@ -6,7 +6,12 @@
 //! makes N identical jobs split in proportion to capacity.
 //!
 //! GPUs are whole units: a job that asks for N GPUs only goes to a host with
-//! N GPUs that are neither held by our jobs nor busy with other work.
+//! N GPUs that are neither held by our jobs nor busy with other work, and
+//! with `gpu_mem_mb` only GPUs with at least that much memory count.
+//!
+//! Memory: a job with `mem_mb` only goes to a host whose `mem_free_mb` (the
+//! daemon's estimate, see [`HostView::mem_free_mb`]) is at least that. Jobs
+//! without it ignore memory.
 //!
 //! A dedicated host (a Colab runtime, which costs money while it runs) only
 //! takes jobs that name it or one of its own tags in `requires`.
@@ -16,6 +21,9 @@ pub struct HostView<'a> {
     pub name: &'a str,
     /// Online, enabled, not suspect.
     pub schedulable: bool,
+    /// false until the first good probe: memory and GPUs are unknown, so
+    /// [`HostView::could_fit`] assumes they would fit.
+    pub probed: bool,
     pub slots: u32,
     pub reserve: u32,
     /// cpus held by our running jobs.
@@ -24,17 +32,43 @@ pub struct HostView<'a> {
     pub external: u32,
     pub tags: &'a [String],
     /// GPUs jobs may use on this host.
-    pub gpus: u32,
-    /// Of those, the ones free right now.
-    pub gpus_free: u32,
+    pub gpus: Vec<GpuView>,
+    /// Physical RAM; 0 if the probe couldn't tell (then any `mem_mb` could fit).
+    pub mem_total_mb: u64,
+    /// RAM a new job can count on: the probed free memory minus what jobs
+    /// started since then were promised (see [`mem_free_for_jobs`]).
+    pub mem_free_mb: u64,
     /// Dedicated host: a job must require one of these tags.
     pub opt_in: Option<&'a [String]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuView {
+    /// Total memory; 0 if unknown (then any `gpu_mem_mb` could fit).
+    pub mem_mb: u64,
+    /// Neither held by our jobs nor busy with other work.
+    pub free: bool,
+}
+
+impl GpuView {
+    /// Does a GPU with `mem_mb` (0 = unknown) have at least `need_mb`?
+    pub fn fits(mem_mb: u64, need_mb: u64) -> bool {
+        mem_mb == 0 || mem_mb >= need_mb
+    }
+
+    fn has_mem(&self, mb: u64) -> bool {
+        Self::fits(self.mem_mb, mb)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Demand<'a> {
     pub cpus: u32,
     pub gpus: u32,
+    /// RAM the job needs free (0 = don't care).
+    pub mem_mb: u64,
+    /// Smallest total memory each of its GPUs must have (0 = any).
+    pub gpu_mem_mb: u64,
     pub requires: &'a [String],
     /// Hosts this job already failed on; avoided while another host could run it.
     pub avoid: &'a [String],
@@ -51,6 +85,32 @@ impl HostView<'_> {
             .saturating_sub(self.external)
     }
 
+    /// GPUs with at least `mem_mb` of memory.
+    pub fn gpus_with(&self, mem_mb: u64) -> u32 {
+        self.gpus.iter().filter(|g| g.has_mem(mem_mb)).count() as u32
+    }
+
+    /// Free GPUs with at least `mem_mb` of memory.
+    pub fn gpus_free(&self, mem_mb: u64) -> u32 {
+        self.gpus
+            .iter()
+            .filter(|g| g.free && g.has_mem(mem_mb))
+            .count() as u32
+    }
+
+    /// Leave room for jobs that are waiting for this host: `cpus` more in
+    /// use, `mem_mb` less free, and the `gpus` biggest free GPUs taken (so a
+    /// waiting job that needs a big GPU keeps it).
+    pub fn hold_back(&mut self, cpus: u32, gpus: u32, mem_mb: u64) {
+        self.used = self.used.saturating_add(cpus);
+        self.mem_free_mb = self.mem_free_mb.saturating_sub(mem_mb);
+        let mut free: Vec<&mut GpuView> = self.gpus.iter_mut().filter(|g| g.free).collect();
+        free.sort_by_key(|g| std::cmp::Reverse(g.mem_mb));
+        for g in free.into_iter().take(gpus as usize) {
+            g.free = false;
+        }
+    }
+
     pub fn matches(&self, d: &Demand) -> bool {
         d.requires.iter().all(|t| self.tags.contains(t))
             && self
@@ -58,9 +118,29 @@ impl HostView<'_> {
                 .is_none_or(|o| d.requires.iter().any(|t| o.contains(t)))
     }
 
+    fn mem_could_fit(&self, mb: u64) -> bool {
+        !self.probed || self.mem_total_mb == 0 || self.mem_total_mb >= mb
+    }
+
+    fn gpus_could_fit(&self, d: &Demand) -> bool {
+        !self.probed || self.gpus_with(d.gpu_mem_mb) >= d.gpus
+    }
+
     /// Could this host ever run the job (ignoring current load and state)?
     pub fn could_fit(&self, d: &Demand) -> bool {
-        self.matches(d) && self.capacity() >= d.cpus.max(1) && self.gpus >= d.gpus
+        self.matches(d)
+            && self.capacity() >= d.cpus.max(1)
+            && self.mem_could_fit(d.mem_mb)
+            && self.gpus_could_fit(d)
+    }
+
+    /// Does the job fit right now?
+    fn has_room(&self, d: &Demand) -> bool {
+        self.schedulable
+            && self.matches(d)
+            && self.free() >= d.cpus.max(1)
+            && self.mem_free_mb >= d.mem_mb
+            && self.gpus_free(d.gpu_mem_mb) >= d.gpus
     }
 
     fn score(&self, cpus: u32) -> f64 {
@@ -74,9 +154,94 @@ pub fn external_cores(probed_busy: f64, ours: u32) -> u32 {
     (probed_busy - ours as f64).max(0.0).floor() as u32
 }
 
+/// RAM a new job can count on: the probed free memory minus the memory
+/// promised to our jobs that the probe doesn't show yet.
+///
+/// A probe sees the memory of the jobs that were running while it ran, but
+/// a job that just started hasn't allocated much yet, and probes are up to
+/// `probe_interval_secs` old. So the daemon keeps each `--mem` job's amount
+/// as *unsettled* until a probe that began at least a settle time after the
+/// job started has finished, and passes their sum here. After that the probe
+/// is trusted to include the job, so its memory isn't counted twice.
+/// Memory of jobs that finished since the probe is not given back early: the
+/// next probe shows it free again.
+pub fn mem_free_for_jobs(probed_free_mb: u64, unsettled_mb: u64) -> u64 {
+    probed_free_mb.saturating_sub(unsettled_mb)
+}
+
 /// Is there any configured host that could ever run this job?
 pub fn placeable(hosts: &[HostView], d: &Demand) -> bool {
     hosts.iter().any(|h| h.could_fit(d))
+}
+
+/// Why no host could ever run this job, naming the first requirement that
+/// rules out every host and the closest any host comes to it.
+pub fn unplaceable_reason(hosts: &[HostView], d: &Demand) -> String {
+    let cpus = d.cpus.max(1);
+    let mut left: Vec<&HostView> = hosts.iter().filter(|h| h.matches(d)).collect();
+    if left.is_empty() {
+        return format!("no configured host has tags {:?}", d.requires);
+    }
+    let what = if d.requires.is_empty() {
+        "no host".to_string()
+    } else {
+        format!("no host with tags {:?}", d.requires)
+    };
+    let best = |hs: &[&HostView], f: &dyn Fn(&HostView) -> u64| {
+        hs.iter()
+            .max_by_key(|h| f(h))
+            .map(|h| (f(h), h.name.to_string()))
+            .unwrap_or_default()
+    };
+    let before = left.clone();
+    left.retain(|h| h.capacity() >= cpus);
+    if left.is_empty() {
+        let (n, host) = best(&before, &|h| h.capacity() as u64);
+        return format!("{what} has {cpus} slot(s) (the most is {n} on {host})");
+    }
+    let before = left.clone();
+    left.retain(|h| h.mem_could_fit(d.mem_mb));
+    if left.is_empty() {
+        let (mb, host) = best(&before, &|h| h.mem_total_mb);
+        return format!(
+            "{what} has {} of RAM (the most is {} on {host})",
+            fmt_mb(d.mem_mb),
+            fmt_mb(mb)
+        );
+    }
+    let before = left.clone();
+    left.retain(|h| h.gpus_could_fit(d));
+    if left.is_empty() {
+        if d.gpu_mem_mb > 0 {
+            let (mb, host) = best(&before, &|h| {
+                h.gpus.iter().map(|g| g.mem_mb).max().unwrap_or(0)
+            });
+            let biggest = if mb == 0 {
+                "none has a GPU".to_string()
+            } else {
+                format!("the biggest GPU is {} on {host}", fmt_mb(mb))
+            };
+            return format!(
+                "{what} has {} GPU(s) with {} of memory each ({biggest})",
+                d.gpus,
+                fmt_mb(d.gpu_mem_mb)
+            );
+        }
+        let (n, host) = best(&before, &|h| h.gpus.len() as u64);
+        return format!("{what} has {} GPU(s) (the most is {n} on {host})", d.gpus);
+    }
+    "a host could run it".to_string()
+}
+
+/// `512M`, `4G`, `1.5G`.
+pub fn fmt_mb(mb: u64) -> String {
+    if mb < 1024 {
+        format!("{mb}M")
+    } else if mb % 1024 == 0 {
+        format!("{}G", mb / 1024)
+    } else {
+        format!("{:.1}G", mb as f64 / 1024.0)
+    }
 }
 
 /// Pick the host for one job, or None if it has to wait.
@@ -86,9 +251,7 @@ pub fn pick(hosts: &[HostView], d: &Demand) -> Option<usize> {
         hosts
             .iter()
             .enumerate()
-            .filter(|(_, h)| {
-                h.schedulable && h.matches(d) && h.free() >= cpus && h.gpus_free >= d.gpus
-            })
+            .filter(|(_, h)| h.has_room(d))
             .filter(|(_, h)| !avoid.iter().any(|a| a == h.name))
             .min_by(|(_, a), (_, b)| {
                 a.score(cpus)
@@ -120,8 +283,10 @@ mod tests {
         up: bool,
         tags: Vec<String>,
         used: u32,
-        gpus: u32,
-        gpus_free: u32,
+        gpus: Vec<GpuView>,
+        mem_total: u64,
+        mem_free: u64,
+        probed: bool,
         opt_in: Option<Vec<String>>,
     }
 
@@ -134,10 +299,23 @@ mod tests {
             up: true,
             tags: vec!["linux".into()],
             used: 0,
-            gpus: 0,
-            gpus_free: 0,
+            gpus: Vec::new(),
+            mem_total: 0,
+            mem_free: 0,
+            probed: true,
             opt_in: None,
         }
+    }
+
+    /// `n` free GPUs with `mb` of memory each.
+    fn gpus(n: usize, mb: u64) -> Vec<GpuView> {
+        vec![
+            GpuView {
+                mem_mb: mb,
+                free: true
+            };
+            n
+        ]
     }
 
     fn views(hs: &[H]) -> Vec<HostView<'_>> {
@@ -145,13 +323,15 @@ mod tests {
             .map(|x| HostView {
                 name: x.name,
                 schedulable: x.up,
+                probed: x.probed,
                 slots: x.slots,
                 reserve: x.reserve,
                 used: x.used,
                 external: x.external,
                 tags: &x.tags,
-                gpus: x.gpus,
-                gpus_free: x.gpus_free,
+                gpus: x.gpus.clone(),
+                mem_total_mb: x.mem_total,
+                mem_free_mb: x.mem_free,
                 opt_in: x.opt_in.as_deref(),
             })
             .collect()
@@ -163,7 +343,11 @@ mod tests {
         for _ in 0..n {
             let i = pick(&views(hs), d).expect("a host has room");
             hs[i].used += d.cpus.max(1);
-            hs[i].gpus_free -= d.gpus;
+            hs[i].mem_free -= d.mem_mb;
+            let fits = |g: &&mut GpuView| g.free && GpuView::fits(g.mem_mb, d.gpu_mem_mb);
+            for g in hs[i].gpus.iter_mut().filter(fits).take(d.gpus as usize) {
+                g.free = false;
+            }
             counts[i] += 1;
         }
         counts
@@ -273,10 +457,8 @@ mod tests {
     #[test]
     fn gpu_jobs_take_whole_free_gpus() {
         let mut hs = vec![h("cpu-only", 32), h("pc", 16), h("colab", 2)];
-        hs[1].gpus = 1;
-        hs[1].gpus_free = 1;
-        hs[2].gpus = 1;
-        hs[2].gpus_free = 1;
+        hs[1].gpus = gpus(1, 8192);
+        hs[2].gpus = gpus(1, 15360);
         let d = Demand {
             cpus: 1,
             gpus: 1,
@@ -301,8 +483,7 @@ mod tests {
         let mut hs = vec![h("pc", 1), h("colab", 8)];
         hs[1].tags = vec!["linux".into(), "colab".into(), "gpu".into()];
         hs[1].opt_in = Some(vec!["colab".into()]);
-        hs[1].gpus = 1;
-        hs[1].gpus_free = 1;
+        hs[1].gpus = gpus(1, 15360);
         // Plain jobs fill pc and then wait rather than spend Colab credits.
         assert_eq!(place(&mut hs, 1, &one()), vec![1, 0]);
         assert!(pick(&views(&hs), &one()).is_none());
@@ -332,6 +513,217 @@ mod tests {
             !placeable(&views(&hs), &d),
             "gpu is not one of its own tags"
         );
+    }
+
+    fn mem(mb: u64) -> Demand<'static> {
+        Demand {
+            cpus: 1,
+            mem_mb: mb,
+            ..Default::default()
+        }
+    }
+
+    const G: u64 = 1024;
+
+    #[test]
+    fn memory_limits_how_many_jobs_a_host_takes() {
+        // pc: 8 free slots but 5.5G free; eight 2G jobs must not all go there.
+        let mut hs = vec![h("pc", 8)];
+        hs[0].mem_total = 16 * G;
+        hs[0].mem_free = 5 * G + G / 2;
+        assert_eq!(place(&mut hs, 2, &mem(2 * G)), vec![2]);
+        assert!(pick(&views(&hs), &mem(2 * G)).is_none(), "1.5G left: wait");
+        assert!(
+            placeable(&views(&hs), &mem(2 * G)),
+            "it fits once memory frees"
+        );
+        // Jobs that don't ask for memory still use the free slots.
+        assert_eq!(place(&mut hs, 6, &one()), vec![6]);
+        // A smaller job still fits in what is left.
+        assert_eq!(pick(&views(&hs), &mem(G)), None, "no slots left");
+        hs[0].used = 0;
+        assert_eq!(pick(&views(&hs), &mem(G)), Some(0));
+    }
+
+    #[test]
+    fn memory_jobs_go_where_the_memory_is() {
+        let mut hs = vec![h("pc", 16), h("laptop", 22)];
+        hs[0].mem_total = 16 * G;
+        hs[0].mem_free = 5 * G + G / 2;
+        hs[1].mem_total = 32 * G;
+        hs[1].mem_free = 17 * G;
+        // Eight 2G jobs: pc can only hold two, the rest go to the laptop.
+        assert_eq!(place(&mut hs, 8, &mem(2 * G)), vec![2, 6]);
+        assert!(
+            pick(&views(&hs), &mem(2 * G)).is_some(),
+            "laptop has 5G left"
+        );
+    }
+
+    #[test]
+    fn job_bigger_than_any_host_is_unplaceable() {
+        let mut hs = vec![h("pc", 16), h("contabo", 8)];
+        hs[0].mem_total = 16 * G;
+        hs[1].mem_total = 24 * G;
+        let d = mem(64 * G);
+        assert!(!placeable(&views(&hs), &d));
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &d),
+            "no host has 64G of RAM (the most is 24G on contabo)"
+        );
+        // A host whose total is unknown, or that hasn't been probed, might fit.
+        hs[0].mem_total = 0;
+        assert!(placeable(&views(&hs), &d));
+        hs[0].mem_total = 16 * G;
+        hs[0].probed = false;
+        assert!(placeable(&views(&hs), &d));
+    }
+
+    #[test]
+    fn gpu_mem_picks_only_big_enough_gpus() {
+        let mut hs = vec![h("pc", 16), h("laptop", 22), h("big", 4)];
+        hs[0].gpus = gpus(1, 8 * G);
+        hs[1].gpus = gpus(1, 6 * G);
+        hs[2].gpus = gpus(1, 15 * G);
+        let d = Demand {
+            cpus: 1,
+            gpus: 1,
+            gpu_mem_mb: 10 * G,
+            ..Default::default()
+        };
+        // Only the 15G GPU qualifies, even though the laptop has more free slots.
+        assert_eq!(place(&mut hs, 1, &d), vec![0, 0, 1]);
+        assert!(pick(&views(&hs), &d).is_none(), "the 15G GPU is held: wait");
+        assert!(placeable(&views(&hs), &d));
+        // Without --gpu-mem the smaller GPUs are fine.
+        let any = Demand {
+            gpu_mem_mb: 0,
+            ..d.clone()
+        };
+        assert!(pick(&views(&hs), &any).is_some());
+        let huge = Demand {
+            gpu_mem_mb: 16 * G,
+            ..d.clone()
+        };
+        assert!(!placeable(&views(&hs), &huge));
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &huge),
+            "no host has 1 GPU(s) with 16G of memory each (the biggest GPU is 15G on big)"
+        );
+    }
+
+    #[test]
+    fn gpu_mem_counts_per_gpu_on_mixed_hosts() {
+        let mut hs = vec![h("mixed", 8)];
+        hs[0].gpus = vec![
+            GpuView {
+                mem_mb: 6 * G,
+                free: true,
+            },
+            GpuView {
+                mem_mb: 16 * G,
+                free: true,
+            },
+        ];
+        let d = |n, gpu_mem_mb| Demand {
+            cpus: 1,
+            gpus: n,
+            gpu_mem_mb,
+            ..Default::default()
+        };
+        assert_eq!(pick(&views(&hs), &d(1, 10 * G)), Some(0));
+        assert_eq!(pick(&views(&hs), &d(2, 6 * G)), Some(0));
+        assert!(!placeable(&views(&hs), &d(2, 10 * G)), "only one 16G GPU");
+        hs[0].gpus[1].free = false;
+        assert!(
+            pick(&views(&hs), &d(1, 10 * G)).is_none(),
+            "6G one is free, too small"
+        );
+        assert_eq!(pick(&views(&hs), &d(1, 0)), Some(0));
+        // A GPU of unknown size (configured but not seen by nvidia-smi) might fit.
+        hs[0].gpus[0].mem_mb = 0;
+        assert_eq!(pick(&views(&hs), &d(1, 10 * G)), Some(0));
+    }
+
+    #[test]
+    fn unplaceable_reasons_name_the_missing_requirement() {
+        let mut hs = vec![h("a", 4), h("b", 8)];
+        hs[1].gpus = gpus(1, 8 * G);
+        let v = views(&hs);
+        let req = vec!["mac".to_string()];
+        let tagged = Demand {
+            requires: &req,
+            ..one()
+        };
+        assert_eq!(
+            unplaceable_reason(&v, &tagged),
+            "no configured host has tags [\"mac\"]"
+        );
+        let cpus = Demand {
+            cpus: 16,
+            ..Default::default()
+        };
+        assert_eq!(
+            unplaceable_reason(&v, &cpus),
+            "no host has 16 slot(s) (the most is 8 on b)"
+        );
+        let lin = vec!["linux".to_string()];
+        let gpus2 = Demand {
+            cpus: 1,
+            gpus: 2,
+            requires: &lin,
+            ..Default::default()
+        };
+        assert_eq!(
+            unplaceable_reason(&v, &gpus2),
+            "no host with tags [\"linux\"] has 2 GPU(s) (the most is 1 on b)"
+        );
+    }
+
+    #[test]
+    fn hold_back_keeps_room_and_the_biggest_gpus() {
+        let mut hs = vec![h("mixed", 8)];
+        hs[0].mem_free = 8 * G;
+        hs[0].gpus = vec![
+            GpuView {
+                mem_mb: 6 * G,
+                free: true,
+            },
+            GpuView {
+                mem_mb: 16 * G,
+                free: true,
+            },
+            GpuView {
+                mem_mb: 8 * G,
+                free: true,
+            },
+        ];
+        let mut v = views(&hs);
+        v[0].hold_back(6, 1, 6 * G);
+        assert_eq!((v[0].used, v[0].mem_free_mb), (6, 2 * G));
+        let free: Vec<u64> = v[0]
+            .gpus
+            .iter()
+            .filter(|g| g.free)
+            .map(|g| g.mem_mb)
+            .collect();
+        assert_eq!(free, vec![6 * G, 8 * G], "the 16G GPU is held back");
+        assert!(
+            pick(&v, &mem(4 * G)).is_none(),
+            "only 2G left after the claim"
+        );
+        assert_eq!(pick(&v, &mem(2 * G)), Some(0));
+        v[0].hold_back(0, 5, 99 * G);
+        assert_eq!((v[0].gpus_free(0), v[0].mem_free_mb), (0, 0));
+    }
+
+    #[test]
+    fn memory_math_and_formatting() {
+        assert_eq!(mem_free_for_jobs(5632, 4096), 1536);
+        assert_eq!(mem_free_for_jobs(1000, 4096), 0);
+        assert_eq!(fmt_mb(512), "512M");
+        assert_eq!(fmt_mb(4096), "4G");
+        assert_eq!(fmt_mb(1536), "1.5G");
     }
 
     #[test]
