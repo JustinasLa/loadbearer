@@ -15,6 +15,9 @@ pub struct ProbeResult {
     /// Cores in use right now (all processes, ours included).
     pub busy: f64,
     pub mem_free_mb: u64,
+    /// Physical RAM; 0 if the probe couldn't tell.
+    #[serde(default)]
+    pub mem_total_mb: u64,
     /// 1-minute load average (Linux only).
     pub load1: Option<f64>,
     pub uname: String,
@@ -65,7 +68,7 @@ const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -sr)"
 read -r l1 _ < /proc/loadavg && echo "load1 $l1"
-while read -r k v _; do [ "$k" = "MemAvailable:" ] && echo "memfree_kb $v"; done < /proc/meminfo
+while read -r k v _; do case $k in MemAvailable:) echo "memfree_kb $v";; MemTotal:) echo "memtotal_kb $v";; esac; done < /proc/meminfo
 read -r _ a b c d e f g h _ < /proc/stat
 t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e))
 sleep 1
@@ -80,7 +83,7 @@ main </dev/null 2>&1
 const WINDOWS_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -s)"
-powershell.exe -NoProfile -NonInteractive -Command '$p = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "loadpct $p"; "memfree_kb " + (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory'
+powershell.exe -NoProfile -NonInteractive -Command '$p = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "loadpct $p"; $os = Get-CimInstance Win32_OperatingSystem; "memfree_kb " + $os.FreePhysicalMemory; "memtotal_kb " + $os.TotalVisibleMemorySize'
 @GPU@@DISK@@TOOLPROBE@echo "lbprobe end"
 }
 main </dev/null 2>&1
@@ -131,6 +134,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut loadpct = None;
     let mut cpustat = None;
     let mut mem_kb = 0u64;
+    let mut total_kb = 0u64;
     let mut uname = String::new();
     let mut gpus = Vec::new();
     let mut disk = None;
@@ -147,6 +151,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
             "load1" => load1 = val.parse::<f64>().ok(),
             "loadpct" => loadpct = val.parse::<f64>().ok(),
             "memfree_kb" => mem_kb = val.parse().unwrap_or(0),
+            "memtotal_kb" => total_kb = val.parse().unwrap_or(0),
             "uname" => uname = val.to_string(),
             "gpu" => gpus.extend(parse_gpu(val)),
             "tool" if is_safe_name(val) && !tools.iter().any(|t| t == val) => {
@@ -193,6 +198,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         cores,
         busy: busy.clamp(0.0, c),
         mem_free_mb: mem_kb / 1024,
+        mem_total_mb: total_kb / 1024,
         load1,
         uname,
         gpus,
@@ -236,22 +242,24 @@ mod tests {
 
     #[test]
     fn parses_linux() {
-        let out = "cores 8\nuname Linux 6.8.0\nload1 2.50\nmemfree_kb 17825792\ncpustat 800 600\nlbprobe end\n";
+        let out = "cores 8\nuname Linux 6.8.0\nload1 2.50\nmemfree_kb 17825792\nmemtotal_kb 24607600\ncpustat 800 600\nlbprobe end\n";
         let p = parse_probe(out).unwrap();
         assert_eq!(p.cores, 8);
         assert!((p.busy - 2.0).abs() < 1e-9, "busy from /proc/stat delta");
         assert_eq!(p.mem_free_mb, 17408);
+        assert_eq!(p.mem_total_mb, 24030);
         assert_eq!(p.load1, Some(2.5));
         assert_eq!(p.uname, "Linux 6.8.0");
     }
 
     #[test]
     fn parses_windows_crlf() {
-        let out = "cores 16\nuname MINGW64_NT-10.0-26320\r\nloadpct 25\r\nmemfree_kb 7361584\r\nlbprobe end\n";
+        let out = "cores 16\nuname MINGW64_NT-10.0-26320\r\nloadpct 25\r\nmemfree_kb 7361584\r\nmemtotal_kb 16695496\r\nlbprobe end\n";
         let p = parse_probe(out).unwrap();
         assert_eq!(p.cores, 16);
         assert!((p.busy - 4.0).abs() < 1e-9);
         assert_eq!(p.mem_free_mb, 7189);
+        assert_eq!(p.mem_total_mb, 16304);
         assert_eq!(p.load1, None);
     }
 
@@ -294,6 +302,9 @@ mod tests {
         // The base dir doesn't exist: its nearest parent (/) is measured.
         let (free, total) = (p.disk_free_mb.unwrap(), p.disk_total_mb.unwrap());
         assert!(total > 0 && free <= total, "{free} {total}");
+        // The real /proc/meminfo: total and free both read.
+        assert!(p.mem_total_mb > 0 && p.mem_free_mb > 0, "{p:?}");
+        assert!(p.mem_free_mb <= p.mem_total_mb);
     }
 
     #[tokio::test]
