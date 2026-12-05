@@ -1291,3 +1291,79 @@ async fn here_works_on_a_shell_that_needs_eof() {
         assert_eq!(out, "new\nchanged\n");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_is_reserved_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = gpu_shell(dir.path());
+    let f = start(dir, &[("box", 4, shell)], "").await;
+    let host = || async {
+        let hs = f.client.hosts().await.unwrap();
+        hs.into_iter().find(|h| h.name == "box").unwrap()
+    };
+    let h = host().await;
+    let total = h.mem_total_mb.expect("the probe reads MemTotal");
+    assert!(h.mem_free_mb.unwrap() <= total, "{h:?}");
+    assert_eq!(h.mem_reserved_mb, 0);
+
+    // More RAM than the machine has, or a bigger GPU than it has: refused
+    // at once with the reason, not queued forever.
+    let mut s = spec("true");
+    s.mem_mb = Some(total * 2);
+    let err = f.client.submit(&s).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Api { code, msg, .. }
+            if code == "no_eligible_host" && msg.contains("of RAM")),
+        "{err}"
+    );
+    let mut s = spec("true");
+    s.gpus = Some(1);
+    s.gpu_mem_mb = Some(16 * 1024);
+    let err = f.client.submit(&s).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Api { code, msg, .. }
+            if code == "no_eligible_host" && msg.contains("the biggest GPU is 8G on box")),
+        "{err}"
+    );
+    s.gpus = None;
+    let err = f.client.submit(&s).await.unwrap_err();
+    assert!(
+        matches!(&err, ClientError::Api { status: 400, .. }),
+        "{err}"
+    );
+    s.gpus = Some(1);
+    s.gpu_mem_mb = Some(8 * 1024);
+    let j = f.client.submit(&s).await.unwrap();
+    assert_eq!(
+        wait_done(&f.client, &j.id, 30).await.state,
+        JobState::Succeeded
+    );
+
+    // A running --mem job's memory stays promised: the probes in the next
+    // few seconds may not show it yet.
+    let mut s = spec("sleep 3");
+    s.mem_mb = Some(64);
+    let a = f.client.submit(&s).await.unwrap();
+    let t = Instant::now();
+    while f.client.job(&a.id).await.unwrap().state != JobState::Running {
+        assert!(t.elapsed() < Duration::from_secs(10), "never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(host().await.mem_reserved_mb, 64);
+
+    // Nearly all of the machine's RAM: it could fit one day, so it queues,
+    // but there isn't that much free, so it never starts.
+    let mut s = spec("true");
+    s.mem_mb = Some(total * 99 / 100);
+    s.queue_timeout_secs = Some(1);
+    let b = f.client.submit(&s).await.unwrap();
+    let b = wait_done(&f.client, &b.id, 30).await;
+    assert_eq!(b.state, JobState::Error);
+    assert_eq!(b.error_kind.as_deref(), Some("no_eligible_host"));
+
+    assert_eq!(
+        wait_done(&f.client, &a.id, 30).await.state,
+        JobState::Succeeded
+    );
+    assert_eq!(host().await.mem_reserved_mb, 0, "given back when it ends");
+}
