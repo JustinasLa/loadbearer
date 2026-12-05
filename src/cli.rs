@@ -125,6 +125,55 @@ pub enum Cmd {
         after_help = "Examples:\n  lb setup-agents\n  lb setup-agents --target claude --target codex\n  lb setup-agents --dry-run --json"
     )]
     SetupAgents(SetupArgs),
+    /// Lend Google Colab runtimes (GPU or CPU) to lb as hosts.
+    #[command(
+        subcommand,
+        after_help = "Examples:\n  lb colab setup\n  lb colab secret\n  lb colab notebook -o loadbearer-colab.ipynb"
+    )]
+    Colab(ColabCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ColabCmd {
+    /// Make keys, allow the tunnel in authorized_keys, add the host to the config, write the notebook.
+    #[command(
+        after_help = "Examples:\n  lb colab setup\n  lb colab setup --name colab2\n  lb colab setup --connect box.example.com:22"
+    )]
+    Setup(ColabSetupArgs),
+    /// Print the LB_COLAB secret to paste into Colab Secrets (holds private keys).
+    #[command(after_help = "Examples:\n  lb colab secret")]
+    Secret,
+    /// Write the Colab notebook that lends a runtime to lb.
+    #[command(
+        after_help = "Examples:\n  lb colab notebook -o loadbearer-colab.ipynb\n  lb colab notebook --name colab2 -o colab2.ipynb"
+    )]
+    Notebook {
+        /// Host name the notebook connects as.
+        #[arg(long, default_value = "colab")]
+        name: String,
+        /// Output file.
+        #[arg(short, long, default_value = "loadbearer-colab.ipynb")]
+        output: PathBuf,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct ColabSetupArgs {
+    /// Host name in lb (also the tag jobs use: --requires NAME).
+    #[arg(long, default_value = "colab")]
+    pub name: String,
+    /// Loopback port the runtime's tunnel lands on [default: next free from 22001].
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// HOST[:PORT] where Colab reaches this machine's sshd [default: its public IPv4, port 22].
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub connect: Option<String>,
+    /// Login on this machine for the tunnel [default: $USER].
+    #[arg(long)]
+    pub user: Option<String>,
+    /// authorized_keys file to allow the tunnel key in.
+    #[arg(long, value_name = "PATH", default_value = "~/.ssh/authorized_keys")]
+    pub authorized_keys: String,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -439,6 +488,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
         }
         Cmd::Doctor => Ok(crate::doctor::run(&ctx).await),
         Cmd::SetupAgents(a) => crate::agents::run(&ctx, a),
+        Cmd::Colab(c) => colab(&ctx, c),
     };
     match res {
         Ok(code) => code,
@@ -449,6 +499,79 @@ pub async fn run_cli(cli: Cli) -> i32 {
                 eprintln!("lb: {}", f.msg);
             }
             f.code
+        }
+    }
+}
+
+fn colab(ctx: &Ctx, c: ColabCmd) -> R<i32> {
+    let fail = |e: anyhow::Error| Fail::new(exit::FAILED, format!("{e:#}"));
+    match c {
+        ColabCmd::Setup(a) => {
+            let r = crate::colab::setup(&crate::colab::SetupOpts {
+                name: a.name.clone(),
+                port: a.port,
+                connect: a.connect,
+                user: a.user,
+                authorized_keys: config::expand_tilde(&a.authorized_keys),
+                config_path: ctx.config_path.clone(),
+            })
+            .map_err(fail)?;
+            if ctx.json {
+                print_json(&serde_json::json!({
+                    "name": a.name, "port": r.port, "dir": r.dir, "notebook": r.notebook,
+                    "connect": format!("{}:{}", r.dial.host, r.dial.ssh_port),
+                    "user": r.dial.user, "added_host": r.added_host,
+                }));
+                return Ok(exit::OK);
+            }
+            println!(
+                "Colab host {} set up: runtimes dial {}@{}:{} and land on 127.0.0.1:{}.",
+                a.name, r.dial.user, r.dial.host, r.dial.ssh_port, r.port
+            );
+            println!(
+                "- keys and files: {}\n- {}: the tunnel key may only open its port and close a stale tunnel",
+                r.dir.display(),
+                a.authorized_keys
+            );
+            if r.added_host {
+                println!(
+                    "- added [[host]] {} to {}",
+                    a.name,
+                    ctx.config_path.display()
+                );
+            }
+            println!(
+                "\nNext:\n  1. systemctl --user restart loadbearer\n  2. Open {} in Colab (File > Upload notebook) and pick a GPU or CPU runtime.\n  3. In Colab Secrets (key icon) add LB_COLAB = the output of `lb colab secret`, with notebook access on.\n  4. Run the cell, then: lb run --requires {} --gpus 1 -- nvidia-smi",
+                r.notebook.display(),
+                a.name
+            );
+            Ok(exit::OK)
+        }
+        ColabCmd::Secret => {
+            let s = crate::colab::secret(&ctx.config_path).map_err(fail)?;
+            if ctx.json {
+                print_json(&serde_json::json!({ "name": "LB_COLAB", "value": s }));
+            } else {
+                println!("{s}");
+            }
+            Ok(exit::OK)
+        }
+        ColabCmd::Notebook { name, output } => {
+            if !config::is_safe_name(&name) {
+                return Err(Fail::new(exit::USAGE, format!("bad host name {name:?}")));
+            }
+            std::fs::write(&output, crate::colab::notebook_json(&name)).map_err(|e| {
+                Fail::new(
+                    exit::FAILED,
+                    format!("cannot write {}: {e}", output.display()),
+                )
+            })?;
+            if ctx.json {
+                print_json(&serde_json::json!({ "notebook": output }));
+            } else {
+                println!("wrote {}", output.display());
+            }
+            Ok(exit::OK)
         }
     }
 }
@@ -675,7 +798,7 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
             let hosts = c.hosts().await?;
             let n: u32 = hosts
                 .iter()
-                .filter(|h| a.job.requires.iter().all(|t| h.tags.contains(t)))
+                .filter(|h| takes(h, &a.job.requires))
                 .map(|h| match gpus {
                     0 => h.free / cpus,
                     g => (h.free / cpus).min(h.gpus_free / g),
@@ -707,13 +830,19 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}")).await
 }
 
+/// Would `host` take a job with these `requires` (tags and dedicated opt-in)?
+fn takes(h: &HostInfo, requires: &[String]) -> bool {
+    requires.iter().all(|t| h.tags.contains(t))
+        && (h.opt_in.is_empty() || requires.iter().any(|t| h.opt_in.contains(t)))
+}
+
 async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
     let c = ctx.client()?;
     let hosts = c.hosts().await?;
     let targets: Vec<&HostInfo> = hosts
         .iter()
         .filter(|h| h.status == HostStatus::Online && h.enabled)
-        .filter(|h| a.job.requires.iter().all(|t| h.tags.contains(t)))
+        .filter(|h| takes(h, &a.job.requires))
         .collect();
     if targets.is_empty() {
         return Err(Fail::new(
@@ -728,7 +857,7 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
         .collect();
     if !ctx.json && !skipped.is_empty() {
         eprintln!(
-            "lb: skipping {} (offline, drained or not matching)",
+            "lb: skipping {} (offline, drained, not matching or dedicated)",
             skipped.join(", ")
         );
     }
@@ -1035,8 +1164,13 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             let s = if h.external == 1 { "" } else { "s" };
             note.push(format!("{} core{s} busy with other work", h.external));
         }
-        if let Some(e) = &h.last_error {
+        if h.colab && h.status != HostStatus::Online {
+            note.push("no Colab runtime connected (run the lb notebook in Colab)".into());
+        } else if let Some(e) = &h.last_error {
             note.push(truncate(e, 70));
+        }
+        if !h.opt_in.is_empty() {
+            note.push(format!("only for --requires {}", h.opt_in.join("|")));
         }
         rows.push(vec![
             h.name.clone(),

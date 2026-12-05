@@ -11,6 +11,7 @@ Layout:
 - `src/script.rs` worker/cancel bash scripts, job lines and markers · `src/worker.rs` one worker session (a shell that stays open) · `src/transport.rs` ssh/local execution and control masters.
 - `src/daemon.rs` probe loop, dispatcher, worker pool, retries, persistence · `src/server.rs` axum API · `src/client.rs` HTTP client.
 - `src/cli.rs` the `lb` CLI · `src/doctor.rs` `lb doctor` · `src/agents.rs` `lb setup-agents` (targets table).
+- `src/colab.rs` `lb colab` (keys, tunnel permission, secret, notebook) · `src/colab_runtime.py` the notebook cell that runs on Colab. `docs/COLAB.md` is the user guide.
 - `docs/AGENT_GUIDE.md` is compiled into `lb guide`; `agent/skills/loadbearer/SKILL.md` and `agent/instructions-block.md` are compiled into `lb setup-agents`. `.agents/skills/loadbearer/SKILL.md` links to the same skill.
 - `tests/integration.rs` runs the daemon in-process with local fake hosts; `tests/docs.rs` checks the guide covers every subcommand and that its examples parse.
 - `deploy/loadbearer.service` is the systemd user unit.

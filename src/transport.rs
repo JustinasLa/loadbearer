@@ -1,7 +1,7 @@
 //! Runs a bash script on a host: `sh -c <shell>` locally, or the system `ssh`
 //! binary for remote hosts so ~/.ssh/config, keys and known_hosts apply.
 
-use crate::config::HostConfig;
+use crate::config::{HostConfig, SshDest};
 use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::process::Stdio;
@@ -76,10 +76,11 @@ pub fn pump_command(shell: &str) -> Option<String> {
     ))
 }
 
-pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
+pub fn ssh_args(to: &SshDest, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<String> {
     let mut args: Vec<String> = vec!["-T".into()];
     args.extend(common_opts(mux_dir, mux, "auto"));
-    args.push(alias.to_string());
+    args.extend(to.opts.iter().cloned());
+    args.push(to.dest.clone());
     args.push(shell.to_string());
     args
 }
@@ -89,11 +90,14 @@ pub fn ssh_args(alias: &str, shell: &str, mux_dir: &Path, mux: Mux) -> Vec<Strin
 /// their own connection and trip sshd's MaxStartups (connection resets).
 /// Call it with a per-pool lock held. A no-op for local hosts.
 pub async fn ensure_master(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Result<()> {
-    let Some(alias) = &host.ssh else {
+    let Some(to) = host.ssh_dest() else {
         return Ok(());
     };
+    let alias = &to.dest;
     let check = Command::new("ssh")
-        .args(["-o", &control_path(mux_dir, mux), "-O", "check", alias])
+        .args(["-o", &control_path(mux_dir, mux)])
+        .args(&to.opts)
+        .args(["-O", "check", alias])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -108,6 +112,7 @@ pub async fn ensure_master(host: &HostConfig, mux_dir: &Path, mux: Mux) -> Resul
     let mut cmd = Command::new("ssh");
     cmd.args(["-f", "-N"])
         .args(common_opts(mux_dir, mux, "yes"))
+        .args(&to.opts)
         .arg(alias)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -138,14 +143,14 @@ pub fn last_line(s: &str) -> &str {
 
 /// A command that reads a bash script on stdin and runs it on `host`.
 pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux, launch: Launch) -> Command {
-    let mut cmd = match &host.ssh {
-        Some(alias) => {
+    let mut cmd = match host.ssh_dest() {
+        Some(to) => {
             let shell = match launch {
                 Launch::Plain => host.shell(),
                 Launch::Pump => pump_command(&host.shell()).unwrap_or_else(|| host.shell()),
             };
             let mut c = Command::new("ssh");
-            c.args(ssh_args(alias, &shell, mux_dir, mux));
+            c.args(ssh_args(&to, &shell, mux_dir, mux));
             c
         }
         None => {
@@ -217,8 +222,12 @@ mod tests {
 
     #[test]
     fn ssh_args_keep_batchmode_and_mux() {
+        let to = SshDest {
+            opts: vec!["-o".into(), "Port=22001".into()],
+            dest: "justpc".into(),
+        };
         let a = ssh_args(
-            "justpc",
+            &to,
             r"C:\PROGRA~1\Git\bin\bash.exe -s",
             Path::new("/s/mux"),
             Mux::Job(1),
@@ -226,6 +235,7 @@ mod tests {
         assert!(a.contains(&"BatchMode=yes".to_string()));
         assert!(a.contains(&"ControlPath=/s/mux/%C-j1".to_string()));
         assert!(!a.iter().any(|x| x.contains("StrictHostKeyChecking")));
+        assert_eq!(a[a.len() - 3], "Port=22001");
         assert_eq!(a[a.len() - 2], "justpc");
         assert_eq!(a[a.len() - 1], r"C:\PROGRA~1\Git\bin\bash.exe -s");
     }

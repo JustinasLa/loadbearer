@@ -4,6 +4,7 @@ pub mod agents;
 pub mod api;
 pub mod cli;
 pub mod client;
+pub mod colab;
 pub mod config;
 pub mod daemon;
 pub mod doctor;

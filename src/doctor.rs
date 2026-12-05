@@ -189,6 +189,18 @@ pub async fn run(ctx: &Ctx) -> i32 {
     if let Some(hs) = &hosts {
         for h in hs {
             let alias = h.ssh.clone();
+            if h.colab && h.status != HostStatus::Online {
+                // A Colab host is only there while its notebook runs.
+                checks.push(check(
+                    &format!("host:{}", h.name),
+                    true,
+                    "no Colab runtime connected (fine until you want one)".to_string(),
+                    Some(
+                        "open the notebook from `lb colab setup` in Colab and run its cell".into(),
+                    ),
+                ));
+                continue;
+            }
             let ok = h.status == HostStatus::Online && h.enabled && !h.suspect;
             let detail = match h.status {
                 HostStatus::Online => format!(
