@@ -385,8 +385,15 @@ mod tests {
         for os in [Os::Linux, Os::Windows] {
             let s = probe_script(os, "~/.loadbearer", &[]);
             assert!(!s.contains("for t in"), "no tool loop without tools");
-            let t = probe_script(os, "~/.loadbearer", &["cargo".into(), "x;rm".into(), "node".into()]);
-            assert!(t.contains("for t in cargo node; do") && !t.contains('@'), "{t}");
+            let t = probe_script(
+                os,
+                "~/.loadbearer",
+                &["cargo".into(), "x;rm".into(), "node".into()],
+            );
+            assert!(
+                t.contains("for t in cargo node; do") && !t.contains('@'),
+                "{t}"
+            );
             assert!(s.contains("nvidia-smi") && !s.contains("@GPU@") && !s.contains("@DISK@"));
             assert!(s.contains("\"$HOME\"/$'.loadbearer'"));
             assert!(s.starts_with("main() {"));

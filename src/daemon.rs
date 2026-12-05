@@ -823,7 +823,11 @@ impl Daemon {
         };
         let timeout = Duration::from_secs(self.cfg.probe_timeout_secs);
         let res = self
-            .ctl_script(idx, &probe::probe_script(cfg.os, &cfg.base_dir(), &self.tools), timeout)
+            .ctl_script(
+                idx,
+                &probe::probe_script(cfg.os, &cfg.base_dir(), &self.tools),
+                timeout,
+            )
             .await
             .and_then(|out| {
                 probe::parse_probe(&out.stdout).map_err(|e| {
