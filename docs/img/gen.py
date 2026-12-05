@@ -300,24 +300,25 @@ def how():
 
 # ---------------------------------------------------------------- terminal (real output)
 TERM = r"""$ lb hosts
-HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  NOTE
-contabo  online  linux    8      8(-1)  0     7     1.0   20.4G
-pc       online  windows  16     16     0     16    1.0   6.2G
-laptop   online  windows  22     22     0     19    3.7   17.2G     3 cores busy with other work
+HOST     STATUS   OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE
+contabo  online   linux    8      8(-1)  0     7     0.9   20.4G     -
+pc       online   windows  16     16     0     15    1.9   4.9G      1/1 RTX 2070 SUPER 8G       1 core busy with other work
+laptop   online   windows  22     22     0     20    2.6   17.7G     1/1 RTX 4050 Laptop GPU 6G  2 cores busy with other work
+colab    offline  linux    -      -      0     0     -     -         -                           no Colab runtime connected …
 
 $ lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'
 lb: 24 shards
-[shard 11@contabo] simulated part 11/24
-[shard 9@pc] simulated part 9/24
-[shard 1@laptop] simulated part 1/24
+[shard 7@contabo] simulated part 7/24
+[shard 11@pc] simulated part 11/24
 [shard 0@laptop] simulated part 0/24
 …
-24/24 succeeded; per host: contabo=4 laptop=10 pc=10
+24/24 succeeded; per host: contabo=4 laptop=14 pc=6
 
-$ lb run -- 'echo hello from $LB_HOST'
-lb: job d1262a16 running on laptop
-hello from laptop
-lb: job d1262a16 on laptop: succeeded (exit 0, 0.0s)"""
+$ lb shard --auto --gpus 1 -- 'nvidia-smi --query-gpu=name --format=csv,noheader'
+lb: 2 shards
+[shard 1@laptop] NVIDIA GeForce RTX 4050 Laptop GPU
+[shard 0@pc] NVIDIA GeForce RTX 2070 SUPER
+2/2 succeeded; per host: laptop=1 pc=1"""
 
 
 def colorize(line):
@@ -326,20 +327,23 @@ def colorize(line):
         return f'<tspan fill="{GREEN}">$</tspan><tspan fill="{TEXT}" font-weight="600">{e[1:]}</tspan>'
     if line.startswith(("HOST", "lb:")):
         return f'<tspan fill="{DIM}">{e}</tspan>'
-    if line.startswith("24/24"):
+    if "succeeded; per host" in line:
         return f'<tspan fill="{GREEN}">{e}</tspan>'
     if line.startswith("[shard"):
         tag, rest = line.split("] ", 1)
         return f'<tspan fill="{BLUE}">{esc(tag)}]</tspan> <tspan fill="{BODY}">{esc(rest)}</tspan>'
     e = e.replace("online", f'<tspan fill="{GREEN}">online</tspan>')
-    e = e.replace("3 cores busy with other work", f'<tspan fill="{ORANGE}">3 cores busy with other work</tspan>')
+    for busy in ("1 core busy with other work", "2 cores busy with other work"):
+        e = e.replace(busy, f'<tspan fill="{ORANGE}">{busy}</tspan>')
+    e = e.replace("offline", f'<tspan fill="{MUTED}">offline</tspan>')
+    e = e.replace("no Colab runtime connected …", f'<tspan fill="{DIM}">no Colab runtime connected …</tspan>')
     return f'<tspan fill="{BODY}">{e}</tspan>'
 
 
 def terminal():
     lines = TERM.split("\n")
     lh, top = 21, 76
-    W, H = 900, top + lh * (len(lines) - 1) + 28
+    W, H = 1040, top + lh * (len(lines) - 1) + 28
     out = head(W, H, "Real output of lb hosts, lb shard and lb run")
     out.append(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="14" fill="{PAGE}" stroke="{PANEL_EDGE}"/>')
     # tab strip
@@ -348,7 +352,7 @@ def terminal():
     out.append(f'<rect x="10" y="8" width="150" height="28" rx="7" fill="{FIELD}"/>')
     out.append(icon("terminal", 20, 13, 17, BODY))
     out.append(f'<text x="44" y="27" class="s" font-size="13" font-weight="600" fill="{TEXT}">Terminal</text>')
-    out.append(f'<text x="{W - 18}" y="27" class="s" font-size="12.5" fill="{MUTED}" text-anchor="end">real output · contabo, pc, laptop</text>')
+    out.append(f'<text x="{W - 18}" y="27" class="s" font-size="12.5" fill="{MUTED}" text-anchor="end">real output · contabo, pc, laptop, colab</text>')
     for k, line in enumerate(lines):
         out.append(f'<text x="22" y="{top + k * lh}" class="m" font-size="13" xml:space="preserve">{colorize(line)}</text>')
     out.append("</svg>")

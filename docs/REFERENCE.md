@@ -1,6 +1,6 @@
 # loadbearer reference
 
-The technical details behind the [README](../README.md): how scheduling and execution work, every config key, the CLI, the HTTP API, security and limits.
+The technical details behind the [README](../README.md): how scheduling and execution work, every config key, the CLI, the HTTP API, security and limits. Colab runtimes have their own guide: [COLAB.md](COLAB.md).
 
 ## Install
 
@@ -14,6 +14,7 @@ lb doctor                                           # checks everything, prints 
 lb hosts                                            # all machines online?
 lb each -- 'uname -a'                               # once on every machine
 lb run -- 'cargo test'                              # one job; exits with its exit code
+lb run --gpus 1 -- 'nvidia-smi'                     # a job with a GPU to itself
 ```
 
 AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` installs a skill and instructions for Claude Code, Codex and Antigravity (see [Agents](#agents)).
@@ -21,8 +22,10 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 ## Internals
 
 - **Daemon** (`lb serve`) runs on an always-on machine. It probes every host every `probe_interval_secs` (10 s) with a timeout: core count, busy cores and free memory (Linux: `nproc`, a 1 s `/proc/stat` sample, `/proc/loadavg`, `MemAvailable`; Windows Git Bash: `nproc` plus PowerShell `Win32_Processor.LoadPercentage` and `Win32_OperatingSystem.FreePhysicalMemory`). A host that fails `offline_after` probes in a row goes offline and comes back on the next good probe.
-- **Scheduler**: a job needs `cpus` slots and must match its `requires` tags (the OS name and the host name always count as tags). A host's capacity is `slots - reserve_cores`; its load is our running cpus plus busy cores that aren't ours (rounded down). Each job goes to the eligible online host with the lowest `(used + external + cpus) / capacity`, so N identical jobs split in proportion to capacity. Jobs that don't fit wait in the queue.
-- **Agentless execution**: the daemon pipes a generated bash script to `ssh <alias> <shell>` (or runs the shell locally) and keeps that shell open as a **worker**. The script is wrapped in `main() { ... }; main` so bash parses it all first; after that the worker reads one line per job from the same stdin, so a job costs a network round trip and one fork instead of a new ssh session and a new shell. Lines are plain ASCII (`$'...'` quoting) and the command runs with `eval` in a subshell, with stdin on `/dev/null`. Each job gets a fresh directory under `~/.loadbearer/work`, deleted afterwards (workers make and delete them in batches). With `--repo/--rev` it updates a mirror in `~/.loadbearer/cache` (guarded by a portable `mkdir` lock with a stale timeout), makes a shared clone and checks out `rev` (then `origin/rev`) detached. Jobs see `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS` and any `--env`.
+- **Scheduler**: a job needs `cpus` slots and must match its `requires` tags (the OS name and the host name always count as tags). A host's capacity is `slots - reserve_cores`; its load is our running cpus plus busy cores that aren't ours (rounded down). Each job goes to the eligible online host with the lowest `(used + external + cpus) / capacity`, so N identical jobs split in proportion to capacity. Jobs that don't fit wait in the queue. A **dedicated** host (Colab hosts by default) only takes jobs that require its name or one of its own tags.
+- **GPUs**: the probe also runs `nvidia-smi` (index, name, memory, utilization). A job with `--gpus N` needs N whole GPUs on one host that are neither held by another lb job nor at 50%+ utilization from other work (a game, another render). It gets them to itself and finds their indices in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with a usable GPU get the tag `gpu`; `gpus = 0` in the config keeps jobs off a host's GPUs.
+- **Colab**: a Google Colab runtime can't take incoming connections, so its notebook opens a reverse ssh tunnel to the daemon's machine and lb reaches it at `root@127.0.0.1:<port>` with a pinned host key. It is online only while the notebook runs. See [COLAB.md](COLAB.md).
+- **Agentless execution**: the daemon pipes a generated bash script to `ssh <alias> <shell>` (or runs the shell locally) and keeps that shell open as a **worker**. The script is wrapped in `main() { ... }; main` so bash parses it all first; after that the worker reads one line per job from the same stdin, so a job costs a network round trip and one fork instead of a new ssh session and a new shell. Lines are plain ASCII (`$'...'` quoting) and the command runs with `eval` in a subshell, with stdin on `/dev/null`. Each job gets a fresh directory under `~/.loadbearer/work`, deleted afterwards (workers make and delete them in batches). With `--repo/--rev` it updates a mirror in `~/.loadbearer/cache` (guarded by a portable `mkdir` lock with a stale timeout), makes a shared clone and checks out `rev` (then `origin/rev`) detached. Jobs see `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, any `--env`, and with `--gpus` also `LB_GPUS` and `CUDA_VISIBLE_DEVICES`.
 - **Workers**: each host keeps `warm_sessions` (2) idle workers open, so the first job doesn't wait for a session either. A burst starts more, one per running job; a worker runs one job at a time, is reused as soon as its job ends, and extra idle ones close after a minute. A worker that died while idle (a laptop that slept) is replaced without counting as a failed attempt. The first worker on a host checks that the shell really can read from a stdin that stays open. Windows hosts whose ssh default shell is PowerShell can't (bash started there reads garbage from an empty stdin), so there PowerShell starts bash and forwards the lines; a shell that can't do either gets one ssh session per job. `lb hosts --json` shows which as `session_mode` (`worker`, `worker-powershell`, `per-job`).
 - **Exit codes and failures**: the command runs as a `set -m` background job (its own process group) with a pidfile; the worker prints `\x1eLB-EXIT <code>` when it ends and then kills whatever the job left running in the background. A job that ends without that marker lost its connection: the host is marked suspect and re-probed, a cleanup kill runs there, and the job is requeued on another host up to `max_retries` times. Output (stdout + stderr) goes to `state_dir/logs/<id>.log` with markers stripped.
 - **Cancel and timeout**: Linux sends `kill -TERM -- -<pgid>`, then `KILL`; Windows runs `taskkill //F //T //PID <winpid>`, which also kills native child processes. A cancel flag stops jobs that haven't started their command yet.
@@ -33,6 +36,8 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 - Coordinator: Linux with `ssh`, systemd (user units) for the service.
 - Linux hosts: `bash`, coreutils, `git` for `--repo`.
 - Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed.
+- GPU hosts: an NVIDIA driver with `nvidia-smi` on the job shell's `PATH`.
+- Colab: a runtime paid for with compute units, and an sshd on the daemon's machine that Colab can reach. See [COLAB.md](COLAB.md).
 
 ## Config
 
@@ -47,6 +52,7 @@ Default path `~/.config/loadbearer/config.toml` (override with `--config` or `LB
 | `offline_after` | 3 | Failed probes before an online host goes offline. |
 | `max_retries` | 2 | Requeues after a lost connection. |
 | `state_dir` | `~/.local/state/loadbearer` | Logs, `jobs.json`, ssh sockets. |
+| `colab_dir` | `colab/` next to the config | Keys and files for Colab hosts. |
 
 Each `[[host]]`:
 
@@ -57,9 +63,12 @@ Each `[[host]]`:
 | `os` | `linux` | `linux` or `windows` (also a tag). |
 | `shell` | `bash -s` / Git Bash | Command that reads a bash script on stdin. |
 | `slots` | probed cores | Job slots. |
+| `gpus` | NVIDIA GPUs found | GPUs jobs may use. 0 keeps jobs off them. |
 | `reserve_cores` | 0 | Slots kept free (e.g. for other services). |
 | `tags` | `[]` | Extra tags for `--requires`. |
 | `enabled` | true | Start drained when false. |
+| `dedicated` | false (true for Colab) | Only take jobs that require this host's name or one of its own tags. |
+| `colab` | none | `{ port = 22001 }`: a Colab runtime whose tunnel lands on that loopback port. Leave `ssh` out. `lb colab setup` adds it. |
 | `respect_external_load` | true | Subtract CPU use that isn't ours. |
 | `base_dir` | `~/.loadbearer` | Work, run and cache dirs on the host. |
 | `warm_sessions` | 2 | Idle worker shells kept open so a job starts without a new ssh session. 0 opens one only when a job needs it. |
@@ -81,7 +90,15 @@ lb shard --auto -- 'python sweep.py --seed $LB_SHARD'     # N = free slots right
 
 # Every machine once; pin to one machine with --requires <host>
 lb each -- 'uname -a'
-lb run --requires pc -- 'nvidia-smi'
+lb run --requires pc -- 'uname -a'
+
+# GPU work: each job gets a whole GPU to itself
+lb run --gpus 1 -- 'blender -b scene.blend -f 1'
+lb shard --auto --gpus 1 -- './render --part $LB_SHARD'   # one shard per free GPU
+
+# A Google Colab runtime (only while its notebook runs; costs compute units)
+lb colab setup; lb colab secret
+lb run --requires colab --gpus 1 -- 'nvidia-smi'
 
 # Inspect
 lb hosts; lb status; lb logs <id> -f; lb cancel <id>; lb drain laptop; lb enable laptop
@@ -109,6 +126,8 @@ API (JSON): `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or 
 - Private repos need git credentials (credential helper or deploy key) on each host.
 - Jobs get no stdin and no local files: use `--repo`, or write results somewhere shared.
 - Load comes from probes up to `probe_interval_secs` old.
+- GPU scheduling needs NVIDIA (`nvidia-smi`). GPUs are whole units: no sharing one GPU between jobs.
+- Colab hosts are online only while their notebook runs, and Colab stops an idle or closed-tab runtime.
 - Jobs that were running when the daemon restarted are marked `error`; queued jobs survive restarts.
 
 ## Development

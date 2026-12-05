@@ -1,30 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 482" width="900" height="482" role="img" aria-label="Real output of lb hosts, lb shard and lb run">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 503" width="1040" height="503" role="img" aria-label="Real output of lb hosts, lb shard and lb run">
 <style>.s{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif} .m{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace}@media (prefers-reduced-motion: reduce){*{animation:none!important}}</style>
 <defs><pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1" fill="#252d37"/></pattern><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#1f262e"/><line x1="0" y1="0" x2="0" y2="5" stroke="#51585e" stroke-width="1.6"/></pattern></defs>
-<rect x=".5" y=".5" width="899" height="481" rx="14" fill="#0d1014" stroke="#232830"/>
-<path d="M1 44 V14 A13 13 0 0 1 14 1 H886 A13 13 0 0 1 899 14 V44 Z" fill="#0e1115"/>
-<line x1="1" y1="44" x2="899" y2="44" stroke="#1a1f26"/>
+<rect x=".5" y=".5" width="1039" height="502" rx="14" fill="#0d1014" stroke="#232830"/>
+<path d="M1 44 V14 A13 13 0 0 1 14 1 H1026 A13 13 0 0 1 1039 14 V44 Z" fill="#0e1115"/>
+<line x1="1" y1="44" x2="1039" y2="44" stroke="#1a1f26"/>
 <rect x="10" y="8" width="150" height="28" rx="7" fill="#1c2128"/>
 <g transform="translate(20,13) scale(0.7083333333333334)" fill="none" stroke="#dbe1e7" stroke-width="1.70" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/></g>
 <text x="44" y="27" class="s" font-size="13" font-weight="600" fill="#f1f3f5">Terminal</text>
-<text x="882" y="27" class="s" font-size="12.5" fill="#9aa3ab" text-anchor="end">real output · contabo, pc, laptop</text>
+<text x="1022" y="27" class="s" font-size="12.5" fill="#9aa3ab" text-anchor="end">real output · contabo, pc, laptop, colab</text>
 <text x="22" y="76" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb hosts</tspan></text>
-<text x="22" y="97" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  NOTE</tspan></text>
-<text x="22" y="118" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">contabo  <tspan fill="#00bc7d">online</tspan>  linux    8      8(-1)  0     7     1.0   20.4G</tspan></text>
-<text x="22" y="139" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">pc       <tspan fill="#00bc7d">online</tspan>  windows  16     16     0     16    1.0   6.2G</tspan></text>
-<text x="22" y="160" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">laptop   <tspan fill="#00bc7d">online</tspan>  windows  22     22     0     19    3.7   17.2G     <tspan fill="#fe9a00">3 cores busy with other work</tspan></tspan></text>
-<text x="22" y="181" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7"></tspan></text>
-<text x="22" y="202" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'</tspan></text>
-<text x="22" y="223" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: 24 shards</tspan></text>
-<text x="22" y="244" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 11@contabo]</tspan> <tspan fill="#dbe1e7">simulated part 11/24</tspan></text>
-<text x="22" y="265" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 9@pc]</tspan> <tspan fill="#dbe1e7">simulated part 9/24</tspan></text>
-<text x="22" y="286" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 1@laptop]</tspan> <tspan fill="#dbe1e7">simulated part 1/24</tspan></text>
+<text x="22" y="97" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">HOST     STATUS   OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE</tspan></text>
+<text x="22" y="118" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">contabo  <tspan fill="#00bc7d">online</tspan>   linux    8      8(-1)  0     7     0.9   20.4G     -</tspan></text>
+<text x="22" y="139" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">pc       <tspan fill="#00bc7d">online</tspan>   windows  16     16     0     15    1.9   4.9G      1/1 RTX 2070 SUPER 8G       <tspan fill="#fe9a00">1 core busy with other work</tspan></tspan></text>
+<text x="22" y="160" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">laptop   <tspan fill="#00bc7d">online</tspan>   windows  22     22     0     20    2.6   17.7G     1/1 RTX 4050 Laptop GPU 6G  <tspan fill="#fe9a00">2 cores busy with other work</tspan></tspan></text>
+<text x="22" y="181" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">colab    <tspan fill="#9aa3ab">offline</tspan>  linux    -      -      0     0     -     -         -                           <tspan fill="#6f7981">no Colab runtime connected …</tspan></tspan></text>
+<text x="22" y="202" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7"></tspan></text>
+<text x="22" y="223" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'</tspan></text>
+<text x="22" y="244" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: 24 shards</tspan></text>
+<text x="22" y="265" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 7@contabo]</tspan> <tspan fill="#dbe1e7">simulated part 7/24</tspan></text>
+<text x="22" y="286" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 11@pc]</tspan> <tspan fill="#dbe1e7">simulated part 11/24</tspan></text>
 <text x="22" y="307" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 0@laptop]</tspan> <tspan fill="#dbe1e7">simulated part 0/24</tspan></text>
 <text x="22" y="328" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">…</tspan></text>
-<text x="22" y="349" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">24/24 succeeded; per host: contabo=4 laptop=10 pc=10</tspan></text>
+<text x="22" y="349" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">24/24 succeeded; per host: contabo=4 laptop=14 pc=6</tspan></text>
 <text x="22" y="370" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7"></tspan></text>
-<text x="22" y="391" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb run -- 'echo hello from $LB_HOST'</tspan></text>
-<text x="22" y="412" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: job d1262a16 running on laptop</tspan></text>
-<text x="22" y="433" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">hello from laptop</tspan></text>
-<text x="22" y="454" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: job d1262a16 on laptop: succeeded (exit 0, 0.0s)</tspan></text>
+<text x="22" y="391" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb shard --auto --gpus 1 -- 'nvidia-smi --query-gpu=name --format=csv,noheader'</tspan></text>
+<text x="22" y="412" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: 2 shards</tspan></text>
+<text x="22" y="433" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 1@laptop]</tspan> <tspan fill="#dbe1e7">NVIDIA GeForce RTX 4050 Laptop GPU</tspan></text>
+<text x="22" y="454" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 0@pc]</tspan> <tspan fill="#dbe1e7">NVIDIA GeForce RTX 2070 SUPER</tspan></text>
+<text x="22" y="475" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">2/2 succeeded; per host: laptop=1 pc=1</tspan></text>
 </svg>
