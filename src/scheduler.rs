@@ -5,9 +5,6 @@
 //! eligible host with the lowest `(used + external + cpus) / capacity`, which
 //! makes N identical jobs split in proportion to capacity.
 
-/// External load below this many cores is noise and is ignored.
-pub const EXTERNAL_NOISE_CORES: f64 = 0.5;
-
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
     pub name: &'a str,
@@ -55,15 +52,10 @@ impl HostView<'_> {
     }
 }
 
-/// Busy cores that aren't ours: probed busy minus our running cpus, floored at
-/// zero, with tiny values ignored.
+/// Busy cores that aren't ours: probed busy minus our running cpus, rounded
+/// down (so fractional noise is ignored) and never below zero.
 pub fn external_cores(probed_busy: f64, ours: u32) -> u32 {
-    let ext = probed_busy - ours as f64;
-    if ext < EXTERNAL_NOISE_CORES {
-        0
-    } else {
-        ext.round() as u32
-    }
+    (probed_busy - ours as f64).max(0.0).floor() as u32
 }
 
 /// Is there any configured host that could ever run this job?
@@ -252,9 +244,10 @@ mod tests {
 
     #[test]
     fn external_core_math() {
-        assert_eq!(external_cores(0.3, 0), 0);
+        assert_eq!(external_cores(0.6, 0), 0);
         assert_eq!(external_cores(3.0, 5), 0);
-        assert_eq!(external_cores(5.6, 2), 4);
+        assert_eq!(external_cores(5.6, 2), 3);
         assert_eq!(external_cores(2.4, 2), 0);
+        assert_eq!(external_cores(16.0, 0), 16);
     }
 }
