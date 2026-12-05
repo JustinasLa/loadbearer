@@ -195,7 +195,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.wid)
     );
     s += &format!("lb_cache_max={}\n", p.cache_max_kb);
-    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\n";
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
     s += kill_fn(p.os);
     s += "\n";
     s += LOCK_FN;
@@ -244,6 +244,7 @@ lb_gc() {
   lb_cache_gc
 }
 lb_cache_gc() {
+  [ -n "$lb_used" ] || return 0
   local lb_now lb_last=
   printf -v lb_now '%(%s)T' -1
   [ -r "$lb_jc/.evicted" ] && read -r lb_last < "$lb_jc/.evicted"
@@ -340,6 +341,7 @@ lb_job() {
     lb_setup </dev/null || return
   fi
   lb_cdir="$lb_jc/$lb_scope"
+  lb_used=1
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "$lb_scope $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -d "$lb_cdir" ] || mkdir -p "$lb_cdir" "$lb_jc/.busy" "$lb_jc/.used" || { lb_fail "cannot create $lb_cdir"; return; }
@@ -853,6 +855,7 @@ mod tests {
             base_dir: &b,
             wid: "w1",
             low_cpu_priority: true,
+            cache_max_kb: 1 << 30,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
         // Exits 0 when killed, like a taskkilled tree on Windows can: the
@@ -1046,7 +1049,10 @@ mod tests {
         std::fs::write(jc.join(".busy/dead"), "old1 999999999\n").unwrap();
         std::fs::write(jc.join(".used/gone"), "x").unwrap();
         // Cap 3 MiB: old2 and old1 go; busy is in use and fresh was just used.
+        // Only a worker that ran a job checks.
         run_worker_cap(&b, 3 * 1024, &[gc_line()]);
+        assert!(!jc.join(".evicted").exists());
+        run_worker_cap(&b, 3 * 1024, &[job_line(&job("j1", "true")), gc_line()]);
         let done = || jc.join(".evicted").exists() && !jc.join(".lock").exists();
         for _ in 0..200 {
             if done() && !jc.join("old1").exists() {
@@ -1059,12 +1065,15 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, [".busy", ".evicted", ".used", "busy", "fresh"]);
+        assert_eq!(
+            left,
+            [".busy", ".evicted", ".used", "busy", "default", "fresh"]
+        );
         assert!(jc.join(".busy/live").exists() && !jc.join(".busy/dead").exists());
         assert!(!jc.join(".used/gone").exists() && !jc.join(".used/old1").exists());
         // The next check waits CACHE_GC_EVERY seconds, however full it is.
         touch(&jc.join(".used/fresh"), "1 hour ago");
-        run_worker_cap(&b, 0, &[gc_line()]);
+        run_worker_cap(&b, 0, &[job_line(&job("j2", "true")), gc_line()]);
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert!(jc.join("fresh").exists());
     }
