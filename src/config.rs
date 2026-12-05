@@ -67,6 +67,10 @@ pub struct HostConfig {
     /// Remote working root. Defaults to `~/.loadbearer`.
     #[serde(default)]
     pub base_dir: Option<String>,
+    /// Size cap in GB for the job caches (`LB_CACHE`) kept on this host;
+    /// least recently used ones are removed past it.
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: f64,
     /// Idle worker shells kept open so a job starts without a new ssh
     /// session. 0 opens one only when a job needs it.
     #[serde(default = "default_warm_sessions")]
@@ -167,6 +171,11 @@ impl HostConfig {
         }
     }
 
+    /// `cache_max_gb` in KiB, as `du -k` counts.
+    pub fn cache_max_kb(&self) -> u64 {
+        (self.cache_max_gb.max(0.0) * 1024.0 * 1024.0) as u64
+    }
+
     pub fn base_dir(&self) -> String {
         self.base_dir
             .clone()
@@ -235,6 +244,9 @@ fn yes() -> bool {
 }
 fn default_warm_sessions() -> u32 {
     2
+}
+fn default_cache_max_gb() -> f64 {
+    20.0
 }
 fn default_colab_user() -> String {
     "root".to_string()
@@ -399,6 +411,9 @@ impl Config {
                     bail!("colab port {} is used by two hosts", c.port);
                 }
             }
+            if !(h.cache_max_gb >= 0.0 && h.cache_max_gb.is_finite()) {
+                bail!("host {}: cache_max_gb must be 0 or more", h.name);
+            }
             if h.slots == Some(0) {
                 bail!("host {}: slots must be at least 1", h.name);
             }
@@ -445,6 +460,13 @@ mod tests {
         assert!(!off.hosts[0].low_cpu_priority);
         assert_eq!(h.slots, None);
         assert_eq!(h.base_dir(), "~/.loadbearer");
+        assert_eq!(h.cache_max_kb(), 20 * 1024 * 1024);
+        let c = Config::parse(
+            "[[host]]\nname='a'\ncache_max_gb=5\n[[host]]\nname='b'\ncache_max_gb=0.5\n",
+        )
+        .unwrap();
+        assert_eq!(c.hosts[0].cache_max_kb(), 5 * 1024 * 1024);
+        assert_eq!(c.hosts[1].cache_max_kb(), 512 * 1024);
         assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);
         let g = Config::parse("[[host]]\nname='g'\ngpus=1\n").unwrap();
         assert!(g.hosts[0].all_tags().contains(&"gpu".to_string()));
@@ -498,6 +520,7 @@ mod tests {
         assert!(Config::parse("[[host]]\nname='a'\nslots=2\nreserve_cores=2\n").is_err());
         assert!(Config::parse("[[host]]\nname='a'\nbogus=1\n").is_err());
         assert!(Config::parse("[[host]]\nname='a'\ntags=['x;y']\n").is_err());
+        assert!(Config::parse("[[host]]\nname='a'\ncache_max_gb=-1\n").is_err());
     }
 
     #[test]

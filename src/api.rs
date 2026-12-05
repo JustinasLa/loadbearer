@@ -31,6 +31,10 @@ pub struct JobSpec {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    /// Scope of the job's persistent `LB_CACHE` dir (default: the repo, or
+    /// "default" without one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
     /// Kill the job after this many seconds of running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,

@@ -1028,6 +1028,7 @@ impl Daemon {
             cpus: job.spec.cpus(),
             repo: job.spec.repo.as_deref(),
             rev: job.spec.rev.as_deref(),
+            cache_key: job.spec.cache_key.as_deref(),
         });
         let outcome = loop {
             let log = match JobLog::open(&self.log_path(&id), self.cfg.max_log_mb * 1024 * 1024) {
@@ -1149,6 +1150,7 @@ impl Daemon {
             base_dir: &cfg.base_dir(),
             wid: &format!("w{:x}-{wid}", now_ms()),
             low_cpu_priority: cfg.low_cpu_priority,
+            cache_max_kb: cfg.cache_max_kb(),
         });
         let spawn = |launch: Launch| {
             Session::spawn(transport::command(
@@ -1790,6 +1792,13 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
     {
         return Err(ApiErr::bad("shard must be below shards"));
     }
+    if let Some(k) = &spec.cache_key
+        && !is_safe_name(k)
+    {
+        return Err(ApiErr::bad(format!(
+            "cache key {k:?} must use only [A-Za-z0-9_.-] and not start with '.'"
+        )));
+    }
     if spec.shards == Some(0) {
         return Err(ApiErr::bad("shards must be at least 1"));
     }
@@ -1874,6 +1883,16 @@ mod tests {
         let mut bad = ok.clone();
         bad.env.insert("1X".into(), "v".into());
         assert!(validate_spec(&bad).is_err());
+        for (key, good) in [
+            ("deps-v2", true),
+            ("../x", false),
+            (".busy", false),
+            ("", false),
+        ] {
+            let mut s = ok.clone();
+            s.cache_key = Some(key.into());
+            assert_eq!(validate_spec(&s).is_ok(), good, "{key}");
+        }
         let mut bad = ok.clone();
         bad.shard = Some(3);
         bad.shards = Some(3);

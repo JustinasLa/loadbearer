@@ -19,6 +19,10 @@ pub const MARK: u8 = 0x1e;
 pub const SETUP_FAILED: i32 = 125;
 /// Work dirs a worker creates per `mkdir`, and jobs it finishes per `rm`.
 const POOL: usize = 8;
+/// Seconds between job cache size checks on a host.
+const CACHE_GC_EVERY: u64 = 300;
+/// Job cache scope for jobs with neither `--cache-key` nor `--repo`.
+pub const DEFAULT_CACHE_SCOPE: &str = "default";
 
 /// The worker script for one host.
 #[derive(Debug, Clone)]
@@ -30,6 +34,8 @@ pub struct WorkerScript<'a> {
     pub wid: &'a str,
     /// Run each job's command at low CPU priority.
     pub low_cpu_priority: bool,
+    /// Size cap for the job caches (`LB_CACHE`) on this host, in KiB.
+    pub cache_max_kb: u64,
 }
 
 /// One job for a worker.
@@ -44,6 +50,19 @@ pub struct JobLine<'a> {
     pub cpus: u32,
     pub repo: Option<&'a str>,
     pub rev: Option<&'a str>,
+    /// Scope of the job's `LB_CACHE` dir; defaults to the repo, else `default`.
+    pub cache_key: Option<&'a str>,
+}
+
+impl JobLine<'_> {
+    /// The job's `LB_CACHE` dir name: path-safe, never starts with `.`.
+    pub fn cache_scope(&self) -> String {
+        match (self.cache_key, self.repo) {
+            (Some(k), _) => k.to_string(),
+            (None, Some(r)) => repo_key(r),
+            (None, None) => DEFAULT_CACHE_SCOPE.to_string(),
+        }
+    }
 }
 
 /// Quote any string for bash using only printable ASCII, on one line:
@@ -175,7 +194,8 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.host),
         ansi_quote(p.wid)
     );
-    s += "lb_run=\"$lb_base/run\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\n";
+    s += &format!("lb_cache_max={}\n", p.cache_max_kb);
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
     s += kill_fn(p.os);
     s += "\n";
     s += LOCK_FN;
@@ -184,6 +204,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(3 * POOL).to_string())
+        .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
             "@POOL_SEQ@",
             &(1..=POOL)
@@ -202,16 +223,88 @@ pub fn worker_script(p: &WorkerScript) -> String {
 /// `lb_job` returns the job's exit code; it never exits the worker. A
 /// cancelled or timed-out job (the cancel flag is set) reports 143 on every
 /// OS: on Windows the killed process tree's own code is 0 or 1.
+///
+/// Job caches (`LB_CACHE`) live in `jobcache/<scope>` and are kept between
+/// jobs. A job marks its scope used (`.used/<scope>`, whose mtime orders the
+/// LRU) and busy (`.busy/<wid>` holds "scope worker-pid"), with builtins only.
+/// At most every CACHE_GC_EVERY seconds per host, `lb_gc` starts
+/// `lb_cache_evict` in the background: one `du` over all scopes and, when
+/// they are over the cap, removal of the least recently used ones that no
+/// live worker is using.
 const WORKER_BODY: &str = r#"lb_unlock() { [ -n "$lb_lockdir" ] && rmdir "$lb_lockdir" 2>/dev/null; lb_lockdir=; }
 lb_fail() { echo "loadbearer: $*"; lb_unlock; return @SETUP_FAILED@; }
 lb_mkpool() {
   local lb_i
   for lb_i in @POOL_SEQ@; do lb_n=$((lb_n+1)); lb_pool+=("$lb_base/work/$lb_wid.$lb_n"); done
-  mkdir -p "$lb_run" "${lb_pool[@]}"
+  mkdir -p "$lb_run" "$lb_jc/.busy" "$lb_jc/.used" "${lb_pool[@]}"
 }
 lb_gc() {
   [ "${#lb_trash[@]}" -gt 0 ] && rm -rf "${lb_trash[@]}"
   lb_trash=()
+  lb_cache_gc
+}
+lb_cache_gc() {
+  [ -n "$lb_used" ] || return 0
+  local lb_now lb_last=
+  printf -v lb_now '%(%s)T' -1
+  [ -r "$lb_jc/.evicted" ] && read -r lb_last < "$lb_jc/.evicted"
+  case "$lb_last" in ''|*[!0-9]*) lb_last=0 ;; esac
+  [ "$lb_now" -ge "$lb_last" ] && [ $((lb_now - lb_last)) -lt @CACHE_GC_EVERY@ ] && return 0
+  [ -d "$lb_jc" ] || return 0
+  echo "$lb_now" 2>/dev/null > "$lb_jc/.evicted" || return 0
+  ( lb_cache_evict ) </dev/null >/dev/null 2>&1 &
+}
+lb_cache_busy() {
+  local lb_f lb_b lb_q
+  for lb_f in .busy/*; do
+    lb_b= lb_q=
+    read -r lb_b lb_q < "$lb_f"
+    [ "$lb_b" = "$1" ] && kill -0 "$lb_q" 2>/dev/null && return 0
+  done
+  return 1
+}
+lb_cache_evict() {
+  cd "$lb_jc" || return
+  if ! mkdir .lock 2>/dev/null; then
+    lb_m=$(stat -c %Y .lock 2>/dev/null || echo 0)
+    [ $(( $(date +%s) - lb_m )) -gt 3600 ] || return 0
+    rm -rf .lock; mkdir .lock 2>/dev/null || return 0
+  fi
+  shopt -s nullglob
+  rm -rf .gone.*
+  local -A lb_kb=() lb_at=()
+  local lb_total=0 lb_now lb_s lb_p lb_k lb_f lb_t lb_b lb_q
+  set -- */
+  if [ $# -gt 0 ]; then
+    while IFS=$'\t' read -r lb_k lb_p; do
+      lb_s=${lb_p%/}; lb_s=${lb_s##*/}
+      lb_kb[$lb_s]=$lb_k; lb_total=$((lb_total + lb_k))
+    done < <(du -sk -- "$@")
+  fi
+  if [ "$lb_total" -gt "$lb_cache_max" ]; then
+    printf -v lb_now '%(%s)T' -1
+    set -- .used/*
+    [ $# -gt 0 ] && while read -r lb_t lb_f; do lb_at[${lb_f#.used/}]=$lb_t; done < <(stat -c '%Y %n' -- "$@")
+    while read -r lb_t lb_s; do
+      [ "$lb_total" -gt "$lb_cache_max" ] || break
+      [ $((lb_now - lb_t)) -lt 60 ] && continue
+      lb_cache_busy "$lb_s" && continue
+      mv -- "$lb_s" ".gone.$lb_s" || continue
+      rm -rf -- ".gone.$lb_s" ".used/$lb_s"
+      lb_k=${lb_kb[$lb_s]}
+      lb_total=$((lb_total - lb_k))
+      echo "evicted $lb_s ($lb_k KiB)"
+    done < <(for lb_s in "${!lb_kb[@]}"; do echo "${lb_at[$lb_s]:-0} $lb_s"; done | sort -n)
+  fi
+  set --
+  for lb_f in .busy/*; do
+    lb_b= lb_q=
+    read -r lb_b lb_q < "$lb_f"
+    kill -0 "$lb_q" 2>/dev/null || set -- "$@" "$lb_f"
+  done
+  for lb_f in .used/*; do [ -d "${lb_f#.used/}" ] || set -- "$@" "$lb_f"; done
+  [ $# -gt 0 ] && rm -f -- "$@"
+  rmdir .lock
 }
 lb_setup() {
   lb_cache="$lb_base/cache/$lb_key.git"
@@ -247,10 +340,15 @@ lb_job() {
   if [ -n "$lb_repo" ]; then
     lb_setup </dev/null || return
   fi
+  lb_cdir="$lb_jc/$lb_scope"
+  lb_used=1
+  echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
+  echo "$lb_scope $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
+  [ -d "$lb_cdir" ] || mkdir -p "$lb_cdir" "$lb_jc/.busy" "$lb_jc/.used" || { lb_fail "cannot create $lb_cdir"; return; }
   set -m
   (
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
-    export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus"
+    export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus" LB_CACHE="$lb_cdir"
     eval "$lb_env"
     @EXEC@
   ) </dev/null &
@@ -263,6 +361,8 @@ lb_job() {
   [ -e "$lb_cancel" ] && lb_rc=143
   : > "$lb_pidfile"
   kill -KILL -- "-$lb_pid" 2>/dev/null
+  echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
+  echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   return "$lb_rc"
 }
 lb_mkpool 2>/dev/null
@@ -286,7 +386,8 @@ while IFS= read -r lb_line; do
     ping) printf '\036LB-PONG %s\n' "$lb_arg" ;;
   esac
 done
-rm -rf "${lb_trash[@]}" "${lb_pool[@]}"
+rm -rf "${lb_trash[@]}" "${lb_pool[@]}" "$lb_jc/.busy/$lb_wid"
+lb_cache_gc
 }
 main 2>&1; exit
 "#;
@@ -303,7 +404,7 @@ pub fn job_line(p: &JobLine) -> String {
     }
     let key = p.repo.map(repo_key).unwrap_or_default(); // path-safe by construction
     line(&format!(
-        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_cmd={}",
+        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_cmd={}",
         ansi_quote(p.job_id),
         p.shard,
         p.shards.max(1),
@@ -312,6 +413,7 @@ pub fn job_line(p: &JobLine) -> String {
         ansi_quote(p.repo.unwrap_or("")),
         ansi_quote(p.rev.unwrap_or("HEAD")),
         ansi_quote(&key),
+        ansi_quote(&p.cache_scope()),
         ansi_quote(p.command),
     ))
 }
@@ -423,16 +525,31 @@ mod tests {
     /// Start a worker in `base`, feed it `lines`, close stdin and return
     /// everything it printed.
     fn run_worker(base: &str, lines: &[String]) -> String {
-        run_worker_with(Os::Linux, true, base, lines)
+        run_worker_full(Os::Linux, true, 1 << 30, base, lines)
     }
 
     fn run_worker_with(os: Os, low_cpu_priority: bool, base: &str, lines: &[String]) -> String {
+        run_worker_full(os, low_cpu_priority, 1 << 30, base, lines)
+    }
+
+    fn run_worker_cap(base: &str, cache_max_kb: u64, lines: &[String]) -> String {
+        run_worker_full(Os::Linux, true, cache_max_kb, base, lines)
+    }
+
+    fn run_worker_full(
+        os: Os,
+        low_cpu_priority: bool,
+        cache_max_kb: u64,
+        base: &str,
+        lines: &[String],
+    ) -> String {
         let mut script = worker_script(&WorkerScript {
             host: "h1",
             os,
             base_dir: base,
             wid: "w1",
             low_cpu_priority,
+            cache_max_kb,
         });
         assert!(script.starts_with("main() {\n"));
         assert!(script.is_ascii());
@@ -738,6 +855,7 @@ mod tests {
             base_dir: &b,
             wid: "w1",
             low_cpu_priority: true,
+            cache_max_kb: 1 << 30,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
         // Exits 0 when killed, like a taskkilled tree on Windows can: the
@@ -832,5 +950,131 @@ mod tests {
         assert_eq!(exit_codes(&out), vec![0, 0, 0, SETUP_FAILED], "{out}");
         assert!(dir.path().join("lb/cache").read_dir().unwrap().count() == 1);
         assert_eq!(entries(&dir.path().join("lb/work")), 0);
+        // Repo jobs share one LB_CACHE per repo.
+        let out = run_worker(
+            &b,
+            &[job_line(&JobLine {
+                job_id: "r2",
+                command: "echo \"$LB_CACHE\"",
+                repo: Some(r),
+                shards: 1,
+                ..Default::default()
+            })],
+        );
+        assert!(
+            out.contains(&format!("{b}/jobcache/{}\n", repo_key(r))),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn job_cache_is_kept_between_jobs_per_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let count = "n=$(cat \"$LB_CACHE/n\" 2>/dev/null || echo 0); echo $((n+1)) > \"$LB_CACHE/n\"; echo \"$LB_CACHE n=$n\"";
+        let keyed = |id, key| {
+            job_line(&JobLine {
+                job_id: id,
+                command: count,
+                cache_key: key,
+                shards: 1,
+                ..Default::default()
+            })
+        };
+        let out = run_worker(
+            &b,
+            &[keyed("a", None), keyed("b", None), keyed("c", Some("deps"))],
+        );
+        let out2 = run_worker(&b, &[keyed("d", None), keyed("e", Some("deps"))]);
+        let text: Vec<&str> = out
+            .lines()
+            .chain(out2.lines())
+            .filter(|l| !l.starts_with('\x1e'))
+            .collect();
+        let d = format!("{b}/jobcache/default");
+        let k = format!("{b}/jobcache/deps");
+        assert_eq!(
+            text,
+            [
+                format!("{d} n=0"),
+                format!("{d} n=1"),
+                format!("{k} n=0"),
+                format!("{d} n=2"),
+                format!("{k} n=1"),
+            ],
+            "{out}{out2}"
+        );
+        let jc = dir.path().join("jobcache");
+        // Recency stamps, and the worker's busy file is gone when it exits.
+        assert!(jc.join(".used/default").exists() && jc.join(".used/deps").exists());
+        assert_eq!(entries(&jc.join(".busy")), 0);
+        assert_eq!(entries(&dir.path().join("work")), 0);
+    }
+
+    #[test]
+    fn job_cache_evicts_least_recently_used_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let jc = dir.path().join("jobcache");
+        let mb = vec![7u8; 1 << 20];
+        let touch = |path: &std::path::Path, ago: &str| {
+            let st = Command::new("touch")
+                .args(["-d", ago])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        // 2 MiB each; stamps from oldest to newest: busy, old2, old1, fresh.
+        for (scope, ago) in [
+            ("busy", "4 hours ago"),
+            ("old2", "3 hours ago"),
+            ("old1", "2 hours ago"),
+            ("fresh", "now"),
+        ] {
+            std::fs::create_dir_all(jc.join(scope)).unwrap();
+            std::fs::create_dir_all(jc.join(".used")).unwrap();
+            std::fs::write(jc.join(scope).join("a"), &mb).unwrap();
+            std::fs::write(jc.join(scope).join("b"), &mb).unwrap();
+            std::fs::write(jc.join(".used").join(scope), "x").unwrap();
+            touch(&jc.join(".used").join(scope), ago);
+        }
+        std::fs::create_dir_all(jc.join(".busy")).unwrap();
+        // A live worker (this test process) uses "busy"; a dead one used "old1".
+        std::fs::write(
+            jc.join(".busy/live"),
+            format!("busy {}\n", std::process::id()),
+        )
+        .unwrap();
+        std::fs::write(jc.join(".busy/dead"), "old1 999999999\n").unwrap();
+        std::fs::write(jc.join(".used/gone"), "x").unwrap();
+        // Cap 3 MiB: old2 and old1 go; busy is in use and fresh was just used.
+        // Only a worker that ran a job checks.
+        run_worker_cap(&b, 3 * 1024, &[gc_line()]);
+        assert!(!jc.join(".evicted").exists());
+        run_worker_cap(&b, 3 * 1024, &[job_line(&job("j1", "true")), gc_line()]);
+        let done = || jc.join(".evicted").exists() && !jc.join(".lock").exists();
+        for _ in 0..200 {
+            if done() && !jc.join("old1").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&jc)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [".busy", ".evicted", ".used", "busy", "default", "fresh"]
+        );
+        assert!(jc.join(".busy/live").exists() && !jc.join(".busy/dead").exists());
+        assert!(!jc.join(".used/gone").exists() && !jc.join(".used/old1").exists());
+        // The next check waits CACHE_GC_EVERY seconds, however full it is.
+        touch(&jc.join(".used/fresh"), "1 hour ago");
+        run_worker_cap(&b, 0, &[job_line(&job("j2", "true")), gc_line()]);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(jc.join("fresh").exists());
     }
 }

@@ -202,6 +202,9 @@ pub struct JobOpts {
     /// Branch, tag or commit to check out (with --repo).
     #[arg(long, requires = "repo", value_name = "REV")]
     pub rev: Option<String>,
+    /// Share LB_CACHE (a dir kept between jobs) under this name [default: per --repo].
+    #[arg(long, value_name = "NAME")]
+    pub cache_key: Option<String>,
     /// Environment variable for the job (repeatable).
     #[arg(long = "env", value_parser = parse_env, value_name = "K=V")]
     pub env: Vec<(String, String)>,
@@ -237,6 +240,7 @@ impl JobOpts {
             ),
             repo: self.repo.clone(),
             rev: self.rev.clone(),
+            cache_key: self.cache_key.clone(),
             timeout_secs: self.timeout,
             queue_timeout_secs: self.queue_timeout,
             retries: self.retries,
