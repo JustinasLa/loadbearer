@@ -41,6 +41,17 @@ pub fn tail_path(log: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// Logs hold job output: only their owner may read them (mode 600).
+fn private() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
 fn mb(n: u64) -> String {
     format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
 }
@@ -49,7 +60,7 @@ impl JobLog {
     /// Open (or create) the log at `path` for appending. `max` is the cap in
     /// bytes, 0 for none.
     pub fn open(path: &Path, max: u64) -> io::Result<JobLog> {
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = private().create(true).append(true).open(path)?;
         let len = file.metadata()?.len();
         Ok(JobLog {
             file,
@@ -82,7 +93,7 @@ impl JobLog {
         self.file.write_all(note.as_bytes())?;
         self.len += (fits + note.len()) as u64;
         let path = tail_path(&self.path);
-        let file = OpenOptions::new()
+        let file = private()
             .create(true)
             .truncate(true)
             .read(true)
@@ -250,6 +261,20 @@ mod tests {
         let (data, _, _d) = log_with(max, &[&vec![b'y'; 100 * 1024 + 10]]);
         let text = String::from_utf8(data).unwrap();
         assert!(text.contains("nothing more was cut"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_and_tail_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.log");
+        let mut l = JobLog::open(&path, 128 * 1024).unwrap();
+        l.write(&vec![b'z'; 100 * 1024]).unwrap();
+        for p in [&path, &tail_path(&path)] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", p.display());
+        }
         assert_eq!(text.matches('y').count(), 100 * 1024 + 10);
     }
 

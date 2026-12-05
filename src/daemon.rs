@@ -2,6 +2,7 @@
 
 use crate::api::{GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, now_ms};
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
+use crate::joblog::JobLog;
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
@@ -72,7 +73,7 @@ struct IdleWorker {
 struct Assignment {
     job_id: String,
     line: String,
-    log: std::fs::File,
+    log: JobLog,
     stop_rx: watch::Receiver<Option<Stop>>,
     timeout_secs: Option<u64>,
     reply: oneshot::Sender<Outcome>,
@@ -436,6 +437,14 @@ impl Daemon {
                 .with_context(|| format!("cannot create {}", state_dir.join(d).display()))?;
         }
         make_state_private(&state_dir);
+        // Tails of jobs a previous daemon was running: those jobs are over.
+        if let Ok(rd) = std::fs::read_dir(state_dir.join("logs")) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "tail") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         let hosts = cfg.hosts.iter().cloned().map(HostRt::new).collect();
         let mut inner = Inner {
             hosts,
@@ -985,7 +994,7 @@ impl Daemon {
             rev: job.spec.rev.as_deref(),
         });
         let outcome = loop {
-            let log = match self.open_log(&id) {
+            let log = match JobLog::open(&self.log_path(&id), self.cfg.max_log_mb * 1024 * 1024) {
                 Ok(f) => f,
                 Err(e) => break Outcome::failed(format!("cannot open log: {e}")),
             };
@@ -1343,8 +1352,10 @@ impl Daemon {
             tokio::select! {
                 ev = sess.next() => match ev {
                     Ev::Out(bytes) => {
-                        if log.write_all(&bytes).is_ok() {
-                            self.log_grew(&id, bytes.len());
+                        if let Ok(n) = log.write(&bytes)
+                            && n > 0
+                        {
+                            self.log_grew(&id, n);
                         }
                     }
                     Ev::Marker(Marker::Start) => started = true,
@@ -1380,6 +1391,11 @@ impl Daemon {
                     kill_at = None;
                 }
             }
+        }
+        if let Ok(n) = log.finish()
+            && n > 0
+        {
+            self.log_grew(&id, n);
         }
         let _ = log.flush();
         let (transport_code, stderr) = match exit {
