@@ -1,6 +1,6 @@
 //! Runs the daemon in-process with local fake hosts.
 
-use loadbearer::api::{HostStatus, Job, JobSpec, JobState};
+use loadbearer::api::{HostStatus, Job, JobSpec, JobState, Priority};
 use loadbearer::client::{Client, ClientError};
 use loadbearer::config::Config;
 use std::collections::HashMap;
@@ -53,6 +53,21 @@ async fn wait_done(c: &Client, id: &str, secs: u64) -> Job {
         .await
         .unwrap_or_else(|_| panic!("job {id} did not finish in {secs}s"))
         .unwrap()
+}
+
+async fn wait_running(c: &Client, id: &str) {
+    let t = Instant::now();
+    loop {
+        let j = c.job(id).await.unwrap();
+        if j.state == JobState::Running {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "never started: {j:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn log(c: &Client, id: &str) -> String {
@@ -496,4 +511,93 @@ async fn gpu_jobs_get_their_own_gpu() {
     let mut s = spec("true");
     s.gpus = Some(3);
     assert!(f.client.submit(&s).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_jobs_start_in_priority_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let order = dir.path().join("order");
+    let f = start(dir, &[("h", 1, bash())], "").await;
+    // Hold the only slot until everything else is queued.
+    let gate = f
+        .client
+        .submit(&spec(&format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done",
+            go.display()
+        )))
+        .await
+        .unwrap();
+    wait_running(&f.client, &gate.id).await;
+    let mut ids = Vec::new();
+    for (name, p) in [
+        ("low", Some(Priority::Low)),
+        ("normal1", None),
+        ("high", Some(Priority::High)),
+        ("normal2", Some(Priority::Normal)),
+    ] {
+        let mut s = spec(&format!("echo {name} >> '{}'", order.display()));
+        s.priority = p;
+        ids.push(f.client.submit(&s).await.unwrap().id);
+    }
+    std::fs::write(&go, "").unwrap();
+    for id in &ids {
+        assert_eq!(
+            wait_done(&f.client, id, 30).await.state,
+            JobState::Succeeded
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&order).unwrap(),
+        "high\nnormal1\nnormal2\nlow\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wide_job_is_not_starved_by_smaller_lower_priority_jobs() {
+    let f = start(
+        tempfile::tempdir().unwrap(),
+        &[("h", 4, bash()), ("small", 1, bash())],
+        "",
+    )
+    .await;
+    // Fill h; its slots free up one at a time.
+    let mut fill = Vec::new();
+    for i in 1..=4 {
+        let mut s = spec(&format!("sleep {}", i as f64 * 0.5));
+        s.requires = vec!["h".into()];
+        fill.push(f.client.submit(&s).await.unwrap().id);
+    }
+    for id in &fill {
+        wait_running(&f.client, id).await;
+    }
+    // A wide job that only fits h, then a stream of small low-priority jobs.
+    let mut wide = spec("true");
+    wide.cpus = Some(4);
+    wide.priority = Some(Priority::High);
+    let wide = f.client.submit(&wide).await.unwrap().id;
+    let mut small = Vec::new();
+    for _ in 0..8 {
+        let mut s = spec("sleep 0.3");
+        s.priority = Some(Priority::Low);
+        small.push(f.client.submit(&s).await.unwrap().id);
+    }
+    let wide = wait_done(&f.client, &wide, 30).await;
+    assert_eq!(wide.state, JobState::Succeeded);
+    assert_eq!(wide.host.as_deref(), Some("h"));
+    let wide_start = wide.started_at.unwrap();
+    let mut before_on_small = 0;
+    for id in &small {
+        let j = wait_done(&f.client, id, 30).await;
+        assert_eq!(j.state, JobState::Succeeded);
+        let started = j.started_at.unwrap();
+        match j.host.as_deref() {
+            // h's freed slots were kept for the wide job...
+            Some("h") => assert!(started >= wide_start, "{j:?} jumped ahead of {wide:?}"),
+            // ...while the host it can't use kept working.
+            _ if started < wide_start => before_on_small += 1,
+            _ => {}
+        }
+    }
+    assert!(before_on_small > 0, "small jobs waited needlessly");
 }

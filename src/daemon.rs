@@ -1645,6 +1645,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queue_follows_priority_then_age_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\n[[host]]\nname = \"h\"\nslots = 1\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let job = |cmd: &str, p: Option<Priority>| JobSpec {
+            command: cmd.into(),
+            priority: p,
+            ..Default::default()
+        };
+        let d = Daemon::new(cfg.clone()).unwrap();
+        let sub = |specs: Vec<JobSpec>| {
+            d.submit_many(specs).unwrap();
+            // Distinct submit times, except within a batch.
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        sub(vec![job("a", Some(Priority::Low))]);
+        sub(vec![job("b", None)]);
+        sub(vec![job("c", Some(Priority::High))]);
+        sub(vec![
+            job("d", Some(Priority::Normal)),
+            job("e", Some(Priority::High)),
+            job("f", Some(Priority::Low)),
+            job("g", Some(Priority::High)),
+        ]);
+        let names = |d: &Daemon| -> Vec<String> {
+            let inner = d.lock();
+            inner
+                .queue
+                .iter()
+                .map(|id| inner.jobs[id].spec.command.clone())
+                .collect()
+        };
+        assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
+        // A requeued job goes back to its place (here between its batch
+        // neighbours), not to the very front.
+        {
+            let mut inner = d.lock();
+            let e = inner.queue.remove(1).unwrap();
+            inner.enqueue(e);
+        }
+        assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
+        d.flush();
+        let again = Daemon::new(cfg).unwrap();
+        assert_eq!(names(&again), names(&d));
+    }
+
+    #[test]
     fn spec_validation() {
         let ok = JobSpec {
             command: "true".into(),
