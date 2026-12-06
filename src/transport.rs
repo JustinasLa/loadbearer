@@ -169,6 +169,10 @@ pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux, launch: Launch) -> C
         None => {
             let mut c = Command::new("sh");
             c.arg("-c").arg(host.shell());
+            // The daemon's own systemd hand-off isn't for its jobs.
+            for k in crate::secretstore::SYSTEMD_ENV {
+                c.env_remove(k);
+            }
             c
         }
     };

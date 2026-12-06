@@ -8,10 +8,11 @@ use crate::joblog::JobLog;
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, GpuView, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
+use crate::secretstore::{SecretStore, Secrets};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -596,7 +597,9 @@ struct Inner {
     expiry_checked: u64,
     /// `--secret` values of unfinished jobs, by job id. Only ever in memory:
     /// the jobs themselves hold `SECRET_MASK`.
-    secrets: HashMap<String, BTreeMap<String, String>>,
+    secrets: Secrets,
+    /// `secrets` changed since `secret_store` was last written.
+    secrets_dirty: bool,
     /// Jobs that were running when the last daemon stopped: `recover`
     /// picks each one up on its host again, or runs it again.
     interrupted: Vec<String>,
@@ -691,6 +694,8 @@ pub struct Daemon {
     disk_cache: Mutex<DiskCache>,
     /// Serializes writes into the shared snapshot bare git store.
     snapshot_lock: tokio::sync::Mutex<()>,
+    /// Where `--secret` values outlive the daemon (systemd's fd store).
+    secret_store: Option<SecretStore>,
 }
 
 #[derive(Default)]
@@ -739,6 +744,12 @@ enum Detect {
 
 impl Daemon {
     pub fn new(cfg: Config) -> Result<Arc<Daemon>> {
+        Daemon::with_secret_store(cfg, None)
+    }
+
+    /// A daemon that keeps `--secret` values in `store` (and takes back the
+    /// ones it holds), so they outlive it.
+    pub fn with_secret_store(cfg: Config, store: Option<SecretStore>) -> Result<Arc<Daemon>> {
         cfg.validate()?;
         let state_dir = cfg.state_dir();
         for d in ["logs", "mux", "snapshots", "out"] {
@@ -782,6 +793,7 @@ impl Daemon {
             log_len: HashMap::new(),
             expiry_checked: 0,
             secrets: HashMap::new(),
+            secrets_dirty: false,
             interrupted: Vec::new(),
             attempts: HashMap::new(),
             attempts_dirty: false,
@@ -790,7 +802,8 @@ impl Daemon {
             stopped: false,
             drained,
         };
-        load_jobs(&state_dir, &mut inner);
+        let kept = store.as_ref().map(SecretStore::load).unwrap_or_default();
+        load_jobs(&state_dir, &mut inner, kept);
         load_attempts(&state_dir, &mut inner);
         Ok(Arc::new(Daemon {
             tools: cfg.probe_tools(),
@@ -802,6 +815,7 @@ impl Daemon {
             events: watch::channel(0).0,
             disk_cache: Mutex::new(None),
             snapshot_lock: tokio::sync::Mutex::new(()),
+            secret_store: store,
         }))
     }
 
@@ -930,6 +944,7 @@ impl Daemon {
                 let masked = spec.secrets.masked();
                 let values = std::mem::replace(&mut spec.secrets, masked);
                 inner.secrets.insert(id.clone(), values.0);
+                inner.secrets_dirty = true;
             }
             let job = Job {
                 id: id.clone(),
@@ -2619,7 +2634,7 @@ impl Daemon {
 
     fn persist(&self) {
         self.persist_attempts();
-        let (jobs, dropped) = {
+        let (jobs, dropped, secrets) = {
             let mut inner = self.lock();
             if !inner.dirty || inner.stopped {
                 return;
@@ -2643,12 +2658,26 @@ impl Daemon {
                 jobs,
                 order,
                 secrets,
+                secrets_dirty,
                 ..
             } = &mut *inner;
             order.retain(|id| jobs.contains_key(id));
+            let had = secrets.len();
             secrets.retain(|id, _| jobs.get(id).is_some_and(|j| !j.state.is_done()));
-            (inner.all_jobs(), dropped)
+            *secrets_dirty |= secrets.len() != had;
+            let secrets = match (&self.secret_store, *secrets_dirty) {
+                (Some(_), true) => Some(secrets.clone()),
+                _ => None,
+            };
+            inner.secrets_dirty = false;
+            (inner.all_jobs(), dropped, secrets)
         };
+        // Before jobs.json: a job saved there has its values kept.
+        if let (Some(store), Some(secrets)) = (&self.secret_store, secrets)
+            && let Err(e) = store.save(&secrets)
+        {
+            warn!("cannot keep --secret values for a restart: {e}");
+        }
         for id in dropped {
             let _ = std::fs::remove_file(self.log_path(&id));
             let _ = std::fs::remove_file(self.out_path(&id));
@@ -2994,7 +3023,8 @@ impl Daemon {
         if job.state != JobState::Running {
             return; // cancelled meanwhile
         }
-        let note = match restart_blocker(job, self.cfg.max_retries) {
+        let kept = inner.secrets.contains_key(id);
+        let note = match restart_blocker(job, kept, self.cfg.max_retries) {
             None => {
                 job.state = JobState::Queued;
                 inner.enqueue(id.to_string());
@@ -3120,12 +3150,16 @@ fn may_retry(job: &Job, default_retries: u32) -> bool {
 }
 
 /// The `secrets_lost` error for a job the daemon can't run after a restart.
-const SECRETS_LOST: &str = "the daemon restarted before this job finished and --secret values are never saved; submit it again";
+const SECRETS_LOST: &str = "the daemon restarted before this job finished and its --secret values were not kept (only the systemd unit `lb init` installs keeps them, in memory); submit it again";
 
 /// Why a job interrupted by a daemon restart can't run again, if it can't:
 /// `(error_kind, error)`.
-fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, String)> {
-    if !job.spec.secrets.is_empty() {
+fn restart_blocker(
+    job: &Job,
+    secrets_kept: bool,
+    default_retries: u32,
+) -> Option<(&'static str, String)> {
+    if !job.spec.secrets.is_empty() && !secrets_kept {
         // Its --secret values were never written down.
         return Some(("secrets_lost", SECRETS_LOST.into()));
     }
@@ -3380,12 +3414,24 @@ fn save_drained(state_dir: &Path, drained: &BTreeSet<String>) -> std::io::Result
     std::fs::rename(&tmp, state_dir.join("drained.json"))
 }
 
-fn load_jobs(state_dir: &Path, inner: &mut Inner) {
+/// Read jobs.json. `kept` are the `--secret` values the secret store kept
+/// from the last daemon.
+fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets) {
     for mut job in read_jobs(state_dir) {
         let mut queue_it = false;
+        if !job.spec.secrets.is_empty() && !job.state.is_done() {
+            match kept.remove(&job.id) {
+                Some(values) if values.keys().eq(job.spec.secrets.0.keys()) => {
+                    inner.secrets.insert(job.id.clone(), values);
+                }
+                _ => {}
+            }
+        }
         match job.state {
-            JobState::Queued if !job.spec.secrets.is_empty() => {
-                // Its --secret values were never written down, so it can't run.
+            JobState::Queued
+                if !job.spec.secrets.is_empty() && !inner.secrets.contains_key(&job.id) =>
+            {
+                // Its --secret values weren't kept, so it can't run.
                 job.state = JobState::Error;
                 job.error_kind = Some("secrets_lost".into());
                 job.error = Some(SECRETS_LOST.into());

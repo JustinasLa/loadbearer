@@ -1421,6 +1421,103 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_outlive_a_restart_in_the_secret_store() {
+    use loadbearer::secretstore::SecretStore;
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("h", 2, bash())], "");
+    // What systemd would keep in the unit's fd store between the daemons.
+    let store = match SecretStore::memfd() {
+        Ok(s) => s,
+        // WSL1 has no memfd (nor systemd): nothing to test there.
+        Err(e) if e.raw_os_error() == Some(38) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let kept = store.try_clone().unwrap();
+    let (addr, first) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Some(store))
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 1).await;
+    let go = dir.path().join("go");
+    let tag = format!("sleep 0.{}1", std::process::id());
+    let wait_go = format!("while [ ! -e '{}' ]; do {tag}; done", go.display());
+    let with_token = |cmd: String, token: &str| {
+        let mut s = spec(&cmd);
+        s.secrets.0.insert("TOKEN".into(), token.into());
+        s
+    };
+    // Running, with a secret: it dies while no daemon watches, so it must
+    // run again, with its secret.
+    // Prints the value's tail only, so the full value shows up nowhere.
+    let check = "echo \"token-${TOKEN#secret-}\"";
+    let rerun = c1
+        .submit(&with_token(format!("{check}; {wait_go}"), "secret-ab1"))
+        .await
+        .unwrap()
+        .id;
+    // Running, without one: keeps the second slot.
+    let plain = c1.submit(&spec(&wait_go)).await.unwrap().id;
+    // Queued, with a secret.
+    let queued = c1
+        .submit(&with_token(check.to_string(), "secret-xy2"))
+        .await
+        .unwrap()
+        .id;
+    wait_running(&c1, &rerun).await;
+    wait_running(&c1, &plain).await;
+    let t = Instant::now();
+    while !log(&c1, &rerun).await.contains("token-ab1") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.shutdown(Duration::from_secs(15)).await;
+    drop(first);
+
+    // Kill the first job and drop its files on the host, so nothing of it
+    // is left to pick up (as after a reboot).
+    let run = dir.path().join("h/run");
+    let pid = std::fs::read_to_string(run.join(format!("{rerun}.pid"))).unwrap();
+    let pid = pid.lines().next().unwrap().to_string();
+    let st = std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    // Its worker outlives the daemon and notes the exit code; wait for that.
+    let t = Instant::now();
+    while !run.join(format!("{rerun}.rc")).exists() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no exit code");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for ext in ["pid", "out", "out.pid", "rc"] {
+        let _ = std::fs::remove_file(run.join(format!("{rerun}.{ext}")));
+    }
+    // The values are in memory only, never in the state dir.
+    for v in ["secret-ab1", "secret-xy2"] {
+        let found = files_containing(&dir.path().join("state"), v);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    let (addr, _second) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Some(kept))
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    std::fs::write(&go, "").unwrap();
+    let done = wait_done(&c, &rerun, 40).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 2);
+    let text = log(&c, &rerun).await;
+    assert!(text.contains("nothing of attempt 1 is left on h"), "{text}");
+    assert_eq!(text.matches("token-ab1\n").count(), 2, "{text}");
+    let done = wait_done(&c, &queued, 40).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert!(log(&c, &queued).await.contains("token-xy2\n"));
+    let done = wait_done(&c, &plain, 40).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+}
+
 /// Start a process in its own group that outlives its parent, as a job does
 /// when the daemon dies under it, and record it in the job's pidfile.
 fn orphan(base: &Path, id: &str, sleep: &str) -> u32 {

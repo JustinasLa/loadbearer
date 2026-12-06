@@ -6,6 +6,7 @@ use crate::api::{
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
+use crate::secretstore::SecretStore;
 use crate::snapshot::MAX_SNAPSHOT;
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -439,8 +440,16 @@ async fn enable(State(d): D, Path(name): Path<String>) -> Res<Json<HostInfo>> {
 /// Bind, start the daemon and serve in the background. Returns the bound
 /// address (useful with port 0) and the daemon.
 pub async fn start(cfg: Config) -> Result<(SocketAddr, Arc<Daemon>)> {
+    start_with(cfg, None).await
+}
+
+/// `start`, keeping `--secret` values in `store` (see `secretstore`).
+pub async fn start_with(
+    cfg: Config,
+    store: Option<SecretStore>,
+) -> Result<(SocketAddr, Arc<Daemon>)> {
     let listen = cfg.listen;
-    let d = Daemon::new(cfg)?;
+    let d = Daemon::with_secret_store(cfg, store)?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen} (is another `lb serve` running?)"))?;
@@ -466,7 +475,7 @@ pub async fn serve(cfg: Config) -> Result<()> {
     if cfg.hosts.is_empty() {
         anyhow::bail!("the config has no [[host]] entries");
     }
-    let (addr, d) = start(cfg).await?;
+    let (addr, d) = start_with(cfg, SecretStore::from_systemd()).await?;
     tracing::info!("loadbearer listening on http://{addr}");
     let mut stop = stop_signals()?;
     stop.recv().await;
