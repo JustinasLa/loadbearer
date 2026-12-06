@@ -346,9 +346,9 @@ If you ran `loginctl enable-linger` only for lb, `loginctl disable-linger` turns
 
 ## Versions and upgrading
 
-loadbearer follows [semantic versioning](https://semver.org/). While it is 0.x, a minor release (0.1 to 0.2) may change the config, the HTTP API, the `--json` output or the files in `state_dir`; patch releases (0.1.0 to 0.1.1) don't. Every such change is listed in [CHANGELOG.md](../CHANGELOG.md) with what to do about it. From 1.0, only a major release breaks them.
+loadbearer follows [semantic versioning](https://semver.org/). While it is 0.x, a minor release (0.1 to 0.2) may change the config, the HTTP API, the `--json` output or the files in `state_dir`; patch releases (0.1.0 to 0.1.1) don't. Every such change is listed in that version's notes on the [releases page](https://github.com/JustinasLa/loadbearer/releases) with what to do about it. From 1.0, only a major release breaks them.
 
-To upgrade, read the changelog entries since your version, replace the `lb` binary, then restart the daemon:
+To upgrade, read the [release notes](https://github.com/JustinasLa/loadbearer/releases) since your version, replace the `lb` binary, then restart the daemon:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh   # the latest release; LB_VERSION=v0.2.0 picks one
@@ -359,14 +359,14 @@ lb doctor                             # its version check passes once both match
 - The `lb` client and the daemon must run the same version. `lb` prints a warning on stderr (never on `--json` stdout) when they differ, and `lb doctor` fails its `version` check; a daemon too old to report its version gets no warning.
 - Restarting reruns jobs that were running from the start (see Daemon restarts under [Internals](#internals)), so restart when the queue is quiet if that matters.
 - Queued jobs and job history in `jobs.json` carry over: a new daemon reads the file an older one wrote. If it finds a job it can't read (after a downgrade, say), it skips that job, keeps the original file as `jobs.json.unreadable-<ms>` in `state_dir` and starts anyway.
-- The config is strict: an unknown key stops the daemon with an error naming it, so a typo doesn't go unnoticed. New keys always have defaults, so an old config works with a new daemon; a key that is renamed or removed is listed in the changelog. Going back to an older version means removing keys it doesn't know.
-- Hosts need nothing: the daemon sends them the scripts they run over ssh. Rerun `lb setup-agents` so agents get the new skill and guide, and, if the changelog says so, `lb colab setup` for a new notebook.
+- The config is strict: an unknown key stops the daemon with an error naming it, so a typo doesn't go unnoticed. New keys always have defaults, so an old config works with a new daemon; a key that is renamed or removed is listed in the release notes. Going back to an older version means removing keys it doesn't know.
+- Hosts need nothing: the daemon sends them the scripts they run over ssh. Rerun `lb setup-agents` so agents get the new skill and guide, and, if the release notes say so, `lb colab setup` for a new notebook.
 
 ## Development
 
 Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
 
-**Releases** (`.github/workflows/release.yml`): set `version` in `Cargo.toml` and move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under a heading for that version and date, merge, then tag that commit and push the tag:
+**Releases** (`.github/workflows/release.yml`): set `version` in `Cargo.toml`, merge, then tag that commit and push the tag. The GitHub Release is the changelog: its notes are generated from the PRs merged since the last tag, so a PR that changes the config, the HTTP API, `--json` or `state_dir` says what users must do under **Upgrade notes:** in its description, and those lines go at the top of the release notes:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
