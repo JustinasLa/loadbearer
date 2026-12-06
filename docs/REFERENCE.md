@@ -219,7 +219,7 @@ lb hosts; lb status; lb logs <id> -f; lb cancel <id>; lb drain laptop; lb enable
 
 Exit codes are stable: `lb run` exits with the job's own code; otherwise 69 daemon unreachable, 76 no eligible host, 78 config error, 124 timed out, 125 job setup failed, 130 cancelled, 255 connection lost on every retry. `batch`/`shard`/`each` exit 0 only if every job succeeded.
 
-API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 if the daemon has it), `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or none), `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/log?offset=N` (raw bytes; `x-lb-next-offset`, `x-lb-done`, `x-lb-state` and `x-lb-host` headers), `POST /watch` (`{"jobs":[{"id","offset"}],"wait_ms"}`: new output, base64, for whichever of the jobs has any), `POST /jobs/{id}/cancel`, `GET /jobs/{id}/out` (the job's `--out` files as a tar; `DELETE` drops them), `GET /hosts`, `POST /hosts/{name}/drain`, `POST /hosts/{name}/enable`, `GET /health` (`version`, plus `state_dir` and its `state_dir_free_mb`/`state_dir_total_mb`). Nothing polls on a timer: `wait_ms` (up to 25 s) on `GET /jobs/{id}`, on the log and on `/watch` makes the daemon hold the request until the job finishes or prints something, which is how the CLI follows jobs.
+API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 if the daemon has it), `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or none), `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/log?offset=N` (raw bytes; `x-lb-next-offset`, `x-lb-done`, `x-lb-state` and `x-lb-host` headers), `POST /watch` (`{"jobs":[{"id","offset"}],"wait_ms"}`: new output, base64, for whichever of the jobs has any), `POST /jobs/{id}/cancel`, `GET /jobs/{id}/out` (the job's `--out` files as a tar; `DELETE` drops them), `GET /hosts`, `POST /hosts/{name}/drain`, `POST /hosts/{name}/enable`, `GET /health` (`version`, plus `state_dir` and its `state_dir_free_mb`/`state_dir_total_mb`). Every answer carries the daemon's version in an `x-lb-version` header. Nothing polls on a timer: `wait_ms` (up to 25 s) on `GET /jobs/{id}`, on the log and on `/watch` makes the daemon hold the request until the job finishes or prints something, which is how the CLI follows jobs.
 
 ## Shell completions and man page
 
@@ -341,6 +341,23 @@ command -v lb                                     # prints nothing once every co
 ```
 
 If you ran `loginctl enable-linger` only for lb, `loginctl disable-linger` turns it off again.
+
+## Versions and upgrading
+
+loadbearer follows [semantic versioning](https://semver.org/). While it is 0.x, a minor release (0.1 to 0.2) may change the config, the HTTP API, the `--json` output or the files in `state_dir`; patch releases (0.1.0 to 0.1.1) don't. Every such change is listed in [CHANGELOG.md](../CHANGELOG.md) with what to do about it. From 1.0, only a major release breaks them.
+
+To upgrade, read the changelog entries since your version, install the new `lb` binary the way you installed the old one, then restart the daemon:
+
+```sh
+systemctl --user restart loadbearer   # the daemon keeps running the old binary until restarted
+lb doctor                             # its version check passes once both match
+```
+
+- The `lb` client and the daemon must run the same version. `lb` prints a warning on stderr (never on `--json` stdout) when they differ, and `lb doctor` fails its `version` check; a daemon too old to report its version gets no warning.
+- Restarting reruns jobs that were running from the start (see Daemon restarts under [Internals](#internals)), so restart when the queue is quiet if that matters.
+- Queued jobs and job history in `jobs.json` carry over: a new daemon reads the file an older one wrote. If it finds a job it can't read (after a downgrade, say), it skips that job, keeps the original file as `jobs.json.unreadable-<ms>` in `state_dir` and starts anyway.
+- The config is strict: an unknown key stops the daemon with an error naming it, so a typo doesn't go unnoticed. New keys always have defaults, so an old config works with a new daemon; a key that is renamed or removed is listed in the changelog. Going back to an older version means removing keys it doesn't know.
+- Hosts need nothing: the daemon sends them the scripts they run over ssh. Rerun `lb setup-agents` so agents get the new skill and guide, and, if the changelog says so, `lb colab setup` for a new notebook.
 
 ## Development
 
