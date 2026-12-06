@@ -68,8 +68,7 @@ jobs:
         run: |
           name=lb-${{ matrix.target }}
           mkdir -p "dist/$name"
-          cp target/${{ matrix.target }}/release/lb README.md deploy/loadbearer.service "dist/$name/"
-          cp examples/config.toml "dist/$name/config.example.toml"
+          cp target/${{ matrix.target }}/release/lb README.md "dist/$name/"
           for f in LICENSE*; do [ -f "$f" ] && cp "$f" "dist/$name/"; done
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
@@ -104,17 +103,16 @@ jobs:
           cat SHA256SUMS
           python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
           for _ in $(seq 50); do curl -fs http://127.0.0.1:8000/SHA256SUMS >/dev/null && break; sleep 0.2; done
-      - name: install.sh installs lb and the unit
+      - name: install.sh installs lb
         shell: bash
         run: |
-          export HOME=$RUNNER_TEMP/home XDG_CONFIG_HOME=
+          export HOME=$RUNNER_TEMP/home
           mkdir -p "$HOME"
           LB_BASE_URL=http://127.0.0.1:8000 sh install.sh
           "$HOME/.local/bin/lb" --version
-          if [ "$RUNNER_OS" = Linux ]; then
-            grep -q "ExecStart=$HOME/.local/bin/lb serve" "$HOME/.config/systemd/user/loadbearer.service"
-          fi
-          # again with a custom dir: replaces cleanly, keeps the existing unit
+          LB_BASE_URL=http://127.0.0.1:8000 sh install.sh   # replaces it cleanly
+          test "$(ls -A "$HOME/.local/bin")" = lb             # no leftovers
+          # a custom dir
           LB_BASE_URL=http://127.0.0.1:8000 LB_INSTALL_DIR="$HOME/bin" sh install.sh
           "$HOME/bin/lb" --version
       - name: install.sh refuses a bad checksum

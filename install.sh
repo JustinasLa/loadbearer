@@ -4,15 +4,13 @@
 #   curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh
 #
 # Detects the OS and CPU, downloads the matching archive, checks it against the
-# release's SHA256SUMS and installs `lb` into ~/.local/bin. On Linux it also
-# puts the systemd user unit in ~/.config/systemd/user/ (without enabling it)
-# unless one is there already.
+# release's SHA256SUMS and installs `lb` into ~/.local/bin. Nothing else:
+# `lb init` then writes the config and the systemd unit.
 #
 # Settings (environment variables):
 #   LB_VERSION       release tag to install, e.g. v0.1.0 (default: the latest release)
 #   LB_INSTALL_DIR   where `lb` goes (default: ~/.local/bin)
-#   LB_NO_SERVICE=1  don't install the systemd unit
-#   LB_REPO          GitHub repo to download from (default: JustinasLa/loadbearer)
+#   LB_REPO         GitHub repo to download from (default: JustinasLa/loadbearer)
 #   LB_BASE_URL      download from this URL instead of GitHub (a dir holding the
 #                    archives and SHA256SUMS; used by the release workflow's tests)
 set -eu
@@ -86,28 +84,9 @@ mv -f "$INSTALL_DIR/.lb.new" "$INSTALL_DIR/lb"
 ver=$("$INSTALL_DIR/lb" --version) || die "$INSTALL_DIR/lb was installed but does not run"
 say "installed $ver to $INSTALL_DIR/lb"
 
-unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-if [ "$os" = Linux ] && [ -z "${LB_NO_SERVICE:-}" ] && [ -f "$dir/loadbearer.service" ]; then
-    if [ -e "$unit_dir/loadbearer.service" ]; then
-        say "kept the existing $unit_dir/loadbearer.service"
-    else
-        mkdir -p "$unit_dir"
-        sed "s|%h/.local/bin/lb|$INSTALL_DIR/lb|" "$dir/loadbearer.service" >"$unit_dir/loadbearer.service"
-        say "installed the systemd user unit to $unit_dir/loadbearer.service (not enabled)"
-    fi
-fi
-
 case ":$PATH:" in
 *":$INSTALL_DIR:"*) ;;
 *) say "note: $INSTALL_DIR is not on your PATH; add it in your shell profile" ;;
 esac
-cat <<EOF
-
-Next steps:
-  mkdir -p ~/.config/loadbearer    # then write config.toml there, listing your machines:
-                                   # https://github.com/$REPO/blob/main/examples/config.toml
-EOF
-if [ "$os" = Linux ]; then
-    echo "  systemctl --user daemon-reload && systemctl --user enable --now loadbearer"
-fi
-echo "  lb doctor"
+echo
+echo "Next: lb init    # pick your machines; sets up the daemon and checks everything"
