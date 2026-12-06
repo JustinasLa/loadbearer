@@ -2,6 +2,12 @@
 
 Styled after T3 Code's environment map: near-black canvas with a dot grid,
 rounded nodes with icon tiles and status dots, green edges for work in use.
+
+social.svg is GitHub's social preview (Settings > General > Social preview).
+GitHub wants a PNG, so render it with Inter and JetBrains Mono installed, e.g.
+with chrome-headless-shell (Playwright ships one):
+    chrome-headless-shell --hide-scrollbars --window-size=1280,640 \\
+        --screenshot=docs/img/social.png file://$PWD/docs/img/social.svg
 """
 
 import html
@@ -406,6 +412,69 @@ def terminal():
     return "\n".join(out)
 
 
-for name, fn in [("hero", hero), ("how-it-works", how), ("terminal", terminal)]:
+# ---------------------------------------------------------------- social preview
+def social():
+    """GitHub's social preview card: the tagline beside a still of the hero map."""
+    W, H = 1280, 640
+    out = head(W, H, "loadbearer: turn the computers you already own into one big one")
+    out.append(f'<rect width="{W}" height="{H}" fill="{PANEL}"/><rect width="{W}" height="{H}" fill="url(#dots)"/>')
+    x0 = 80
+    # wordmark
+    out.append(f'<rect x="{x0}" y="86" width="44" height="44" rx="10" fill="{TILE}" stroke="{NODE_EDGE}"/>')
+    out.append(icon("network", x0 + 10, 98, 24, GREEN))
+    out.append(f'<text x="{x0 + 60}" y="117" class="s" font-size="26" font-weight="700" fill="{TEXT}">loadbearer</text>')
+    # tagline
+    for k, line in enumerate(["Turn the computers", "you already own", "into one big one."]):
+        fill = GREEN if k == 2 else TEXT
+        out.append(f'<text x="{x0 - 3}" y="{222 + k * 66}" class="s" font-size="56" font-weight="800" letter-spacing="-1.2" fill="{fill}">{line}</text>')
+    out.append(f'<text x="{x0}" y="402" class="s" font-size="21" fill="{MUTED}">Jobs go over SSH to whichever machine</text>')
+    out.append(f'<text x="{x0}" y="432" class="s" font-size="21" fill="{MUTED}">has free CPU or GPU.</text>')
+    # the command
+    fx, fy, fw, fh = x0, 486, 330, 52
+    out.append(f'<rect x="{fx}" y="{fy}" width="{fw}" height="{fh}" rx="12" fill="{FIELD}" stroke="{NODE_EDGE_HI}"/>')
+    out.append(f'<text x="{fx + 20}" y="{fy + 33}" class="m" font-size="18" fill="{BODY}"><tspan fill="{GREEN}">$</tspan> lb shard -n 40 -- ./sim</text>')
+
+    # machines: name, icon, kind, cores, busy elsewhere, jobs, kept free, GPU
+    mx, mw, mh, gap = 740, 460, 100, 22
+    machines = [
+        ("server", "server", "Linux server", 8, 0, 7, 1, None),
+        ("desktop", "monitor", "Windows PC", 16, 1, 15, 0, "RTX 2070 SUPER"),
+        ("laptop", "laptop", "Windows laptop", 22, 3, 18, 0, "RTX 4050 Laptop"),
+    ]
+    top = 186  # roughly level with the tagline and the command
+    ox, oy = fx + fw, fy + fh / 2
+    edges, labels, nodes = [], [], []
+    for i, (name, ic, kind, cores, ext, jobs, res, gpu) in enumerate(machines):
+        y = top + i * (mh + gap)
+        cy = y + mh / 2
+        p = f"M{ox} {oy} C {ox + 140} {oy}, {mx - 200} {cy}, {mx - 60} {cy} L{mx} {cy}"
+        edges.append(f'<path d="{p}" fill="none" stroke="{GREEN}" stroke-width="2.5"/>')
+        labels.append(pill_label(mx - 58, cy, f"{jobs} jobs"))
+        n = [f'<rect x="{mx}" y="{y}" width="{mw}" height="{mh}" rx="14" fill="{NODE}" stroke="{NODE_EDGE}"/>']
+        n.append(tile(mx + 18, y + 22, ic, GREEN, 36))
+        n.append(f'<text x="{mx + 70}" y="{y + 40}" class="s" font-size="19" font-weight="700" fill="{TEXT}">{name}</text>')
+        n.append(f'<text x="{mx + 70}" y="{y + 64}" class="s" font-size="15" fill="{MUTED}">{kind}</text>')
+        n.append(f'<text x="{mx + 70}" y="{y + 84}" class="s" font-size="14" fill="{DIM}">{cores} cores</text>')
+        cols, cell, cg = 11, 13, 4
+        gx = mx + mw - 20 - (cols * (cell + cg) - cg)
+        rows = (cores + cols - 1) // cols
+        block = rows * (cell + cg) - cg + (28 if gpu else 0)
+        gy = y + (mh - block) / 2
+        for c in range(cores):
+            r = f'x="{gx + (c % cols) * (cell + cg)}" y="{gy + (c // cols) * (cell + cg)}" width="{cell}" height="{cell}" rx="3"'
+            fill = ORANGE if c < ext else GREEN if c < ext + jobs else "url(#hatch)" if c >= cores - res else IDLE
+            n.append(f'<rect {r} fill="{fill}"/>')
+        if gpu:
+            bw = cols * (cell + cg) - cg
+            by = gy + block - 22
+            n.append(f'<rect x="{gx}" y="{by}" width="{bw}" height="22" rx="4" fill="{IDLE}"/>'
+                     f'<text x="{gx + 9}" y="{by + 15.5}" class="s" font-size="13" font-weight="600" fill="{MUTED}">GPU · {esc(gpu)}</text>')
+        nodes.append("".join(n))
+    out += edges + labels + nodes
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+for name, fn in [("hero", hero), ("how-it-works", how), ("terminal", terminal), ("social", social)]:
     with open(f"{OUT}/{name}.svg", "w") as f:
         f.write(fn())
