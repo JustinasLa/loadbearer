@@ -29,7 +29,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 ```
 
 ## Job flags (run, batch, shard, each)
-- `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and host names (`contabo`, `pc`, `laptop`) are tags, and so is each tool found on the host's PATH (`cargo`, `go`, `python3`, `node`, `docker`, `blender`; see TOOLS in `lb hosts`).
+- `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and each host's name (as in `lb hosts`) is a tag, and so is each tool found on the host's PATH (`cargo`, `go`, `python3`, `node`, `docker`, `blender`; see TOOLS in `lb hosts`).
 - `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with an NVIDIA GPU have the tag `gpu`.
 - `--mem SIZE` RAM each job needs free on its host (`512M`, `4G`): fuller hosts are skipped, and memory promised to jobs that just started counts until a probe shows it. `--gpu-mem SIZE` (with `--gpus`): only GPUs with at least that much memory. A job bigger than every host fails at once (exit 76) and says why.
 - `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
@@ -67,7 +67,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Ask for the tool the job needs, not an OS: `--requires cargo` for Rust, `--requires python3`, `--requires docker`. Not every machine has every tool; a tool no machine has fails at once with exit 76. A tool tag only means the command is on PATH: `docker` doesn't mean its daemon is running.
 - Blender on Windows: write output with `-o //frames/f_####` (blend-relative, in a subdir). A plain relative `-o` lands in `C:\`, and Git Bash rewrites a bare `//name`.
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
-- The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
+- A host (say, a laptop) may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
 - A daemon restart (every deploy) stops running jobs and runs them again from the start; each restart uses one of the job's `--retries`. Commands that follow jobs (run, logs -f, batch, shard, each) wait up to 60 s for the daemon to come back and carry on; after that they exit 69, and `lb logs 1a2b3c4d -f` picks the job up again.
 - Never interactive. If something fails, run `lb doctor` for exact fixes.
 
