@@ -6,7 +6,7 @@ use crate::api::{
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
 use crate::probe::{self, ProbeResult};
-use crate::scheduler::{self, Demand, HostView};
+use crate::scheduler::{self, Demand, GpuView, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
@@ -31,6 +31,10 @@ const CTL_SESSIONS: usize = 6;
 /// A GPU at or above this utilization, with no job of ours on it, is
 /// treated as busy with other work (a game, another render).
 const GPU_BUSY_UTIL: u32 = 50;
+/// A `--mem` job's memory stays promised on top of the probed free memory
+/// until a probe that began this long after the job started: by then the
+/// job has had time to allocate it and the probe shows it as used.
+const MEM_SETTLE: Duration = Duration::from_secs(10);
 /// How long a new worker may take to start its shell and report ready.
 const WORKER_READY: Duration = Duration::from_secs(30);
 /// How long a worker may take to answer the ping that checks its stdin.
@@ -68,6 +72,21 @@ impl Mode {
 }
 
 /// A worker waiting for a job. Dropping it closes the worker.
+/// Room that waiting jobs of one priority hold back on a host.
+#[derive(Clone, Copy, Default)]
+struct Claim {
+    cpus: u32,
+    gpus: u32,
+    mem_mb: u64,
+}
+
+/// Memory a running `--mem` job was promised on a host.
+struct MemHold {
+    job: String,
+    mb: u64,
+    since: Instant,
+}
+
 struct IdleWorker {
     id: u64,
     tx: mpsc::Sender<Assignment>,
@@ -141,6 +160,10 @@ struct HostRt {
     gpus_held: Vec<u32>,
     /// GPUs we held while the last probe ran: their load is ours.
     gpus_held_at_probe: Vec<u32>,
+    /// Memory promised to our running `--mem` jobs.
+    mem_holds: Vec<MemHold>,
+    /// When the last good probe began.
+    probe_began: Option<Instant>,
     mux: Vec<u32>,
     /// One lock per ssh pool so only one connection sets up its master.
     mux_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -176,6 +199,8 @@ impl HostRt {
             running: 0,
             gpus_held: Vec::new(),
             gpus_held_at_probe: Vec::new(),
+            mem_holds: Vec::new(),
+            probe_began: None,
             mux: Vec::new(),
             mux_locks: Vec::new(),
             ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -227,11 +252,34 @@ impl HostRt {
             })
     }
 
-    fn free_gpus(&self) -> Vec<u32> {
+    /// Total memory of GPU `idx`, 0 if unknown.
+    fn gpu_mem(&self, idx: u32) -> u64 {
+        self.probe
+            .as_ref()
+            .and_then(|p| p.gpus.iter().find(|g| g.index == idx))
+            .map_or(0, |g| g.mem_mb)
+    }
+
+    fn gpu_free(&self, idx: u32) -> bool {
+        !self.gpus_held.contains(&idx) && !self.gpu_busy_elsewhere(idx)
+    }
+
+    /// Free GPUs with at least `min_mb` of memory (unknown sizes count).
+    fn free_gpus(&self, min_mb: u64) -> Vec<u32> {
         self.gpu_ids()
             .into_iter()
-            .filter(|i| !self.gpus_held.contains(i) && !self.gpu_busy_elsewhere(*i))
+            .filter(|&i| self.gpu_free(i) && GpuView::fits(self.gpu_mem(i), min_mb))
             .collect()
+    }
+
+    /// Memory promised to `--mem` jobs that the last probe can't be trusted
+    /// to show yet (see [`scheduler::mem_free_for_jobs`]).
+    fn mem_unsettled(&self) -> u64 {
+        self.mem_holds
+            .iter()
+            .filter(|m| self.probe_began.is_none_or(|b| b < m.since + MEM_SETTLE))
+            .map(|m| m.mb)
+            .sum()
     }
 
     /// Config tags, plus `gpu` once a usable GPU has been found and the
@@ -277,13 +325,25 @@ impl HostRt {
         HostView {
             name: &self.cfg.name,
             schedulable: self.schedulable(),
+            probed: self.probe.is_some(),
             slots: self.slots().unwrap_or(0),
             reserve: self.cfg.reserve_cores,
             used: self.used,
             external: self.external(),
             tags: &self.tags,
-            gpus: self.gpu_ids().len() as u32,
-            gpus_free: self.free_gpus().len() as u32,
+            gpus: self
+                .gpu_ids()
+                .into_iter()
+                .map(|i| GpuView {
+                    mem_mb: self.gpu_mem(i),
+                    free: self.gpu_free(i),
+                })
+                .collect(),
+            mem_total_mb: self.probe.as_ref().map_or(0, |p| p.mem_total_mb),
+            mem_free_mb: scheduler::mem_free_for_jobs(
+                self.probe.as_ref().map_or(0, |p| p.mem_free_mb),
+                self.mem_unsettled(),
+            ),
             opt_in: self.opt_in.as_deref(),
         }
     }
@@ -353,12 +413,22 @@ impl HostRt {
             disk_free_mb: self.probe.as_ref().and_then(|p| p.disk_free_mb),
             disk_total_mb: self.probe.as_ref().and_then(|p| p.disk_total_mb),
             disk_low: self.disk_low(),
+            mem_total_mb: self
+                .probe
+                .as_ref()
+                .map(|p| p.mem_total_mb)
+                .filter(|m| *m > 0),
+            mem_reserved_mb: self.mem_unsettled(),
             load1: self.probe.as_ref().and_then(|p| p.load1),
             uname: self.probe.as_ref().map(|p| p.uname.clone()),
             tags: self.tags.clone(),
             tools: self.tools().to_vec(),
             gpus: self.gpu_infos(),
-            gpus_free: if view.schedulable { view.gpus_free } else { 0 },
+            gpus_free: if view.schedulable {
+                view.gpus_free(0)
+            } else {
+                0
+            },
             last_error: self.last_error.clone(),
             last_probe_secs_ago: self.probed_at.map(|t| t.elapsed().as_secs()),
             idle_workers: self.idle.len() as u32,
@@ -616,7 +686,6 @@ impl Daemon {
                         v.slots = u32::MAX / 2;
                     }
                     if h.probe.is_none() {
-                        v.gpus = u32::MAX / 2;
                         v.tags = tags;
                     }
                     v
@@ -631,21 +700,14 @@ impl Daemon {
                         "snapshot {id} is not on the daemon; upload it first (PUT /snapshots/{id})"
                     )));
                 }
-                let demand = Demand {
-                    cpus: spec.cpus(),
-                    gpus: spec.gpus(),
-                    requires: &spec.requires,
-                    avoid: &[],
-                };
+                let demand = demand(spec, &[]);
                 if !scheduler::placeable(&views, &demand) {
                     return Err(ApiErr::new(
                         422,
                         "no_eligible_host",
                         format!(
-                            "no configured host has tags {:?}, at least {} slot(s) and {} GPU(s); see `lb hosts` for hosts and tags{}",
-                            spec.requires,
-                            spec.cpus(),
-                            spec.gpus(),
+                            "{}, so the job could never start; see `lb hosts` for hosts, tags and memory{}",
+                            scheduler::unplaceable_reason(&views, &demand),
                             if views.iter().any(|v| v.opt_in.is_some()) {
                                 " (dedicated hosts such as Colab only take jobs that --requires them)"
                             } else {
@@ -879,6 +941,7 @@ impl Daemon {
     }
 
     async fn probe_host(self: Arc<Self>, idx: usize) {
+        let began = Instant::now();
         let (cfg, used_before, gpus_before) = {
             let mut inner = self.lock();
             let h = &mut inner.hosts[idx];
@@ -928,6 +991,7 @@ impl Daemon {
                 held.dedup();
                 h.gpus_held_at_probe = held;
                 h.probe = Some(p);
+                h.probe_began = Some(began);
                 h.refresh_tags();
                 h.probed_at = Some(Instant::now());
             }
@@ -985,12 +1049,12 @@ impl Daemon {
         // that doesn't fit yet doesn't stop the jobs behind it. Without a guard
         // that lets a wide job (say --cpus 8) wait forever: each slot that frees
         // goes to a small job further back. So a job that has to wait claims
-        // its cpus and GPUs on every host it could ever run on, and jobs of
+        // its cpus, GPUs and memory on every host it could ever run on, and jobs of
         // *lower* priority only start in the room left after those claims.
         // Jobs of the same priority still fill gaps around it, as before, and
         // nothing running is ever stopped.
-        // claims[host][priority] = (cpus, gpus) held by waiting jobs.
-        let mut claims = vec![[(0u32, 0u32); Priority::ALL.len()]; inner.hosts.len()];
+        // claims[host][priority] = what waiting jobs hold back there.
+        let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
         let mut waiting = VecDeque::with_capacity(inner.queue.len());
         while let Some(id) = inner.queue.pop_front() {
             if !room && !check_expiry {
@@ -1003,18 +1067,12 @@ impl Daemon {
                 continue;
             };
             let prio = job.spec.priority() as usize;
-            let demand = Demand {
-                cpus: job.spec.cpus(),
-                gpus: job.spec.gpus(),
-                requires: &job.spec.requires,
-                avoid: &job.hosts_tried,
-            };
+            let demand = demand(&job.spec, &job.hosts_tried);
             let picked = if room {
                 let mut views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
                 for (v, c) in views.iter_mut().zip(&claims) {
-                    for &(cpus, gpus) in &c[prio + 1..] {
-                        v.used = v.used.saturating_add(cpus);
-                        v.gpus_free = v.gpus_free.saturating_sub(gpus);
+                    for c in &c[prio + 1..] {
+                        v.hold_back(c.cpus, c.gpus, c.mem_mb);
                     }
                 }
                 scheduler::pick(&views, &demand)
@@ -1034,8 +1092,10 @@ impl Daemon {
                 } else {
                     for (h, c) in inner.hosts.iter().zip(claims.iter_mut()) {
                         if h.view().could_fit(&demand) {
-                            c[prio].0 = c[prio].0.saturating_add(demand.cpus);
-                            c[prio].1 = c[prio].1.saturating_add(demand.gpus);
+                            let c = &mut c[prio];
+                            c.cpus = c.cpus.saturating_add(demand.cpus);
+                            c.gpus = c.gpus.saturating_add(demand.gpus);
+                            c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
                         }
                     }
                     waiting.push_back(id);
@@ -1046,12 +1106,19 @@ impl Daemon {
             host.used += job.spec.cpus();
             host.running += 1;
             let gpus: Vec<u32> = host
-                .free_gpus()
+                .free_gpus(job.spec.gpu_mem_mb())
                 .into_iter()
                 .take(job.spec.gpus() as usize)
                 .collect();
             host.gpus_held.extend(&gpus);
             job.gpu_ids = gpus;
+            if job.spec.mem_mb() > 0 {
+                host.mem_holds.push(MemHold {
+                    job: id.clone(),
+                    mb: job.spec.mem_mb(),
+                    since: Instant::now(),
+                });
+            }
             let worker = host.idle.pop();
             let (tx, rx) = watch::channel(None);
             inner.stops.insert(id.clone(), tx);
@@ -1682,6 +1749,7 @@ impl Daemon {
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
             host.gpus_held.retain(|i| !job.gpu_ids.contains(i));
+            host.mem_holds.retain(|m| m.job != id);
             if inner.stopping && o.exit.is_none() {
                 // The attempt may still be running there. The job stays
                 // `running` in jobs.json, so the next daemon kills the
@@ -2160,6 +2228,18 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
     });
 }
 
+/// What the scheduler needs to know about a job.
+fn demand<'a>(spec: &'a JobSpec, avoid: &'a [String]) -> Demand<'a> {
+    Demand {
+        cpus: spec.cpus(),
+        gpus: spec.gpus(),
+        mem_mb: spec.mem_mb(),
+        gpu_mem_mb: spec.gpu_mem_mb(),
+        requires: &spec.requires,
+        avoid,
+    }
+}
+
 fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
     if spec.command.trim().is_empty() {
         return Err(ApiErr::bad("command is empty"));
@@ -2214,6 +2294,11 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
         return Err(ApiErr::bad(format!(
             "cwd {dir:?} must be a relative path without '..'"
         )));
+    }
+    if spec.gpu_mem_mb() > 0 && spec.gpus() == 0 {
+        return Err(ApiErr::bad(
+            "gpu_mem_mb needs gpus (--gpu-mem needs --gpus N)",
+        ));
     }
     Ok(())
 }
