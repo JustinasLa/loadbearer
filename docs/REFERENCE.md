@@ -268,7 +268,7 @@ The keys, `known_hosts`, `tunnel-guard`, `setup.json` and the notebook are in th
 
 ```sh
 systemctl --user disable --now loadbearer         # stops the daemon, its workers and ssh sessions
-rm -f ~/.config/systemd/user/loadbearer.service
+rm -f ~/.config/systemd/user/loadbearer.service ~/.config/systemd/user/loadbearer.service.bak
 systemctl --user daemon-reload
 rm -rf ~/.local/state/loadbearer                  # state_dir: logs, jobs.json, ssh sockets (mux/), snapshots, --out files
 rm -rf ~/.config/loadbearer                       # config.toml and colab/
