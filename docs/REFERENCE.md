@@ -5,7 +5,7 @@ The technical details behind the [README](../README.md): how scheduling and exec
 ## Install
 
 ```sh
-cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
+curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh
 sudo ln -sf ~/.local/bin/lb /usr/local/bin/lb        # so non-login shells (and agents) find it
 lb init                                             # config, systemd user service, then the doctor checks
 lb doctor                                           # checks everything again later, prints fixes
@@ -15,6 +15,29 @@ lb run --here -- 'cargo test'                       # this folder's tests on one
 lb run --gpus 1 -- 'nvidia-smi'                     # a job with a GPU to itself
 lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is free
 ```
+
+**install.sh** detects the OS and CPU, downloads `lb-<target>.tar.gz` from the latest [GitHub release](https://github.com/JustinasLa/loadbearer/releases), checks it against the release's `SHA256SUMS` (it stops on a mismatch) and installs `lb` into `~/.local/bin`, replacing an older one. It changes nothing else: `lb init` then writes the config and the systemd unit. Settings, as environment variables before `sh`:
+
+| Variable | Default | |
+|---|---|---|
+| `LB_VERSION` | latest release | a tag, e.g. `v0.1.0` |
+| `LB_INSTALL_DIR` | `~/.local/bin` | where `lb` goes |
+
+To read the script before running it: `curl -fsSLO https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh`, then `sh install.sh`.
+
+**Prebuilt targets**: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, so they run on any distro, including Alpine and old glibc), `aarch64-apple-darwin` and `x86_64-apple-darwin` (the CLI, to submit jobs to a daemon elsewhere with `--url`; macOS isn't a supported daemon or host yet, see [Limitations](#limitations)). Each release also has a `.sha256` per archive. An archive holds `lb` and `README.md`. There is no native Windows build: the daemon and CLI use Unix APIs. Windows machines don't need one to run jobs (they are reached over SSH), and you can run `lb` itself inside WSL.
+
+**From source** (Rust 1.85+ for edition 2024):
+
+```sh
+cargo install --locked --git https://github.com/JustinasLa/loadbearer   # puts lb in ~/.cargo/bin
+# or from a checkout:
+cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
+```
+
+Then `lb init` as above; the unit it writes runs whichever `lb` you started it with.
+
+**Updating**: run the install line again (or `cargo install` again), then `systemctl --user restart loadbearer`. If the binary moved (say from `~/.cargo/bin` to `~/.local/bin`), run `lb init --keep-config` instead. Queued jobs wait and running ones run again after it (see **Daemon restarts** below).
 
 ### `lb init`
 
@@ -295,6 +318,7 @@ systemctl --user daemon-reload
 rm -rf ~/.local/state/loadbearer                  # state_dir: logs, jobs.json, ssh sockets (mux/), snapshots, --out files
 rm -rf ~/.config/loadbearer                       # config.toml and colab/
 rm -f ~/.local/bin/lb                             # the binary
+cargo uninstall loadbearer                        # only if you used cargo install
 sudo rm -f /usr/local/bin/lb                      # only if you made that link (see Install)
 command -v lb                                     # prints nothing once every copy is gone
 ```
@@ -304,3 +328,11 @@ If you ran `loginctl enable-linger` only for lb, `loginctl disable-linger` turns
 ## Development
 
 Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
+
+**Releases** (`.github/workflows/release.yml`): set `version` in `Cargo.toml`, merge, then tag that commit and push the tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The workflow checks that the tag matches `Cargo.toml`, builds every target (`--locked`), smoke-tests the binaries, installs them through `install.sh` from a local web server (and checks it refuses a bad checksum), then publishes the GitHub Release with the archives, `.sha256` files and `SHA256SUMS`, and notes generated from the merged PRs. A tag with a `-` (`v0.2.0-rc.1`) makes a pre-release, which `latest` skips. Running the workflow by hand (Actions > Release > Run workflow), or a PR that changes it or `install.sh`, does everything except publish.

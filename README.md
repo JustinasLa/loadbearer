@@ -49,10 +49,12 @@ Each machine also reports which tools it has, so `--requires cargo` (or `python3
 ## Get started
 
 ```sh
-cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
+curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh   # prebuilt lb, checksum-verified
 lb init                         # pick your machines; starts the daemon and checks everything
 lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
+
+Prebuilt `lb` for Linux (x86_64, arm64) and macOS. Or from source: `cargo install --git https://github.com/JustinasLa/loadbearer`; [install details](docs/REFERENCE.md#install).
 
 ## Why not …?
 

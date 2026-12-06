@@ -1,0 +1,154 @@
+name: Release
+
+# A `v*` tag push builds lb for every target, tests install.sh against the
+# fresh archives and publishes a GitHub Release with the archives and
+# SHA256SUMS. A manual run (Actions > Release > Run workflow) or a PR that
+# touches this file or install.sh does the same builds and tests but never
+# publishes.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/release.yml", "install.sh"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds link musl statically, so one binary runs on any distro.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, run: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, run: true }
+          - { target: aarch64-apple-darwin, os: macos-latest, run: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, run: false }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: smoke test
+        if: matrix.run
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release/lb
+          "$bin" --version
+          "$bin" --help >/dev/null
+          if [ "$RUNNER_OS" = Linux ]; then
+            # must be a static binary: no dynamic loader, no libc dependency
+            file "$bin"
+            file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          fi
+      - name: package
+        shell: bash
+        run: |
+          name=lb-${{ matrix.target }}
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/lb README.md "dist/$name/"
+          for f in LICENSE*; do [ -f "$f" ] && cp "$f" "dist/$name/"; done
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lb-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  # Install from the fresh archives through install.sh, exactly as a user would,
+  # with a local web server standing in for the GitHub release.
+  install-test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: serve the archives
+        shell: bash
+        run: |
+          cd dist
+          cat *.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8000/SHA256SUMS >/dev/null && break; sleep 0.2; done
+      - name: install.sh installs lb
+        shell: bash
+        run: |
+          export HOME=$RUNNER_TEMP/home
+          mkdir -p "$HOME"
+          LB_BASE_URL=http://127.0.0.1:8000 sh install.sh
+          "$HOME/.local/bin/lb" --version
+          LB_BASE_URL=http://127.0.0.1:8000 sh install.sh   # replaces it cleanly
+          test "$(ls -A "$HOME/.local/bin")" = lb             # no leftovers
+          # a custom dir
+          LB_BASE_URL=http://127.0.0.1:8000 LB_INSTALL_DIR="$HOME/bin" sh install.sh
+          "$HOME/bin/lb" --version
+      - name: install.sh refuses a bad checksum
+        shell: bash
+        run: |
+          export HOME=$RUNNER_TEMP/home2
+          mkdir -p "$HOME"
+          cp dist/SHA256SUMS dist/SHA256SUMS.bak
+          awk '{ print "0000000000000000000000000000000000000000000000000000000000000000", $2 }' dist/SHA256SUMS.bak > dist/SHA256SUMS
+          if LB_BASE_URL=http://127.0.0.1:8000 sh install.sh; then
+            echo "::error::install.sh accepted a bad checksum"
+            exit 1
+          fi
+          test ! -e "$HOME/.local/bin/lb"
+          mv dist/SHA256SUMS.bak dist/SHA256SUMS
+
+  publish:
+    needs: [build, install-test]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat *.tar.gz.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          prerelease=
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $prerelease \
+            *.tar.gz *.sha256 SHA256SUMS
