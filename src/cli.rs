@@ -69,7 +69,7 @@ pub struct Cli {
 pub enum Cmd {
     /// First-run setup: write a config, install and start the daemon's systemd user service, run the checks.
     #[command(
-        after_help = "Examples:\n  lb init                                   # asks which ~/.ssh/config machines to add\n  lb init --yes --host pc=justpc --host laptop=justino:windows\n  lb init --keep-config                     # only (re)install and start the service\n\nEach --host is [NAME=]ALIAS[:linux|:windows]. Without :OS, lb asks the machine over ssh.\nExits 0 once the config and service are in place; the checks after it are a report."
+        after_help = "Examples:\n  lb init                                   # asks which ~/.ssh/config machines to add\n  lb init --yes --host pc=my-desktop --host laptop=my-laptop:windows\n  lb init --keep-config                     # only (re)install and start the service\n\nEach --host is [NAME=]ALIAS[:linux|:windows]. Without :OS, lb asks the machine over ssh.\nExits 0 once the config and service are in place; the checks after it are a report."
     )]
     Init(InitArgs),
     /// Run the coordinator daemon (normally via systemd: loadbearer.service).

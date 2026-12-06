@@ -703,12 +703,12 @@ mod tests {
 
     #[test]
     fn host_args() {
-        let h = parse_host_arg("pc=justpc:windows").unwrap();
+        let h = parse_host_arg("pc=my-desktop:windows").unwrap();
         assert_eq!(
             h,
             HostArg {
                 name: "pc".into(),
-                alias: "justpc".into(),
+                alias: "my-desktop".into(),
                 os: Some(Os::Windows)
             }
         );
@@ -740,7 +740,7 @@ mod tests {
     fn config_round_trips() {
         let hosts = [
             host("box", None, Os::Linux, OsSource::Local),
-            host("pc", Some("justpc"), Os::Windows, OsSource::Probed),
+            host("pc", Some("my-desktop"), Os::Windows, OsSource::Probed),
             host("gone", Some("asleep"), Os::Linux, OsSource::Assumed),
         ];
         let text = render_config(&hosts);
@@ -750,7 +750,7 @@ mod tests {
             panic!("three hosts: {text}")
         };
         assert!(b.is_local() && b.name == "box");
-        assert_eq!((p.ssh.as_deref(), p.os), (Some("justpc"), Os::Windows));
+        assert_eq!((p.ssh.as_deref(), p.os), (Some("my-desktop"), Os::Windows));
         assert_eq!((g.ssh.as_deref(), g.os), (Some("asleep"), Os::Linux));
         assert!(text.contains("could not ask this machine"));
         // No hosts at all is still a valid config.
