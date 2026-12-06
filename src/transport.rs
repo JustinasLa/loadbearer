@@ -237,7 +237,7 @@ mod tests {
     fn ssh_args_keep_batchmode_and_mux() {
         let to = SshDest {
             opts: vec!["-o".into(), "Port=22001".into()],
-            dest: "justpc".into(),
+            dest: "my-desktop".into(),
         };
         let a = ssh_args(
             &to,
@@ -249,7 +249,7 @@ mod tests {
         assert!(a.contains(&"ControlPath=/s/mux/%C-j1".to_string()));
         assert!(!a.iter().any(|x| x.contains("StrictHostKeyChecking")));
         assert_eq!(a[a.len() - 3], "Port=22001");
-        assert_eq!(a[a.len() - 2], "justpc");
+        assert_eq!(a[a.len() - 2], "my-desktop");
         assert_eq!(a[a.len() - 1], r"C:\PROGRA~1\Git\bin\bash.exe -s");
     }
 

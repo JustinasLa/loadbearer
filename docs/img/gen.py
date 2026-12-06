@@ -156,7 +156,7 @@ def hero():
     # machines: name, icon, kind, cores, jobs, busy elsewhere, kept free, cores taken over from pc
     mx, mw, mh = 740, 440, 86
     machines = [
-        ("contabo", "server", "Linux server · no GPU", 8, 4, 0, 1, 3),
+        ("server", "server", "Linux server · no GPU", 8, 4, 0, 1, 3),
         ("pc", "monitor", "Windows PC · 1 GPU", 16, 10, 0, 0, 0),
         ("laptop", "laptop", "Windows laptop · 1 GPU", 22, 10, 3, 0, 7),
     ]
@@ -274,7 +274,7 @@ def hero():
                     f'<text x="{x + 17}" y="{fy}" class="s" font-size="13" fill="{MUTED}">{label}</text>')
         x += wdt
 
-    out = head(W, H, "24 jobs split across contabo, pc and laptop while a training job runs on a Colab GPU; pc goes offline and its jobs move to contabo and laptop")
+    out = head(W, H, "24 jobs split across server, pc and laptop while a training job runs on a Colab GPU; pc goes offline and its jobs move to server and laptop")
     out.append("<style>@keyframes flow{to{stroke-dashoffset:-32}}@keyframes busy{0%,100%{opacity:.7}50%{opacity:1}}"
                ".flow{stroke-dasharray:6 26;animation:flow .9s linear infinite}.ext{animation:busy 2.4s ease-in-out infinite}"
                + "".join(a.rules) + "</style>")
@@ -319,7 +319,7 @@ def how():
             out.append(f'<text x="{ix + 18}" y="{iy + 148}" class="m" font-size="14" fill="{BODY}"><tspan fill="{GREEN}">$</tspan> lb run -- npm test</text>')
         elif i == 1:
             # name, icon, GPU use (None: no GPU), label, picked
-            rows = [("contabo", "server", None, "no GPU", False), ("pc", "monitor", 0.87, "GPU busy: a game", False),
+            rows = [("server", "server", None, "no GPU", False), ("pc", "monitor", 0.87, "GPU busy: a game", False),
                     ("laptop", "laptop", 0.0, "✓ GPU free", True), ("colab", "cloud", None, "paid: opt-in only", False)]
             for k, (name, ic, use, label, pick) in enumerate(rows):
                 ry = iy + k * 58
@@ -345,18 +345,18 @@ def how():
 # ---------------------------------------------------------------- terminal (real output)
 TERM = r"""$ lb hosts
 HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE
-contabo  online  linux    8      8(-1)  0     7     0.2   20.4G     -
+server   online  linux    8      8(-1)  0     7     0.2   20.4G     -
 pc       online  windows  16     16     0     15    1.9   5.3G      1/1 RTX 2070 SUPER 8G       1 core busy with other work
 laptop   online  windows  22     22     0     22    0.9   17.7G     1/1 RTX 4050 Laptop GPU 6G
 colab    online  linux    2      2      0     2     0.1   11.4G     1/1 Tesla T4 15G            only for --requires colab
 
 $ lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'
 lb: 24 shards
-[shard 4@contabo] simulated part 4/24
+[shard 4@server] simulated part 4/24
 [shard 2@pc] simulated part 2/24
 [shard 0@laptop] simulated part 0/24
 …
-24/24 succeeded; per host: contabo=4 laptop=12 pc=8
+24/24 succeeded; per host: laptop=12 pc=8 server=4
 
 $ lb shard --auto --gpus 1 -- 'nvidia-smi --query-gpu=name --format=csv,noheader'
 lb: 2 shards

@@ -54,7 +54,7 @@ A Windows machine can also lend its cores as a Linux host, through a WSL2 distro
 ```toml
 [[host]]
 name = "laptop-wsl"
-ssh = "justino"                               # the same alias as the Windows host
+ssh = "my-laptop"                             # the same alias as the Windows host
 os = "linux"
 shell = "wsl.exe -d Ubuntu-24.04 -- bash -s"  # jobs run inside the distro
 dedicated = true                              # same machine as "laptop": only take jobs that ask
@@ -154,7 +154,7 @@ lb run --repo https://github.com/me/app.git --requires cargo -- 'CARGO_TARGET_DI
 
 # Every machine once; pin to one machine with --requires <host>
 lb each -- 'uname -a'
-lb run --requires pc -- 'uname -a'
+lb run --requires desktop -- 'uname -a'
 
 # GPU work: each job gets a whole GPU to itself. --here sends the scene, --out brings the frame back
 lb run --here --requires blender --gpus 1 --out 'frames/*' -- 'blender -b scene.blend -o //frames/f_#### -f 1'

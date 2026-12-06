@@ -18,7 +18,7 @@
 <text x="420.0" y="359" class="s" font-size="13" fill="#9aa3ab">Most free CPU, or a GPU nothing else is using.</text>
 <rect x="432.0" y="80" width="336.0" height="48" rx="10" fill="#111519" stroke="#2f3439"/>
 <rect x="441.0" y="89" width="30" height="30" rx="7" fill="#141e27"/><g transform="translate(447.0,95.0) scale(0.75)" fill="none" stroke="#dbe1e7" stroke-width="1.70" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01M6 18h.01"/></g><circle cx="469.0" cy="117" r="4.5" fill="#00bc7d" stroke="#111519" stroke-width="2"/>
-<text x="482.0" y="109" class="s" font-size="13.5" font-weight="700" fill="#f1f3f5">contabo</text>
+<text x="482.0" y="109" class="s" font-size="13.5" font-weight="700" fill="#f1f3f5">server</text>
 <text x="756.0" y="109" class="s" font-size="12.5" font-weight="400" fill="#9aa3ab" text-anchor="end">no GPU</text>
 <rect x="432.0" y="138" width="336.0" height="48" rx="10" fill="#111519" stroke="#2f3439"/>
 <rect x="441.0" y="147" width="30" height="30" rx="7" fill="#141e27"/><g transform="translate(447.0,153.0) scale(0.75)" fill="none" stroke="#dbe1e7" stroke-width="1.70" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></g><circle cx="469.0" cy="175" r="4.5" fill="#00bc7d" stroke="#111519" stroke-width="2"/>

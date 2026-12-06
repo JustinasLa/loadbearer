@@ -9,18 +9,18 @@
 <text x="44" y="27" class="s" font-size="13" font-weight="600" fill="#f1f3f5">Terminal</text>
 <text x="22" y="76" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb hosts</tspan></text>
 <text x="22" y="97" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">HOST     STATUS  OS       CORES  SLOTS  USED  FREE  BUSY  MEM_FREE  GPU                         NOTE</tspan></text>
-<text x="22" y="118" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">contabo  <tspan fill="#00bc7d">online</tspan>  linux    8      8(-1)  0     7     0.2   20.4G     -</tspan></text>
+<text x="22" y="118" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">server   <tspan fill="#00bc7d">online</tspan>  linux    8      8(-1)  0     7     0.2   20.4G     -</tspan></text>
 <text x="22" y="139" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">pc       <tspan fill="#00bc7d">online</tspan>  windows  16     16     0     15    1.9   5.3G      1/1 RTX 2070 SUPER 8G       <tspan fill="#fe9a00">1 core busy with other work</tspan></tspan></text>
 <text x="22" y="160" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">laptop   <tspan fill="#00bc7d">online</tspan>  windows  22     22     0     22    0.9   17.7G     1/1 RTX 4050 Laptop GPU 6G</tspan></text>
 <text x="22" y="181" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">colab    <tspan fill="#00bc7d">online</tspan>  linux    2      2      0     2     0.1   11.4G     1/1 Tesla T4 15G            <tspan fill="#6f7981">only for --requires colab</tspan></tspan></text>
 <text x="22" y="202" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7"></tspan></text>
 <text x="22" y="223" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb shard -n 24 -- 'sleep 2; echo "simulated part $LB_SHARD/$LB_SHARDS"'</tspan></text>
 <text x="22" y="244" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: 24 shards</tspan></text>
-<text x="22" y="265" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 4@contabo]</tspan> <tspan fill="#dbe1e7">simulated part 4/24</tspan></text>
+<text x="22" y="265" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 4@server]</tspan> <tspan fill="#dbe1e7">simulated part 4/24</tspan></text>
 <text x="22" y="286" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 2@pc]</tspan> <tspan fill="#dbe1e7">simulated part 2/24</tspan></text>
 <text x="22" y="307" class="m" font-size="13" xml:space="preserve"><tspan fill="#60a5fa">[shard 0@laptop]</tspan> <tspan fill="#dbe1e7">simulated part 0/24</tspan></text>
 <text x="22" y="328" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7">…</tspan></text>
-<text x="22" y="349" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">24/24 succeeded; per host: contabo=4 laptop=12 pc=8</tspan></text>
+<text x="22" y="349" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">24/24 succeeded; per host: laptop=12 pc=8 server=4</tspan></text>
 <text x="22" y="370" class="m" font-size="13" xml:space="preserve"><tspan fill="#dbe1e7"></tspan></text>
 <text x="22" y="391" class="m" font-size="13" xml:space="preserve"><tspan fill="#00bc7d">$</tspan><tspan fill="#f1f3f5" font-weight="600"> lb shard --auto --gpus 1 -- 'nvidia-smi --query-gpu=name --format=csv,noheader'</tspan></text>
 <text x="22" y="412" class="m" font-size="13" xml:space="preserve"><tspan fill="#6f7981">lb: 2 shards</tspan></text>

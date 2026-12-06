@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn fills_my_machines_exactly_to_capacity() {
-        let mut hs = vec![h("contabo", 8), h("pc", 16), h("laptop", 22)];
+        let mut hs = vec![h("server", 8), h("pc", 16), h("laptop", 22)];
         hs[0].reserve = 1;
         let counts = place(&mut hs, 45, &one());
         assert_eq!(counts, vec![7, 16, 22]);
@@ -564,14 +564,14 @@ mod tests {
 
     #[test]
     fn job_bigger_than_any_host_is_unplaceable() {
-        let mut hs = vec![h("pc", 16), h("contabo", 8)];
+        let mut hs = vec![h("pc", 16), h("server", 8)];
         hs[0].mem_total = 16 * G;
         hs[1].mem_total = 24 * G;
         let d = mem(64 * G);
         assert!(!placeable(&views(&hs), &d));
         assert_eq!(
             unplaceable_reason(&views(&hs), &d),
-            "no host has 64G of RAM (the most is 24G on contabo)"
+            "no host has 64G of RAM (the most is 24G on server)"
         );
         // A host whose total is unknown, or that hasn't been probed, might fit.
         hs[0].mem_total = 0;
