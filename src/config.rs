@@ -83,6 +83,11 @@ pub struct HostConfig {
     /// tags (`--requires colab`). Defaults to on for Colab hosts.
     #[serde(default)]
     pub dedicated: Option<bool>,
+    /// Only take a job when no other eligible host has room for it.
+    /// Defaults to on for the machine the daemon runs on (no `ssh`), which
+    /// also runs the daemon and whatever else lives there.
+    #[serde(default)]
+    pub fallback: Option<bool>,
     /// A Google Colab runtime that dials in over a reverse ssh tunnel (see
     /// `lb colab setup`). Leave `ssh` out.
     #[serde(default)]
@@ -116,6 +121,10 @@ impl HostConfig {
 
     pub fn is_dedicated(&self) -> bool {
         self.dedicated.unwrap_or(self.colab.is_some())
+    }
+
+    pub fn is_fallback(&self) -> bool {
+        self.fallback.unwrap_or(self.is_local())
     }
 
     /// The ssh options and destination, or None for the local machine.
@@ -487,7 +496,8 @@ mod tests {
             (server.name.as_str(), desktop.name.as_str()),
             ("server", "desktop")
         );
-        assert!(server.is_local());
+        assert!(server.is_local() && server.is_fallback());
+        assert!(!desktop.is_fallback());
         assert_eq!(server.reserve_cores, 1);
         assert_eq!(server.shell(), "bash -s");
         assert_eq!(desktop.ssh.as_deref(), Some("my-desktop"));
@@ -541,8 +551,14 @@ mod tests {
         );
         assert!(d.opts.contains(&"StrictHostKeyChecking=yes".to_string()));
         assert!(h.shell().ends_with("exec bash -s"));
+        assert!(!h.is_fallback());
         let plain = Config::parse("[[host]]\nname='pc'\nssh='my-desktop'\n").unwrap();
         assert!(!plain.hosts[0].is_dedicated());
+        let f = Config::parse(
+            "[[host]]\nname='a'\nfallback=false\n[[host]]\nname='b'\nssh='b'\nfallback=true\n",
+        )
+        .unwrap();
+        assert!(!f.hosts[0].is_fallback() && f.hosts[1].is_fallback());
         assert_eq!(plain.hosts[0].ssh_dest().unwrap().dest, "my-desktop");
         for bad in [
             "[[host]]\nname='c'\nssh='x'\ncolab={port=22001}\n",

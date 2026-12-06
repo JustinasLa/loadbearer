@@ -20,5 +20,6 @@ The first public release, to be tagged 0.1.0.
 - For AI agents: `lb guide` prints a cheat sheet, `lb setup-agents` installs a skill for Claude Code, Codex and Antigravity, and `lb doctor` checks the setup and prints exact fixes.
 - `lb drain HOST` lasts across daemon restarts until `lb enable HOST`: the drained hosts are saved in `drained.json` in `state_dir`.
 - Upgrades: `lb` warns on stderr when the daemon runs another version, and `lb doctor` fails its `version` check. A daemon that finds jobs in `jobs.json` it can't read skips them, keeps the file as `jobs.json.unreadable-<ms>` and starts anyway, instead of losing the job history.
+- Overload awareness: a Linux host whose 1-minute load is above its core count (with CPU pressure from `/proc/pressure/cpu` confirming it where the kernel has PSI) gets no new jobs until the load drops, and `lb hosts` says why (`overloaded: load 17 on 8 cores`). The daemon's own machine is a `fallback` host by default: it only gets jobs no other host has room for (`fallback = false` turns that off).
 
 [Unreleased]: https://github.com/JustinasLa/loadbearer/commits/main

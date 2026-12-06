@@ -20,6 +20,11 @@ pub struct ProbeResult {
     pub mem_total_mb: u64,
     /// 1-minute load average (Linux only).
     pub load1: Option<f64>,
+    /// CPU pressure: the share of the last 10 seconds, in percent, in which
+    /// some task was waiting for a CPU (`/proc/pressure/cpu` `some avg10`).
+    /// Linux 4.20+ with PSI enabled; None elsewhere (WSL1, Windows).
+    #[serde(default)]
+    pub cpu_pressure: Option<f64>,
     pub uname: String,
     /// NVIDIA GPUs from nvidia-smi; empty when there is none or no driver.
     #[serde(default)]
@@ -68,6 +73,7 @@ const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -sr)"
 read -r l1 _ < /proc/loadavg && echo "load1 $l1"
+{ while read -r k a _; do [ "$k" = some ] && echo "cpu_some10 ${a#avg10=}"; done < /proc/pressure/cpu; } 2>/dev/null
 ma=; mf=0
 while read -r k v _; do case $k in MemAvailable:) ma=$v;; MemFree:|Buffers:|Cached:) mf=$((mf+v));; MemTotal:) echo "memtotal_kb $v";; esac; done < /proc/meminfo
 echo "memfree_kb ${ma:-$mf}"
@@ -133,6 +139,7 @@ fn parse_gpu(val: &str) -> Option<Gpu> {
 pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut cores = None;
     let mut load1 = None;
+    let mut cpu_pressure = None;
     let mut loadpct = None;
     let mut cpustat = None;
     let mut mem_kb = 0u64;
@@ -151,6 +158,12 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         match key {
             "cores" => cores = val.parse::<u32>().ok().filter(|c| *c > 0),
             "load1" => load1 = val.parse::<f64>().ok(),
+            "cpu_some10" => {
+                cpu_pressure = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|p| p.is_finite() && *p >= 0.0)
+            }
             "loadpct" => loadpct = val.parse::<f64>().ok(),
             "memfree_kb" => mem_kb = val.parse().unwrap_or(0),
             "memtotal_kb" => total_kb = val.parse().unwrap_or(0),
@@ -202,6 +215,7 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
         mem_free_mb: mem_kb / 1024,
         mem_total_mb: total_kb / 1024,
         load1,
+        cpu_pressure,
         uname,
         gpus,
         disk_free_mb: disk.map(|d| d.0),
@@ -251,7 +265,12 @@ mod tests {
         assert_eq!(p.mem_free_mb, 17408);
         assert_eq!(p.mem_total_mb, 24030);
         assert_eq!(p.load1, Some(2.5));
+        assert_eq!(p.cpu_pressure, None, "no PSI line");
         assert_eq!(p.uname, "Linux 6.8.0");
+        let p = parse_probe("cores 8\nload1 17.2\ncpu_some10 93.41\nlbprobe end\n").unwrap();
+        assert_eq!((p.load1, p.cpu_pressure), (Some(17.2), Some(93.41)));
+        let p = parse_probe("cores 8\ncpu_some10 junk\nlbprobe end\n").unwrap();
+        assert_eq!(p.cpu_pressure, None);
     }
 
     #[test]
@@ -307,6 +326,10 @@ mod tests {
         // The real /proc/meminfo: total and free both read.
         assert!(p.mem_total_mb > 0 && p.mem_free_mb > 0, "{p:?}");
         assert!(p.mem_free_mb <= p.mem_total_mb);
+        // CPU pressure is read where the kernel has PSI.
+        let psi = std::fs::read_to_string("/proc/pressure/cpu").is_ok();
+        assert_eq!(p.cpu_pressure.is_some(), psi, "{p:?}");
+        assert!(p.load1.is_some());
     }
 
     #[tokio::test]

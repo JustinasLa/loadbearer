@@ -1672,6 +1672,9 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         if h.gpus.iter().any(|g| g.state == "busy") {
             note.push("GPU busy with other work".to_string());
         }
+        if h.overloaded {
+            note.push(overload_note(h));
+        }
         if h.external > 0 {
             let s = if h.external == 1 { "" } else { "s" };
             note.push(format!("{} core{s} busy with other work", h.external));
@@ -1683,6 +1686,9 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         }
         if !h.opt_in.is_empty() {
             note.push(format!("only for --requires {}", h.opt_in.join("|")));
+        }
+        if h.fallback && hs.iter().any(|o| !o.fallback) {
+            note.push("used after the other hosts".into());
         }
         rows.push(vec![
             h.name.clone(),
@@ -1716,6 +1722,28 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         println!("daemon state dir {dir}: {} free", gb(Some(free)));
     }
     Ok(exit::OK)
+}
+
+/// `overloaded: load 17 on 8 cores, 94% CPU pressure`.
+fn overload_note(h: &HostInfo) -> String {
+    let mut s = format!(
+        "overloaded: load {} on {} cores",
+        fmt_load(h.load1.unwrap_or(0.0)),
+        h.cores.unwrap_or(0)
+    );
+    if let Some(p) = h.cpu_pressure {
+        s.push_str(&format!(", {p:.0}% CPU pressure"));
+    }
+    s
+}
+
+/// A load average without needless decimals: `17`, `8.5`.
+fn fmt_load(l: f64) -> String {
+    if l >= 10.0 {
+        format!("{l:.0}")
+    } else {
+        format!("{l:.1}")
+    }
 }
 
 /// MB as `12.3G`, or `-`.
@@ -1834,6 +1862,26 @@ pub fn subcommand_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_note_says_why() {
+        let mut h: HostInfo = serde_json::from_value(serde_json::json!({
+            "name": "contabo", "ssh": null, "os": "linux", "status": "online",
+            "enabled": true, "suspect": false, "cores": 8, "slots": null,
+            "reserve": 3, "used": 6, "running_jobs": 1, "external": 1, "free": 0,
+            "busy": 8.0, "mem_free_mb": null, "load1": 17.04, "uname": null,
+            "tags": [], "last_error": null, "last_probe_secs_ago": 3,
+            "overloaded": true, "cpu_pressure": 93.6,
+        }))
+        .unwrap();
+        assert_eq!(
+            overload_note(&h),
+            "overloaded: load 17 on 8 cores, 94% CPU pressure"
+        );
+        h.load1 = Some(8.53);
+        h.cpu_pressure = None;
+        assert_eq!(overload_note(&h), "overloaded: load 8.5 on 8 cores");
+    }
 
     #[test]
     fn durations() {

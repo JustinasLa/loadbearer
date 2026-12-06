@@ -291,6 +291,16 @@ pub struct HostInfo {
     #[serde(default)]
     pub mem_reserved_mb: u64,
     pub load1: Option<f64>,
+    /// `/proc/pressure/cpu` `some avg10` in percent (Linux with PSI).
+    #[serde(default)]
+    pub cpu_pressure: Option<f64>,
+    /// More runnable tasks than cores: load1 above the core count, with CPU
+    /// pressure (where known) confirming it. No new jobs until it drops.
+    #[serde(default)]
+    pub overloaded: bool,
+    /// Only gets jobs no other eligible host has room for.
+    #[serde(default)]
+    pub fallback: bool,
     pub uname: Option<String>,
     /// Every tag `--requires` matches: config tags, OS, host name, `gpu`,
     /// `colab` and the tools found on PATH.
