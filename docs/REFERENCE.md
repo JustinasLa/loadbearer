@@ -25,9 +25,9 @@ lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is 
 
 To read the script before running it: `curl -fsSLO https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh`, then `sh install.sh`.
 
-**Prebuilt targets**: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, so they run on any distro, including Alpine and old glibc), `aarch64-apple-darwin` and `x86_64-apple-darwin` (the CLI, to submit jobs to a daemon elsewhere with `--url`; macOS isn't a supported daemon or host yet, see [Limitations](#limitations)). Each release also has a `.sha256` per archive. An archive holds `lb` and `README.md`. There is no native Windows build: the daemon and CLI use Unix APIs. Windows machines don't need one to run jobs (they are reached over SSH), and you can run `lb` itself inside WSL.
+**Prebuilt targets**: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (static, so they run on any distro, including Alpine and old glibc), `aarch64-apple-darwin` and `x86_64-apple-darwin` (the CLI, to submit jobs to a daemon elsewhere with `--url`; macOS isn't a supported daemon or host yet, see [Limitations](#limitations)). Each release also has a `.sha256` per archive. An archive holds `lb` and `README.md`. There is no prebuilt Windows archive yet. The client builds on Windows from source (CI checks it; see [Requirements](#requirements)), but the daemon needs Linux. Windows machines don't need `lb` to run jobs (they are reached over SSH), and you can also run `lb` inside WSL.
 
-**From source** (Rust 1.85+ for edition 2024):
+**From source** (Rust 1.88 or newer):
 
 ```sh
 cargo install --locked --git https://github.com/JustinasLa/loadbearer   # puts lb in ~/.cargo/bin

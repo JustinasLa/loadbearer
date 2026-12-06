@@ -51,7 +51,7 @@ Each machine also reports which tools it has, so `--requires cargo` (or `python3
 - One always-on Linux machine with systemd runs the daemon. It can run jobs too.
 - Every other machine needs passwordless ssh key login from that machine, and bash: Linux as it comes, Windows with [Git for Windows](https://gitforwindows.org/) (WSL distros work too). Macs can't run jobs yet.
 - The `lb` command itself runs on Linux, macOS and Windows.
-- Building it needs Rust 1.88 or newer.
+- Prebuilt binaries cover Linux and macOS. Building from source needs Rust 1.88 or newer.
 
 Full detail and the support matrix: [reference](docs/REFERENCE.md#requirements).
 
