@@ -3,6 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh
 #
+# Linux, macOS, and Windows in Git Bash (PowerShell users: install.ps1).
+#
 # Detects the OS and CPU, downloads the matching archive, checks it against the
 # release's SHA256SUMS and installs `lb` into ~/.local/bin. Nothing else:
 # `lb init` then writes the config and the systemd unit.
@@ -29,10 +31,18 @@ x86_64 | amd64) arch=x86_64 ;;
 aarch64 | arm64) arch=aarch64 ;;
 *) die "no prebuilt lb for CPU '$arch'; build from source: cargo install --git https://github.com/$REPO" ;;
 esac
+exe=lb
+ext=tar.gz
 case "$os" in
 Linux) target=$arch-unknown-linux-musl ;;
 Darwin) target=$arch-apple-darwin ;;
-*) die "no prebuilt lb for '$os'; on Windows, install it inside WSL. Or build from source: cargo install --git https://github.com/$REPO" ;;
+MINGW* | MSYS* | CYGWIN*)
+    # Windows on Arm runs the x86_64 build under emulation.
+    target=x86_64-pc-windows-msvc
+    exe=lb.exe
+    ext=zip
+    ;;
+*) die "no prebuilt lb for '$os'; build from source: cargo install --git https://github.com/$REPO" ;;
 esac
 
 if [ -n "${LB_BASE_URL:-}" ]; then
@@ -42,7 +52,7 @@ elif [ "$VERSION" = latest ]; then
 else
     base=https://github.com/$REPO/releases/download/$VERSION
 fi
-asset=lb-$target.tar.gz
+asset=lb-$target.$ext
 
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
@@ -72,17 +82,33 @@ got=$(sha256 "$tmp/$asset")
 [ "$got" = "$want" ] || die "checksum mismatch for $asset: expected $want, got $got"
 say "checksum OK"
 
-tar -xzf "$tmp/$asset" -C "$tmp"
+if [ "$ext" = zip ]; then
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$tmp/$asset" -d "$tmp"
+    else
+        powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(cygpath -w "$tmp/$asset")' -DestinationPath '$(cygpath -w "$tmp")'" ||
+            die "could not unpack $asset"
+    fi
+else
+    tar -xzf "$tmp/$asset" -C "$tmp"
+fi
 dir=$tmp/lb-$target
-[ -f "$dir/lb" ] || die "archive has no lb-$target/lb"
+[ -f "$dir/$exe" ] || die "archive has no lb-$target/$exe"
 
 mkdir -p "$INSTALL_DIR"
+dest=$INSTALL_DIR/$exe
 # Copy then rename, so a running daemon keeps its old binary until it restarts.
-cp "$dir/lb" "$INSTALL_DIR/.lb.new"
+cp "$dir/$exe" "$INSTALL_DIR/.lb.new"
 chmod 755 "$INSTALL_DIR/.lb.new"
-mv -f "$INSTALL_DIR/.lb.new" "$INSTALL_DIR/lb"
-ver=$("$INSTALL_DIR/lb" --version) || die "$INSTALL_DIR/lb was installed but does not run"
-say "installed $ver to $INSTALL_DIR/lb"
+if [ "$exe" = lb.exe ] && [ -e "$dest" ]; then
+    # Windows can't replace a running .exe, but it can rename one.
+    rm -f "$INSTALL_DIR/.lb.old.exe" 2>/dev/null || true
+    mv -f "$dest" "$INSTALL_DIR/.lb.old.exe"
+fi
+mv -f "$INSTALL_DIR/.lb.new" "$dest"
+rm -f "$INSTALL_DIR/.lb.old.exe" 2>/dev/null || true
+ver=$("$dest" --version) || die "$dest was installed but does not run"
+say "installed $ver to $dest"
 
 case ":$PATH:" in
 *":$INSTALL_DIR:"*) ;;
