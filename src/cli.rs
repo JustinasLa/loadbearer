@@ -143,6 +143,24 @@ pub enum Cmd {
         after_help = "Examples:\n  lb colab setup\n  lb colab secret\n  lb colab notebook -o loadbearer-colab.ipynb"
     )]
     Colab(ColabCmd),
+    /// Print a shell completion script to stdout.
+    #[command(
+        after_help = "Examples:\n  lb completions bash > ~/.local/share/bash-completion/completions/lb\n  lb completions zsh > ~/.zfunc/_lb\n  lb completions fish > ~/.config/fish/completions/lb.fish"
+    )]
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Print the lb(1) man page (roff), or write it and one page per subcommand to a dir.
+    #[command(
+        hide = true,
+        after_help = "Examples:\n  lb man | man -l -\n  lb man --dir ~/.local/share/man/man1"
+    )]
+    Man {
+        /// Write lb.1 and lb-<command>.1 here (created if missing) instead of printing lb.1.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -631,6 +649,11 @@ pub async fn run_cli(cli: Cli) -> i32 {
         Cmd::Doctor => Ok(crate::doctor::run(&ctx).await),
         Cmd::SetupAgents(a) => crate::agents::run(&ctx, a),
         Cmd::Colab(c) => colab(&ctx, c),
+        Cmd::Completions { shell } => {
+            completions(shell, &mut std::io::stdout());
+            Ok(exit::OK)
+        }
+        Cmd::Man { dir } => man(&ctx, dir),
     };
     match res {
         Ok(code) => code,
@@ -643,6 +666,39 @@ pub async fn run_cli(cli: Cli) -> i32 {
             f.code
         }
     }
+}
+
+/// Write `shell`'s completion script for `lb`. Host names and job ids are not
+/// completed: they live in the daemon, and clap's dynamic completion is unstable.
+pub fn completions(shell: clap_complete::Shell, out: &mut dyn Write) {
+    clap_complete::generate(shell, &mut Cli::command(), "lb", out);
+}
+
+/// Write the `lb(1)` man page. Built from the clap definitions at run time, so a
+/// prebuilt binary carries its own page and it never drifts from `--help`.
+pub fn man_page(out: &mut dyn Write) -> std::io::Result<()> {
+    clap_mangen::Man::new(Cli::command()).render(out)
+}
+
+/// Write `lb.1` and one `lb-<command>.1` page per visible subcommand into `dir`.
+pub fn man_pages_to(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    clap_mangen::generate_to(Cli::command(), dir)
+}
+
+fn man(ctx: &Ctx, dir: Option<PathBuf>) -> R<i32> {
+    let fail = |e: std::io::Error| Fail::new(exit::FAILED, format!("cannot write man pages: {e}"));
+    let Some(dir) = dir else {
+        man_page(&mut std::io::stdout()).map_err(fail)?;
+        return Ok(exit::OK);
+    };
+    man_pages_to(&dir).map_err(fail)?;
+    if ctx.json {
+        print_json(&serde_json::json!({ "dir": dir }));
+    } else {
+        println!("wrote man pages to {}", dir.display());
+    }
+    Ok(exit::OK)
 }
 
 fn colab(ctx: &Ctx, c: ColabCmd) -> R<i32> {
@@ -1758,10 +1814,12 @@ async fn set_host(ctx: &Ctx, name: &str, enabled: bool) -> R<i32> {
     Ok(exit::OK)
 }
 
-/// All subcommand names, for docs tests.
+/// All visible subcommand names, for docs tests (hidden ones like `lb man` are
+/// documented in docs/REFERENCE.md instead).
 pub fn subcommand_names() -> Vec<String> {
     Cli::command()
         .get_subcommands()
+        .filter(|s| !s.is_hide_set())
         .map(|s| s.get_name().to_string())
         .collect()
 }
@@ -1811,6 +1869,35 @@ mod tests {
             v.insert(3, "1G");
             assert!(Cli::try_parse_from(&v).is_ok(), "{v:?}");
         }
+    }
+
+    #[test]
+    fn completions_generate_for_every_shell() {
+        use clap::ValueEnum;
+        for &shell in clap_complete::Shell::value_variants() {
+            let mut out = Vec::new();
+            completions(shell, &mut out);
+            let script = String::from_utf8(out).unwrap();
+            assert!(script.contains("setup-agents"), "{shell}: {script}");
+        }
+    }
+
+    #[test]
+    fn man_page_renders() {
+        let mut out = Vec::new();
+        man_page(&mut out).unwrap();
+        let page = String::from_utf8(out).unwrap();
+        assert!(page.contains(".TH lb 1"), "{page}");
+        assert!(page.contains("setup\\-agents"), "{page}");
+        assert!(!subcommand_names().contains(&"man".to_string()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("man1");
+        man_pages_to(&sub).unwrap();
+        for page in ["lb.1", "lb-run.1", "lb-colab-setup.1", "lb-completions.1"] {
+            assert!(sub.join(page).is_file(), "{page} missing");
+        }
+        assert!(!sub.join("lb-man.1").exists(), "hidden command got a page");
     }
 
     #[test]
