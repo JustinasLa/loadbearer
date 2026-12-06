@@ -477,17 +477,20 @@ mod tests {
     #[test]
     fn example_config_parses() {
         let cfg = Config::parse(include_str!("../examples/config.toml")).unwrap();
-        let [contabo, pc, _laptop] = &cfg.hosts[..] else {
+        let [server, desktop, _laptop] = &cfg.hosts[..] else {
             panic!("three hosts");
         };
-        assert_eq!((contabo.name.as_str(), pc.name.as_str()), ("contabo", "pc"));
-        assert!(contabo.is_local());
-        assert_eq!(contabo.reserve_cores, 1);
-        assert_eq!(contabo.shell(), "bash -s");
-        assert_eq!(pc.ssh.as_deref(), Some("justpc"));
-        assert_eq!(pc.os, Os::Windows);
-        assert_eq!(pc.shell(), WINDOWS_GIT_BASH);
-        assert!(pc.all_tags().contains(&"windows".to_string()));
+        assert_eq!(
+            (server.name.as_str(), desktop.name.as_str()),
+            ("server", "desktop")
+        );
+        assert!(server.is_local());
+        assert_eq!(server.reserve_cores, 1);
+        assert_eq!(server.shell(), "bash -s");
+        assert_eq!(desktop.ssh.as_deref(), Some("my-desktop"));
+        assert_eq!(desktop.os, Os::Windows);
+        assert_eq!(desktop.shell(), WINDOWS_GIT_BASH);
+        assert!(desktop.all_tags().contains(&"windows".to_string()));
     }
 
     #[test]
@@ -535,9 +538,9 @@ mod tests {
         );
         assert!(d.opts.contains(&"StrictHostKeyChecking=yes".to_string()));
         assert!(h.shell().ends_with("exec bash -s"));
-        let plain = Config::parse("[[host]]\nname='pc'\nssh='justpc'\n").unwrap();
+        let plain = Config::parse("[[host]]\nname='pc'\nssh='my-desktop'\n").unwrap();
         assert!(!plain.hosts[0].is_dedicated());
-        assert_eq!(plain.hosts[0].ssh_dest().unwrap().dest, "justpc");
+        assert_eq!(plain.hosts[0].ssh_dest().unwrap().dest, "my-desktop");
         for bad in [
             "[[host]]\nname='c'\nssh='x'\ncolab={port=22001}\n",
             "[[host]]\nname='c'\ncolab={port=22}\n",
