@@ -15,10 +15,11 @@ RestartSec=3
 Environment=RUST_LOG=info
 # Jobs on the local host inherit this PATH (cargo lives in ~/.cargo/bin).
 Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-# SIGTERM goes to lb alone: it stops its running jobs on every host (they run
-# again after the restart) and saves its state, within 15 s. Then systemd
-# kills whatever is left (ssh sessions, local job shells).
-KillMode=mixed
+# SIGTERM goes to lb alone: it saves its state and exits, leaving running jobs
+# running on every host (this one too), and the next daemon picks them up.
+# So systemd must not kill what is left in the unit: jobs on this machine run
+# in it. `systemctl --user stop` therefore doesn't stop jobs; `lb cancel` does.
+KillMode=process
 TimeoutStopSec=30
 
 [Install]

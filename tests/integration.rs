@@ -484,7 +484,7 @@ async fn log_requests_wait_for_output() {
     let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
     let j = f
         .client
-        .submit(&spec("sleep 0.4; echo hi; sleep 0.4; echo bye"))
+        .submit(&spec("sleep 0.4; echo hi; sleep 1; echo bye"))
         .await
         .unwrap();
     let t = Instant::now();
@@ -515,14 +515,15 @@ async fn log_requests_wait_for_output() {
     assert_eq!(chunks.len(), 2, "{chunks:?}");
     assert_eq!(chunks[0].0, "hi\n");
     assert_eq!(chunks[1].0, "bye\n");
-    // "bye" is printed 0.4 s after "hi", so "hi" streamed out well before it.
-    // Measured between the lines, not from submit: starting the job takes a
-    // while on a busy machine or WSL1.
+    // "bye" is printed 1 s after "hi", so "hi" streamed out well before it.
+    // Measured between the lines, not from submit: starting the job (and
+    // the tee its output goes through) takes a while on a busy machine or
+    // WSL1, where a late tee once read both lines at once after 0.4 s.
     assert!(
-        chunks[1].1 - chunks[0].1 > Duration::from_millis(250),
+        chunks[1].1 - chunks[0].1 > Duration::from_millis(500),
         "{chunks:?}"
     );
-    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(t.elapsed() < Duration::from_secs(8));
     assert_eq!(state, "succeeded");
 }
 
@@ -1304,7 +1305,7 @@ fn saved_jobs(dir: &Path) -> Vec<Job> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn running_job_runs_again_after_a_daemon_restart() {
+async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     let dir = tempfile::tempdir().unwrap();
     let toml = config(dir.path(), &[("h", 2, bash())], "");
     let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
@@ -1312,19 +1313,26 @@ async fn running_job_runs_again_after_a_daemon_restart() {
         .unwrap();
     let c1 = Client::new(&format!("http://{addr}"), None);
     wait_online(&c1, 1).await;
-    // The first attempt hangs; the second one finishes.
-    let sleep = format!("sleep 41.{}", std::process::id());
-    let m = dir.path().join("first-ran");
-    let cmd = format!(
-        "if [ -e '{m}' ]; then echo second; exit 0; fi; touch '{m}'; echo first; {sleep}; echo survived",
-        m = m.display()
-    );
-    let id = c1.submit(&spec(&cmd)).await.unwrap().id;
+    // Both jobs wait for `go`, which appears only once the next daemon runs.
+    let go = dir.path().join("go");
+    let tag = format!("sleep 0.{}", std::process::id());
+    let wait_go = format!("while [ ! -e '{}' ]; do {tag}; done", go.display());
+    let mut s = spec(&format!(
+        "echo first; {wait_go}; echo second; echo kept > res.txt; exit 3"
+    ));
+    // No retries: running it again would end it as an error.
+    s.retries = Some(0);
+    s.out = vec!["res.txt".into()];
+    let id = c1.submit(&s).await.unwrap().id;
+    let mut s = spec(&format!("{wait_go}; echo \"token has ${{#TOKEN}} chars\""));
+    s.secrets.0.insert("TOKEN".into(), "abcdef".into());
+    let secret_id = c1.submit(&s).await.unwrap().id;
     let t = Instant::now();
     while !log(&c1, &id).await.contains("first") {
         assert!(t.elapsed() < Duration::from_secs(15), "never started");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    wait_running(&c1, &secret_id).await;
 
     // The next daemon will listen here. A client follows the job there
     // through the restart, starting while nothing listens.
@@ -1337,36 +1345,80 @@ async fn running_job_runs_again_after_a_daemon_restart() {
     let follow_id = id.clone();
     let follower = tokio::spawn(async move { c2.wait(&follow_id).await });
 
-    // A clean stop (SIGTERM) kills the attempt and saves the job as queued.
+    // A clean stop (SIGTERM) leaves the jobs running and saves where their
+    // output got to.
+    let t = Instant::now();
     first.shutdown(Duration::from_secs(15)).await;
-    assert!(!pgrep(&sleep), "the first attempt is still running");
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "the stop took {:?}",
+        t.elapsed()
+    );
+    // The job is between two sleeps now and then (slow forks on WSL1).
+    let t = Instant::now();
+    while !pgrep(&tag) {
+        assert!(t.elapsed() < Duration::from_secs(3), "the job was stopped");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let saved = saved_jobs(dir.path());
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].state, JobState::Queued, "{saved:?}");
-    assert_eq!(saved[0].attempts, 1);
-    assert_eq!(saved[0].exit_code, None);
+    assert_eq!(saved.len(), 2);
+    for j in &saved {
+        assert_eq!(j.state, JobState::Running, "{saved:?}");
+        assert_eq!(j.attempts, 1);
+    }
+    let attempts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("state/attempts.json")).unwrap())
+            .unwrap();
+    assert_eq!(attempts[&id]["offset"], "first\n".len(), "{attempts}");
 
     let toml = toml.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
     let (_, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
         .await
         .unwrap();
+    let c = Client::new(&format!("http://127.0.0.1:{port}"), None);
+    let t = Instant::now();
+    while !log(&c, &id).await.contains("picking the job up there") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never picked up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::write(&go, "").unwrap();
     let done = tokio::time::timeout(Duration::from_secs(40), follower)
         .await
         .expect("the follower never finished")
         .unwrap()
         .expect("the follower gave up");
-    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
-    assert_eq!(done.attempts, 2);
-    let c = Client::new(&format!("http://127.0.0.1:{port}"), None);
+    // The same attempt ran to its end: no retry used, its exit code and
+    // `--out` files came back.
+    assert_eq!(done.state, JobState::Failed, "{done:?}");
+    assert_eq!(done.exit_code, Some(3));
+    assert_eq!(done.attempts, 1);
+    assert!(done.out_bytes.is_some(), "{done:?}");
     let text = log(&c, &id).await;
     assert!(text.starts_with("first\n"), "{text}");
-    assert!(text.contains("[lb] the daemon is stopping"), "{text}");
+    assert_eq!(text.matches("first").count(), 1, "{text}");
+    assert!(text.contains("the job keeps running on h"), "{text}");
     assert!(
-        text.contains("runs again when the daemon is back"),
+        text.contains("the daemon restarted during attempt 1 on h; picking the job up there"),
         "{text}"
     );
-    assert!(text.ends_with("second\n"), "{text}");
-    assert!(!text.contains("survived"), "{text}");
+    assert!(text.contains("second\n"), "{text}");
+    // The job with a secret didn't need it again.
+    let done = wait_done(&c, &secret_id, 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 1);
+    assert!(log(&c, &secret_id).await.contains("token has 6 chars"));
+    // Nothing is left on the host once the daemon is done with the jobs.
+    let t = Instant::now();
+    while std::fs::read_dir(dir.path().join("h/run")).unwrap().count() > 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "left behind: {:?}",
+            std::fs::read_dir(dir.path().join("h/run"))
+                .unwrap()
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Start a process in its own group that outlives its parent, as a job does
@@ -1503,7 +1555,7 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
         assert!(t.elapsed() < Duration::from_secs(15), "never tried");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(c.job("0ff11e00").await.unwrap().state, JobState::Queued);
+    assert_eq!(c.job("0ff11e00").await.unwrap().state, JobState::Running);
     d.flush();
     let saved = saved_jobs(dir.path());
     let waiting = saved.iter().find(|j| j.id == "0ff11e00").unwrap();

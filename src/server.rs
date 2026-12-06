@@ -455,12 +455,13 @@ pub async fn start(cfg: Config) -> Result<(SocketAddr, Arc<Daemon>)> {
     Ok((addr, d))
 }
 
-/// How long a stopping daemon waits for running jobs to confirm they were
-/// stopped. Keep it under `TimeoutStopSec` in deploy/loadbearer.service.
+/// How long a stopping daemon waits for running jobs to let go (their
+/// sessions are closed and the jobs left running for the next daemon).
+/// Keep it under `TimeoutStopSec` in deploy/loadbearer.service.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
-/// `lb serve`: run until SIGINT/SIGTERM, then stop the running jobs so they
-/// run again after the restart. A second signal exits at once.
+/// `lb serve`: run until SIGINT/SIGTERM, then save the state and leave the
+/// running jobs running for the next daemon. A second signal exits at once.
 pub async fn serve(cfg: Config) -> Result<()> {
     if cfg.hosts.is_empty() {
         anyhow::bail!("the config has no [[host]] entries");

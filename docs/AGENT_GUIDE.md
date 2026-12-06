@@ -38,7 +38,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `--here` send the current git working tree (committed, uncommitted and untracked files; not ignored ones) and start in the same subdirectory. Max 256 MB compressed; cached per host, so reruns of an unchanged tree send nothing. `$LB_CACHE` is then per local repo.
 - `--out GLOB` (repeatable) copy matching files (relative to where the job started; `**` recurses, `*` skips dotfiles) back when the job ends, also when it fails, into `--out-dir DIR` (default `.`); batch/shard/each put each job's files in `job-N/`, `shard-N/` or `HOST/`. Max 256 MB per job. Not on cancel or timeout.
 - `--repo URL --rev REV` check out pushed code into the job dir instead · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
-- `--secret NAME` (repeatable) passes your `$NAME` to the job without saving or showing it: `lb status`/`--json` show `NAME=***`. Use it for tokens instead of `--env`. `--secret NAME=VALUE` works too but lands in shell history. A queued job with secrets fails (`error_kind` `secrets_lost`) if the daemon restarts before it runs: resubmit it.
+- `--secret NAME` (repeatable) passes your `$NAME` to the job without saving or showing it: `lb status`/`--json` show `NAME=***`. Use it for tokens instead of `--env`. `--secret NAME=VALUE` works too but lands in shell history. A queued job with secrets fails (`error_kind` `secrets_lost`) if the daemon restarts before it runs, and so does a running one that must run again after a restart: resubmit it.
 - `--cache-key NAME` share `$LB_CACHE` under this name instead of per repo (`[A-Za-z0-9_.-]`).
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
@@ -69,7 +69,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Blender on Windows: write output with `-o //frames/f_####` (blend-relative, in a subdir). A plain relative `-o` lands in `C:\`, and Git Bash rewrites a bare `//name`.
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. Shared jobs (`--gpus 0.5`) get `XLA_PYTHON_CLIENT_PREALLOCATE=false` and `TF_FORCE_GPU_ALLOW_GROWTH=true` so JAX/TensorFlow don't grab the whole GPU; PyTorch doesn't preallocate. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - A host (say, a laptop) may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
-- A daemon restart (every deploy) stops running jobs and runs them again from the start; each restart uses one of the job's `--retries`. Commands that follow jobs (run, logs -f, batch, shard, each) wait up to 60 s for the daemon to come back and carry on; after that they exit 69, and `lb logs 1a2b3c4d -f` picks the job up again.
+- A daemon restart (every deploy) leaves running jobs running; the new daemon picks them up where they are, with their output, exit code and `--out` files. Only a job that died or whose host rebooted meanwhile runs again from the start (using one of its `--retries`). Commands that follow jobs (run, logs -f, batch, shard, each) wait up to 60 s for the daemon to come back and carry on; after that they exit 69, and `lb logs 1a2b3c4d -f` picks the job up again.
 - Never interactive. If something fails, run `lb doctor` for exact fixes.
 
 ## Colab hosts

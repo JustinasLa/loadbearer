@@ -281,7 +281,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(s.next().await, Ev::Marker(Marker::Start));
+        assert_eq!(s.next().await, Ev::Marker(Marker::Run));
         assert_eq!(s.next().await, Ev::Out(b"out".to_vec()));
+        assert_eq!(s.next().await, Ev::Marker(Marker::Ran));
         assert_eq!(s.next().await, Ev::Marker(Marker::Exit(3)));
         assert_eq!(s.next().await, Ev::Marker(Marker::Ready));
         s.close_stdin();
