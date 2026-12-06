@@ -1276,6 +1276,82 @@ async fn here_jobs_run_in_a_snapshot_of_the_working_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn here_incremental_delta_works_for_cached_and_fresh_hosts() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    work_tree(&tree);
+    // Add a larger untouched file so the delta pack is unmistakably smaller.
+    std::fs::write(tree.join("big.bin"), vec![b'A'; 64 * 1024]).unwrap();
+    let f = start(dir, &[("h1", 2, bash()), ("h2", 2, bash())], "").await;
+    let scope = "here-test";
+
+    let p1 = loadbearer::snapshot::prepare(&tree).unwrap();
+    let full1 = loadbearer::snapshot::pack(&p1.top, &p1.commit, None).unwrap();
+    f.client
+        .upload_snapshot(&p1.commit, full1, None, Some(scope))
+        .await
+        .unwrap();
+    // Run snapshot 1 only on h1 so h1 caches it and h2 stays cold.
+    let mut s1 = spec("cat sub/tracked.txt; wc -c < big.bin");
+    s1.snapshot = Some(p1.commit.clone());
+    s1.cache_key = Some(scope.into());
+    s1.requires = vec!["h1".into()];
+    let j1 = f.client.submit(&s1).await.unwrap();
+    assert_eq!(
+        wait_done(&f.client, &j1.id, 30).await.state,
+        JobState::Succeeded
+    );
+    assert!(log(&f.client, &j1.id).await.contains("changed\n"));
+
+    // Edit one small file: daemon suggests p1 as base, client uploads a tiny delta.
+    std::fs::write(tree.join("sub/tracked.txt"), "edited-v2\n").unwrap();
+    let p2 = loadbearer::snapshot::prepare(&tree).unwrap();
+    let check = f
+        .client
+        .check_snapshot(&p2.commit, Some(scope))
+        .await
+        .unwrap();
+    let base = match check {
+        loadbearer::client::SnapshotCheck::Missing { base } => base.expect("daemon remembers base"),
+        loadbearer::client::SnapshotCheck::Exists => panic!("new edit must not exist yet"),
+    };
+    assert_eq!(base, p1.commit);
+    let delta = loadbearer::snapshot::pack(&p2.top, &p2.commit, Some(&base)).unwrap();
+    let full2 = loadbearer::snapshot::pack(&p2.top, &p2.commit, None).unwrap();
+    assert!(
+        delta.len() < full2.len(),
+        "delta {} should be smaller than full {}",
+        delta.len(),
+        full2.len()
+    );
+    f.client
+        .upload_snapshot(&p2.commit, delta, Some(&base), Some(scope))
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.client
+            .check_snapshot(&p2.commit, Some(scope))
+            .await
+            .unwrap(),
+        loadbearer::client::SnapshotCheck::Exists
+    ));
+
+    // h1 fetches only the delta; h2 (which never saw p1) gets a full pack synthesized from store.git.
+    for host in ["h1", "h2"] {
+        let mut s2 = spec("cat sub/tracked.txt; wc -c < big.bin");
+        s2.snapshot = Some(p2.commit.clone());
+        s2.cache_key = Some(scope.into());
+        s2.requires = vec![host.into()];
+        let j2 = f.client.submit(&s2).await.unwrap();
+        let done = wait_done(&f.client, &j2.id, 30).await;
+        let out = log(&f.client, &j2.id).await;
+        assert_eq!(done.state, JobState::Succeeded, "{host}: {out}");
+        assert!(out.contains("edited-v2\n"), "{host}: {out}");
+        assert!(out.contains("65536"), "{host}: {out}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn here_works_on_a_shell_that_needs_eof() {
     let dir = tempfile::tempdir().unwrap();
     let tree = dir.path().join("tree");

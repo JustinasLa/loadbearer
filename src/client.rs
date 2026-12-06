@@ -1,8 +1,8 @@
 //! HTTP client for the daemon API, used by the CLI.
 
 use crate::api::{
-    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec, MAX_WAIT_MS,
-    WatchItem, WatchRequest, WatchResponse,
+    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec,
+    MAX_WAIT_MS, WatchItem, WatchRequest, WatchResponse,
 };
 use reqwest::Method;
 use serde::Serialize;
@@ -68,6 +68,12 @@ pub struct Client {
     token: Option<String>,
     http: reqwest::Client,
     reconnect_for: Duration,
+}
+
+/// Result of checking whether the daemon already has a `--here` snapshot.
+pub enum SnapshotCheck {
+    Exists,
+    Missing { base: Option<String> },
 }
 
 pub struct LogChunk {
@@ -279,13 +285,53 @@ impl Client {
         })
     }
 
-    /// Upload a `--here` snapshot unless the daemon already has it.
-    pub async fn put_snapshot(&self, id: &str, pack: Vec<u8>) -> Result<()> {
-        let path = format!("/snapshots/{id}");
-        match self.send(self.req(Method::GET, &path)).await {
-            Ok(_) => return Ok(()),
-            Err(ClientError::Api { status: 404, .. }) => {}
-            Err(e) => return Err(e),
+    /// Check whether the daemon already has snapshot `id`, optionally asking
+    /// for the latest cached base commit for `scope` (for incremental upload).
+    pub async fn check_snapshot(&self, id: &str, scope: Option<&str>) -> Result<SnapshotCheck> {
+        let path = match scope {
+            Some(s) => format!("/snapshots/{id}?scope={s}"),
+            None => format!("/snapshots/{id}"),
+        };
+        let resp = self
+            .req(Method::GET, &path)
+            .send()
+            .await
+            .map_err(|e| self.send_err(e))?;
+        if resp.status().is_success() {
+            return Ok(SnapshotCheck::Exists);
+        }
+        if resp.status().as_u16() == 404 {
+            let base = resp
+                .headers()
+                .get(HDR_BASE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            return Ok(SnapshotCheck::Missing { base });
+        }
+        self.check(resp).await?;
+        Ok(SnapshotCheck::Exists)
+    }
+
+    /// Upload a snapshot pack (full, or delta against `base`).
+    pub async fn upload_snapshot(
+        &self,
+        id: &str,
+        pack: Vec<u8>,
+        base: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<()> {
+        let mut path = format!("/snapshots/{id}");
+        let mut sep = '?';
+        if let Some(b) = base {
+            path.push(sep);
+            path.push_str("base=");
+            path.push_str(b);
+            sep = '&';
+        }
+        if let Some(s) = scope {
+            path.push(sep);
+            path.push_str("scope=");
+            path.push_str(s);
         }
         let rb = self
             .req(Method::PUT, &path)
@@ -293,6 +339,14 @@ impl Client {
             .timeout(TRANSFER_TIMEOUT)
             .body(pack);
         self.send(rb).await.map(|_| ())
+    }
+
+    /// Upload a `--here` snapshot unless the daemon already has it.
+    pub async fn put_snapshot(&self, id: &str, pack: Vec<u8>) -> Result<()> {
+        if matches!(self.check_snapshot(id, None).await?, SnapshotCheck::Exists) {
+            return Ok(());
+        }
+        self.upload_snapshot(id, pack, None, None).await
     }
 
     /// The job's `--out` files as a tar archive; None if it has none here.

@@ -1,8 +1,8 @@
 //! HTTP JSON API served by `lb serve`.
 
 use crate::api::{
-    ApiError, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec, MAX_WAIT_MS,
-    WatchRequest, WatchResponse, WatchUpdate,
+    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec,
+    MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
@@ -285,20 +285,46 @@ async fn delete_out(State(d): D, Path(id): Path<String>) -> Res<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 200 if the daemon has the snapshot (and keeps it a while longer), 404 if not.
-async fn get_snapshot(State(d): D, Path(id): Path<String>) -> Res<StatusCode> {
-    match d.has_snapshot(&id)? {
-        true => Ok(StatusCode::OK),
-        false => Err(ApiErr {
-            status: 404,
-            code: "not_found",
-            msg: format!("snapshot {id} not found"),
-        }),
-    }
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    scope: Option<String>,
+    base: Option<String>,
 }
 
-/// Store a snapshot's git pack (the raw body), streamed to disk.
-async fn put_snapshot(State(d): D, Path(id): Path<String>, body: Body) -> Res<StatusCode> {
+/// 200 if the daemon has the snapshot (and keeps it a while longer), 404 if not.
+/// On 404, includes `x-lb-base` when the daemon has a previous snapshot for
+/// `scope` so the client can upload a tiny incremental delta pack.
+async fn get_snapshot(
+    State(d): D,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+) -> Res<Response> {
+    if d.has_snapshot(&id, q.scope.as_deref())? {
+        return Ok(StatusCode::OK.into_response());
+    }
+    let mut resp = ApiErr {
+        status: 404,
+        code: "not_found",
+        msg: format!("snapshot {id} not found"),
+    }
+    .into_response();
+    if let Some(scope) = q.scope.as_deref()
+        && let Some(base) = d.last_snapshot_for(scope)
+        && let Ok(val) = HeaderValue::from_str(&base)
+    {
+        resp.headers_mut().insert(HDR_BASE, val);
+    }
+    Ok(resp)
+}
+
+/// Store a snapshot's git pack (full or delta against `base`), streamed to disk
+/// and indexed into the daemon's shared bare git store.
+async fn put_snapshot(
+    State(d): D,
+    Path(id): Path<String>,
+    Query(q): Query<SnapshotQuery>,
+    body: Body,
+) -> Res<StatusCode> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let path = d.snapshot_path(&id)?;
@@ -340,7 +366,9 @@ async fn put_snapshot(State(d): D, Path(id): Path<String>, body: Body) -> Res<St
             });
         }
         f.flush().await.map_err(io)?;
-        tokio::fs::rename(&tmp, &path).await.map_err(io)
+        drop(f);
+        d.store_snapshot(&id, &tmp, q.base.as_deref(), q.scope.as_deref())
+            .await
     }
     .await;
     if res.is_err() {

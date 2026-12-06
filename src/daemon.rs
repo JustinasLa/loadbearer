@@ -101,8 +101,8 @@ struct Assignment {
     /// The line for a shell that needs all of its input at once: the
     /// snapshot (if any) is sent with it instead of on request.
     push_line: String,
-    /// The pack of the job's `--here` snapshot.
-    snapshot: Option<PathBuf>,
+    /// The job's `--here` snapshot commit id.
+    snapshot: Option<String>,
     log: JobLog,
     stop_rx: watch::Receiver<Option<Stop>>,
     timeout_secs: Option<u64>,
@@ -466,6 +466,8 @@ struct Inner {
     /// Jobs that were running when the last daemon stopped and whose old
     /// attempt hasn't been killed yet. Each one is queued again after that.
     interrupted: Vec<String>,
+    /// Most recent snapshot commit per `--here` scope (for incremental deltas).
+    last_snapshots: HashMap<String, String>,
     /// Shutting down: start nothing new.
     stopping: bool,
     /// Shut down: jobs.json has its final state and is not written again.
@@ -546,6 +548,8 @@ pub struct Daemon {
     events: watch::Sender<u64>,
     /// Cached `df` result for `state_dir` so `/health` doesn't fork on every call.
     disk_cache: Mutex<DiskCache>,
+    /// Serializes writes into the shared snapshot bare git store.
+    snapshot_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -624,6 +628,7 @@ impl Daemon {
             expiry_checked: 0,
             secrets: HashMap::new(),
             interrupted: Vec::new(),
+            last_snapshots: HashMap::new(),
             stopping: false,
             stopped: false,
         };
@@ -637,6 +642,7 @@ impl Daemon {
             seq: AtomicU64::new(0),
             events: watch::channel(0).0,
             disk_cache: Mutex::new(None),
+            snapshot_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -730,7 +736,7 @@ impl Daemon {
             for spec in &specs {
                 validate_spec(spec)?;
                 if let Some(id) = &spec.snapshot
-                    && !self.snapshot_path(id)?.exists()
+                    && !self.snapshot_exists(id)?
                 {
                     return Err(ApiErr::bad(format!(
                         "snapshot {id} is not on the daemon; upload it first (PUT /snapshots/{id})"
@@ -793,7 +799,7 @@ impl Daemon {
         Ok(jobs)
     }
 
-    /// Where an uploaded snapshot's pack is kept.
+    /// Where an uploaded snapshot's full pack is cached.
     pub fn snapshot_path(&self, id: &str) -> Result<PathBuf, ApiErr> {
         if !crate::snapshot::is_commit_id(id) {
             return Err(ApiErr::bad(format!("{id:?} is not a snapshot id")));
@@ -801,16 +807,156 @@ impl Daemon {
         Ok(self.state_dir.join("snapshots").join(format!("{id}.pack")))
     }
 
-    /// Is the snapshot here? Marks it as recently used if so.
-    pub fn has_snapshot(&self, id: &str) -> Result<bool, ApiErr> {
-        let path = self.snapshot_path(id)?;
-        match std::fs::File::options().append(true).open(&path) {
-            Ok(f) => {
-                let _ = f.set_modified(std::time::SystemTime::now());
-                Ok(true)
-            }
-            Err(_) => Ok(false),
+    fn snapshot_store_dir(&self) -> PathBuf {
+        self.state_dir.join("snapshots").join("store.git")
+    }
+
+    fn snapshot_ref_path(&self, id: &str) -> PathBuf {
+        self.snapshot_store_dir().join("refs").join("lb").join(id)
+    }
+
+    fn snapshot_exists(&self, id: &str) -> Result<bool, ApiErr> {
+        let pack = self.snapshot_path(id)?;
+        Ok(self.snapshot_ref_path(id).exists() || pack.exists())
+    }
+
+    fn ensure_snapshot_store(&self) -> std::io::Result<PathBuf> {
+        let store = self.snapshot_store_dir();
+        if !store.join("HEAD").exists() {
+            std::fs::create_dir_all(store.join("objects/pack"))?;
+            std::fs::create_dir_all(store.join("refs/lb"))?;
+            std::fs::write(store.join("HEAD"), "ref: refs/heads/lb\n")?;
+            std::fs::write(
+                store.join("config"),
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            )?;
         }
+        Ok(store)
+    }
+
+    /// Is the snapshot here? Marks it as recently used if so.
+    pub fn has_snapshot(&self, id: &str, scope: Option<&str>) -> Result<bool, ApiErr> {
+        let pack = self.snapshot_path(id)?;
+        let ref_path = self.snapshot_ref_path(id);
+        let touch = |p: &Path| {
+            if let Ok(f) = std::fs::File::options().append(true).open(p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+                true
+            } else {
+                false
+            }
+        };
+        let found = touch(&ref_path) || touch(&pack);
+        if found
+            && let Some(sc) = scope.filter(|s| is_safe_name(s))
+            && ref_path.exists()
+        {
+            self.lock()
+                .last_snapshots
+                .insert(sc.to_string(), id.to_string());
+        }
+        Ok(found)
+    }
+
+    /// Most recent snapshot stored for `scope`, if it is still in `store.git`.
+    pub fn last_snapshot_for(&self, scope: &str) -> Option<String> {
+        let id = self.lock().last_snapshots.get(scope).cloned()?;
+        self.snapshot_ref_path(&id).exists().then_some(id)
+    }
+
+    /// Index an uploaded snapshot pack (full or delta against `base`) into the
+    /// daemon's shared bare git store, so future uploads and worker transfers
+    /// can send only changed objects.
+    pub async fn store_snapshot(
+        &self,
+        id: &str,
+        tmp_pack: &Path,
+        base: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<(), ApiErr> {
+        let full_pack = self.snapshot_path(id)?;
+        if let Some(b) = base
+            && !crate::snapshot::is_commit_id(b)
+        {
+            return Err(ApiErr::bad(format!("{b:?} is not a base snapshot id")));
+        }
+        let _guard = self.snapshot_lock.lock().await;
+        if let Some(b) = base
+            && !self.snapshot_ref_path(b).exists()
+        {
+            return Err(ApiErr::new(
+                409,
+                "missing_base",
+                format!("base snapshot {b} is not in the daemon store"),
+            ));
+        }
+        let store = self.ensure_snapshot_store().map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("cannot create snapshot store: {e}"),
+        })?;
+        let tmp = tmp_pack.to_path_buf();
+        let store_bg = store.clone();
+        let id_bg = id.to_string();
+        let indexed = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::process::{Command, Stdio};
+            let f = std::fs::File::open(&tmp).map_err(|e| format!("cannot read pack: {e}"))?;
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&store_bg)
+                .args(["index-pack", "--stdin"])
+                .stdin(Stdio::from(f))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("cannot run git index-pack: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "bad snapshot pack: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let check = Command::new("git")
+                .arg("-C")
+                .arg(&store_bg)
+                .args(["cat-file", "-e", &format!("{id_bg}^{{commit}}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot verify snapshot commit: {e}"))?;
+            if !check.success() {
+                return Err(format!("snapshot pack does not contain commit {id_bg}"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("indexing snapshot failed: {e}"),
+        })?;
+        if let Err(msg) = indexed {
+            return Err(ApiErr::bad(msg));
+        }
+        let ref_path = self.snapshot_ref_path(id);
+        std::fs::write(&ref_path, format!("{id}\n")).map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("cannot store snapshot ref: {e}"),
+        })?;
+        if base.is_none() {
+            // Keep standalone packs for zero-fork streaming to fresh hosts.
+            let _ = std::fs::rename(tmp_pack, &full_pack);
+        } else {
+            let _ = std::fs::remove_file(tmp_pack);
+        }
+        if let Some(sc) = scope.filter(|s| is_safe_name(s)) {
+            self.lock()
+                .last_snapshots
+                .insert(sc.to_string(), id.to_string());
+        }
+        Ok(())
     }
 
     /// Where a job's `--out` files are kept until the CLI fetches them.
@@ -863,9 +1009,6 @@ impl Daemon {
     /// Delete snapshots older than `ttl` that no queued or running job needs.
     pub fn sweep_snapshots(&self, ttl: Duration) {
         let dir = self.state_dir.join("snapshots");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
         let wanted: std::collections::HashSet<String> = self
             .lock()
             .jobs
@@ -873,18 +1016,50 @@ impl Daemon {
             .filter(|j| !j.state.is_done())
             .filter_map(|j| j.spec.snapshot.clone())
             .collect();
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let id = name.split('.').next().unwrap_or("");
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > ttl);
-            if old && !wanted.contains(id) {
-                let _ = std::fs::remove_file(e.path());
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let id = name.split('.').next().unwrap_or("");
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > ttl);
+                if old && !wanted.contains(id) {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
+        }
+        let store = self.snapshot_store_dir();
+        let refs = store.join("refs/lb");
+        let mut pruned = false;
+        if let Ok(entries) = std::fs::read_dir(&refs) {
+            for e in entries.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > ttl);
+                if old && !wanted.contains(&id) && std::fs::remove_file(e.path()).is_ok() {
+                    pruned = true;
+                }
+            }
+        }
+        if pruned {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["gc", "--prune=now", "-q"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 
@@ -1467,11 +1642,7 @@ impl Daemon {
         let line = script::job_line(&jl);
         jl.push = jl.snapshot.is_some();
         let push_line = script::job_line(&jl);
-        let snapshot = job
-            .spec
-            .snapshot
-            .as_deref()
-            .and_then(|s| self.snapshot_path(s).ok());
+        let snapshot = job.spec.snapshot.clone();
         // A file from an earlier attempt is stale.
         let _ = std::fs::remove_file(self.out_path(&id));
         let outcome = loop {
@@ -1651,8 +1822,8 @@ impl Daemon {
                 };
                 let text = format!("{prelude}{}", a.push_line);
                 let mut sent = s.send(&text).await.is_ok();
-                if sent && let Some(p) = &a.snapshot {
-                    sent = send_data(&mut s, p).await.is_ok();
+                if sent && let Some(snap_id) = &a.snapshot {
+                    sent = self.send_snapshot(&mut s, snap_id, None).await.is_ok();
                 }
                 s.close_stdin();
                 let (outcome, reply, _) = self.run_job(hi, &mut s, a, sent).await;
@@ -1856,15 +2027,22 @@ impl Daemon {
                     Ev::Marker(Marker::Need(want)) => {
                         // Only the job's own snapshot; anything else gets
                         // "none", which fails the job's setup.
-                        let path = snapshot.as_ref().filter(|p| {
-                            p.file_stem().is_some_and(|s| s.to_string_lossy() == want)
-                        });
-                        let sent = match path {
-                            Some(p) => send_data(sess, p).await,
-                            None => sess.send("0\n").await,
+                        let sent = match snapshot.as_deref() {
+                            Some(s) if s == want => self.send_snapshot(sess, s, None).await,
+                            _ => sess.send("0\n").await,
                         };
                         if let Err(e) = sent {
                             debug!(job = %id, "sending snapshot failed: {e}");
+                            break;
+                        }
+                    }
+                    Ev::Marker(Marker::NeedDelta(want, have)) => {
+                        let sent = match snapshot.as_deref() {
+                            Some(s) if s == want => self.send_snapshot(sess, s, Some(&have)).await,
+                            _ => sess.send("0\n").await,
+                        };
+                        if let Err(e) = sent {
+                            debug!(job = %id, "sending snapshot delta failed: {e}");
                             break;
                         }
                     }
@@ -1950,6 +2128,50 @@ impl Daemon {
             out_bytes,
         };
         (outcome, reply, reusable)
+    }
+
+    /// Stream a snapshot pack to a worker. If `base` is given and present in
+    /// the daemon's shared store, packs only the changed objects (`commit ^base^{tree}`).
+    async fn send_snapshot(
+        &self,
+        sess: &mut Session,
+        commit: &str,
+        base: Option<&str>,
+    ) -> std::io::Result<()> {
+        let store = self.snapshot_store_dir();
+        if let Some(b) = base
+            && b != commit
+            && crate::snapshot::is_commit_id(b)
+            && self.snapshot_ref_path(b).exists()
+            && self.snapshot_ref_path(commit).exists()
+        {
+            let store_bg = store.clone();
+            let c_bg = commit.to_string();
+            let b_bg = b.to_string();
+            if let Ok(Ok(pack)) = tokio::task::spawn_blocking(move || {
+                crate::snapshot::pack(&store_bg, &c_bg, Some(&b_bg))
+            })
+            .await
+            {
+                return send_bytes(sess, &pack).await;
+            }
+        }
+        if let Ok(path) = self.snapshot_path(commit)
+            && path.exists()
+        {
+            return send_data(sess, &path).await;
+        }
+        if self.snapshot_ref_path(commit).exists() {
+            let store_bg = store;
+            let c_bg = commit.to_string();
+            if let Ok(Ok(pack)) =
+                tokio::task::spawn_blocking(move || crate::snapshot::pack(&store_bg, &c_bg, None))
+                    .await
+            {
+                return send_bytes(sess, &pack).await;
+            }
+        }
+        sess.send("0\n").await
     }
 
     /// Bring up the ssh control master for a pool, one connection at a time.
@@ -2517,6 +2739,18 @@ impl OutRecv {
         }
         kept
     }
+}
+
+/// Send raw bytes to a worker that reads them with `head -c`: its length line,
+/// then the data as base64 lines (see `script::data_lines`).
+async fn send_bytes(sess: &mut Session, data: &[u8]) -> std::io::Result<()> {
+    let len = data.len() as u64;
+    sess.send(&format!("{}\n", script::data_len(len))).await?;
+    let chunk_size = 48 * script::DATA_LINE;
+    for chunk in data.chunks(chunk_size) {
+        sess.send(&script::data_lines(chunk)).await?;
+    }
+    Ok(())
 }
 
 /// Send a file to a worker that reads it with `head -c`: its length line,

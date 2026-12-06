@@ -873,23 +873,67 @@ async fn send_here(ctx: &Ctx, c: &Client, opts: &JobOpts, specs: &mut [JobSpec])
             format!("cannot read the current directory: {e}"),
         )
     })?;
-    let snap = crate::snapshot::take(&cwd).map_err(|e| Fail::new(exit::USAGE, e))?;
-    if !ctx.json {
-        eprintln!(
-            "lb: sending working tree as snapshot {} ({})",
-            &snap.commit[..12],
-            fmt_bytes(snap.pack.len() as u64)
-        );
-    }
-    c.put_snapshot(&snap.commit, snap.pack).await?;
-    let sub = snap.prefix.trim_end_matches('/');
+    let prep = crate::snapshot::prepare(&cwd).map_err(|e| Fail::new(exit::USAGE, e))?;
     // Snapshots change with every edit; keep LB_CACHE per local repository.
     let scope = format!(
         "here-{}",
-        crate::script::repo_key(&snap.top.to_string_lossy())
+        crate::script::repo_key(&prep.top.to_string_lossy())
     );
+    match c.check_snapshot(&prep.commit, Some(&scope)).await? {
+        crate::client::SnapshotCheck::Exists => {
+            if !ctx.json {
+                eprintln!(
+                    "lb: using cached snapshot {} (unchanged)",
+                    &prep.commit[..12]
+                );
+            }
+        }
+        crate::client::SnapshotCheck::Missing { base } => {
+            let delta = base.as_deref().filter(|b| *b != prep.commit).and_then(|b| {
+                crate::snapshot::pack(&prep.top, &prep.commit, Some(b))
+                    .ok()
+                    .map(|p| (b.to_string(), p))
+            });
+            let uploaded = if let Some((b, pack)) = delta {
+                let len = pack.len() as u64;
+                match c
+                    .upload_snapshot(&prep.commit, pack, Some(&b), Some(&scope))
+                    .await
+                {
+                    Ok(()) => {
+                        if !ctx.json {
+                            eprintln!(
+                                "lb: sending working tree as snapshot {} ({} delta)",
+                                &prep.commit[..12],
+                                fmt_bytes(len)
+                            );
+                        }
+                        true
+                    }
+                    Err(ClientError::Api { status: 409, .. }) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                false
+            };
+            if !uploaded {
+                let pack = crate::snapshot::pack(&prep.top, &prep.commit, None)
+                    .map_err(|e| Fail::new(exit::USAGE, e))?;
+                if !ctx.json {
+                    eprintln!(
+                        "lb: sending working tree as snapshot {} ({})",
+                        &prep.commit[..12],
+                        fmt_bytes(pack.len() as u64)
+                    );
+                }
+                c.upload_snapshot(&prep.commit, pack, None, Some(&scope))
+                    .await?;
+            }
+        }
+    }
+    let sub = prep.prefix.trim_end_matches('/');
     for s in specs {
-        s.snapshot = Some(snap.commit.clone());
+        s.snapshot = Some(prep.commit.clone());
         s.cwd = (!sub.is_empty()).then(|| sub.to_string());
         s.cache_key.get_or_insert_with(|| scope.clone());
     }

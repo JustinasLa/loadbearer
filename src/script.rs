@@ -216,7 +216,13 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.wid)
     );
     s += &format!("lb_cache_max={}\n", p.cache_max_kb);
-    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
+    s += match p.os {
+        Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
+        Os::Windows => {
+            "lb_alt=$(cygpath -m \"$lb_store/objects\" 2>/dev/null || echo \"$lb_store/objects\")\n"
+        }
+    };
     s += kill_fn(p.os);
     s += "\n";
     s += LOCK_FN;
@@ -375,42 +381,67 @@ lb_setup() {
     git -C "$lb_cd" -c advice.detachedHead=false checkout -q --detach "origin/$lb_rev" ||
     { lb_fail "revision $lb_rev not found"; return; }
 }
+lb_init_store() {
+  [ -f "$lb_store/HEAD" ] && return 0
+  mkdir -p "$lb_store/objects/pack" "$lb_store/refs/lb" || return 1
+  printf 'ref: refs/heads/lb\n' > "$lb_store/HEAD" &&
+  printf '[core]\n\trepositoryformatversion = 0\n\tbare = true\n' > "$lb_store/config"
+}
 lb_recv() {
-  [ -n "$lb_push" ] || printf '\036LB-NEED %s\n' "$lb_snap"
+  local lb_have=
+  if [ -z "$lb_push" ]; then
+    [ -r "$lb_store/lb-last-$lb_scope" ] && read -r lb_have < "$lb_store/lb-last-$lb_scope"
+    if [ -n "$lb_have" ] && [ -f "$lb_store/refs/lb/$lb_have" ]; then
+      printf '\036LB-NEED %s %s\n' "$lb_snap" "$lb_have"
+    else
+      printf '\036LB-NEED %s\n' "$lb_snap"
+    fi
+  fi
   IFS= read -r lb_len || { lb_fail "no snapshot data"; return; }
   case "$lb_len" in ''|*[!0-9]*) lb_fail "bad snapshot header"; return ;; esac
   [ "$lb_len" -gt 0 ] || { lb_fail "the daemon has no data for snapshot $lb_snap"; return; }
-  rm -rf "$lb_s.tmp" "$lb_s.b64" "$lb_s.pack"
-  head -c "$lb_len" > "$lb_s.b64" || { rm -f "$lb_s.b64"; lb_fail "cannot store snapshot data"; return; }
-  if [ -d "$lb_s" ]; then rm -f "$lb_s.b64"; return 0; fi
-  {
-    git init -q --bare "$lb_s.tmp" &&
-    base64 -d "$lb_s.b64" > "$lb_s.pack" &&
-    git -C "$lb_s.tmp" index-pack --stdin < "$lb_s.pack" >/dev/null &&
-    git -C "$lb_s.tmp" update-ref refs/heads/lb "$lb_snap" &&
-    git -C "$lb_s.tmp" symbolic-ref HEAD refs/heads/lb &&
-    mv "$lb_s.tmp" "$lb_s"
-  } </dev/null
+  if [ -f "$lb_store/refs/lb/$lb_snap" ]; then
+    head -c "$lb_len" >/dev/null
+    return 0
+  fi
+  local lb_new=0
+  [ -f "$lb_store/HEAD" ] || lb_new=1
+  lb_init_store </dev/null || { head -c "$lb_len" >/dev/null; lb_fail "cannot create snapshot store"; return; }
+  head -c "$lb_len" | {
+    base64 -d 2>/dev/null | git -C "$lb_store" index-pack --stdin >/dev/null
+    lb_p=(${PIPESTATUS[@]})
+    if [ "${lb_p[0]}" -ne 0 ] || [ "${lb_p[1]}" -ne 0 ]; then
+      cat >/dev/null
+      exit 1
+    fi
+  }
   lb_rc=$?
-  rm -rf "$lb_s.b64" "$lb_s.pack" "$lb_s.tmp"
-  [ "$lb_rc" -eq 0 ] || lb_fail "snapshot $lb_snap could not be unpacked"
+  if [ "$lb_rc" -eq 0 ] && git -C "$lb_store" cat-file -e "$lb_snap^{commit}" </dev/null 2>/dev/null; then
+    printf '%s\n' "$lb_snap" > "$lb_store/refs/lb/$lb_snap"
+    printf '%s\n' "$lb_snap" > "$lb_store/lb-last-$lb_scope"
+  else
+    [ "$lb_new" = 1 ] && rm -rf "$lb_store"
+    lb_fail "snapshot $lb_snap could not be unpacked"
+  fi
 }
 lb_unpack() {
-  lb_s="$lb_base/cache/here/$lb_snap.git"
   mkdir -p "$lb_base/cache/here" || { lb_fail "cannot create snapshot cache"; return; }
-  if [ -n "$lb_push" ] || [ ! -d "$lb_s" ]; then
-    lb_lock "$lb_s.lock" </dev/null || { lb_fail "timed out waiting for snapshot lock"; return; }
-    lb_lockdir="$lb_s.lock"
-    if [ -n "$lb_push" ] || [ ! -d "$lb_s" ]; then
+  if [ -n "$lb_push" ] || [ ! -f "$lb_store/refs/lb/$lb_snap" ]; then
+    lb_lock "$lb_store.lock" </dev/null || { lb_fail "timed out waiting for snapshot lock"; return; }
+    lb_lockdir="$lb_store.lock"
+    if [ -n "$lb_push" ] || [ ! -f "$lb_store/refs/lb/$lb_snap" ]; then
       lb_recv || return
     fi
     lb_unlock
   fi
-  touch "$lb_s"
+  printf '%s\n' "$lb_snap" > "$lb_store/refs/lb/$lb_snap" 2>/dev/null
   lb_cd="$lb_work/src"
   {
-    git clone -q --shared --no-checkout -c core.autocrlf=false "$lb_s" "$lb_cd" &&
-    git -C "$lb_cd" -c advice.detachedHead=false checkout -q --detach "$lb_snap"
+    mkdir -p "$lb_cd/.git/objects/info" "$lb_cd/.git/refs/heads" &&
+    printf '%s\n' "$lb_snap" > "$lb_cd/.git/HEAD" &&
+    printf '%s\n' "$lb_alt" > "$lb_cd/.git/objects/info/alternates" &&
+    printf '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = false\n' > "$lb_cd/.git/config" &&
+    git -C "$lb_cd" read-tree -um "$lb_snap"
   } </dev/null || lb_fail "cannot check out snapshot $lb_snap"
 }
 lb_collect() (
@@ -486,8 +517,23 @@ lb_job() {
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && lb_collect </dev/null
   return "$lb_rc"
 }
+lb_startup_clean() {
+  local lb_now lb_last=
+  printf -v lb_now '%(%s)T' -1
+  [ -r "$lb_base/.cleaned" ] && read -r lb_last < "$lb_base/.cleaned"
+  case "$lb_last" in ''|*[!0-9]*) lb_last=0 ;; esac
+  [ "$lb_now" -ge "$lb_last" ] && [ $((lb_now - lb_last)) -lt 1800 ] && return 0
+  echo "$lb_now" 2>/dev/null > "$lb_base/.cleaned" || return 0
+  (
+    find "$lb_run" "$lb_base/work" "$lb_base/cache/here" -mindepth 1 -maxdepth 1 \( \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete \) -o \( -name '*.git' ! -name 'store.git' -mmin +2880 -exec rm -rf {} + \) 2>/dev/null
+    if [ -d "$lb_store/refs/lb" ]; then
+      lb_old=$(find "$lb_store/refs/lb" -type f -mmin +2880 -print -delete 2>/dev/null)
+      [ -n "$lb_old" ] && git -C "$lb_store" gc --prune=now -q 2>/dev/null
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+}
 lb_mkpool 2>/dev/null
-find "$lb_run" "$lb_base/work" "$lb_base/cache/here" -mindepth 1 -maxdepth 1 \( \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete \) -o \( -name '*.git' -mmin +2880 -exec rm -rf {} + \) 2>/dev/null
+lb_startup_clean
 printf '\036LB-READY\n'
 while IFS= read -r lb_line; do
   case "$lb_line" in
@@ -628,6 +674,8 @@ pub enum Marker {
     BadLine,
     /// The worker needs the data of this snapshot sent to it.
     Need(String),
+    /// The worker needs `commit`, and already has `base` in its shared store.
+    NeedDelta(String, String),
     /// `--out` files follow as `Data` lines (a tar archive).
     OutBegin,
     /// One line of base64 data.
@@ -657,7 +705,14 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
     } else if let Some(code) = rest.strip_prefix("LB-OUT-END ") {
         code.trim().parse().ok().map(Marker::OutEnd)
     } else if let Some(id) = rest.strip_prefix("LB-NEED ") {
-        Some(Marker::Need(id.trim().to_string()))
+        let id = id.trim();
+        match id.split_once(' ') {
+            Some((want, have)) if !have.trim().is_empty() => Some(Marker::NeedDelta(
+                want.trim().to_string(),
+                have.trim().to_string(),
+            )),
+            _ => Some(Marker::Need(id.to_string())),
+        }
     } else if let Some(code) = rest.strip_prefix("LB-EXIT ") {
         code.trim().parse().ok().map(Marker::Exit)
     } else {
