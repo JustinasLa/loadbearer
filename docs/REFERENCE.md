@@ -202,6 +202,18 @@ API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 i
 - Clients following a job give up after the daemon has been unreachable for 60 s (exit 69); the job itself is not lost.
 - Priorities are strict and nothing is preempted: while a high-priority job waits for room (even room taken by work that isn't ours), lower-priority jobs stay off the cpus and GPUs it claims. Give such jobs a `--queue-timeout`.
 - A log over `max_log_mb` keeps only its first and last output; the middle is gone. While the job runs, followers see the start and the cut notice; the end arrives when it finishes.
+- Hosts are Linux or Windows (Git Bash); `os` has no macOS value. The daemon runs on Linux, as a systemd user unit.
+- One daemon on one machine holds the queue. While it is down, nothing new is dispatched; running jobs are rerun when it comes back (see **Daemon restarts**).
+
+## Compared with other tools
+
+What each one is for, and where lb differs. Facts about the other tools are from their own docs.
+
+- **GNU parallel** (`--sshlogin`) runs a list of commands over ssh with nothing installed on the remote machines. It can also wait for load (`--load`) and free memory (`--memfree`), copy files there and back (`--transferfile`, `--return`) and retry a failed job on another machine. Each invocation schedules only its own jobs, so two runs at once each fill every job slot they were given (unless `--load` holds them back). lb is a daemon with one queue: every terminal, script and agent shares the machines through it. On top it has GPU allocation, priorities, tool tags, a job history with logs (`lb status`, `lb logs`), and jobs that move to another machine when a laptop sleeps or come back after a daemon restart.
+- **distcc** spreads C and C++ compiles over machines that run `distccd`. **sccache** caches compiler output (Rust, C/C++ and others), and `sccache-dist` spreads compiles over build servers that must run Linux (or FreeBSD). Both work inside one build, compile step by compile step; lb sends a whole command. They combine: a cargo job on lb can use sccache, and `LB_CACHE` keeps an incremental build dir per machine.
+- **Slurm, HTCondor and Nomad** are cluster schedulers, built for many users and many machines, with a service on every node and accounts, quotas or priorities between people. Slurm doesn't run on Windows. HTCondor does, and it started out borrowing idle desktops, which is close to what lb does. Nomad also runs long-lived services. For a lab or a team, use one of them. lb is for one person who doesn't want to run a cluster: hosts need only sshd and bash (Git Bash on Windows), and the setup is one config file and one systemd unit.
+- **Ray** is a Python framework: you write tasks and actors with its API and it places them across a cluster. Its docs support multi-machine clusters on Linux only. lb needs no changes to your program and runs any shell command, on Windows hosts too.
+- **GitHub Actions self-hosted runners** run workflow jobs that GitHub sends them, on machines that run the runner application, matched by labels. lb runs a command when you type it, on your uncommitted tree with `--here`, and streams the output back. It can also serve as a step inside a workflow: `lb run --repo <url> --rev "$GITHUB_SHA" -- 'make test'`.
 
 ## Development
 

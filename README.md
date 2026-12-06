@@ -57,4 +57,35 @@ lb doctor                       # checks everything, prints fixes
 lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
 
+## Why not …?
+
+- **GNU parallel `--sshlogin`** is great for one batch from one terminal. But each run plans only its own jobs, so two runs (or two agents) can pile onto the same machine. lb keeps one queue for everyone and hands out GPUs too.
+- **distcc and sccache** make compiling faster. lb runs any command: tests, simulations, renders. Use them together: sccache works fine inside an lb job.
+- **Slurm, HTCondor and Nomad** run clusters for many people, with their own service on every machine. lb needs only SSH and bash on yours, and one config file.
+- **Ray** runs Python code written for Ray, and its multi-machine clusters are officially Linux only. lb runs the commands you already have, on Windows too.
+- **GitHub self-hosted runners** run workflows after you push. lb runs a command now, on code you haven't committed, and the output comes straight back.
+
+More detail: [compared with other tools](docs/REFERENCE.md#compared-with-other-tools).
+
+## Status and limits
+
+loadbearer is version 0.1. It was built for one person's few machines: a Linux server that runs the daemon, plus a Windows desktop and a Windows laptop. Other setups have had little testing.
+
+On purpose, it is not:
+
+- **Multi-user.** Anyone who can reach its API can run commands as you on every machine. It listens only on this machine by default.
+- **A cluster scheduler.** One daemon on one machine, no accounts or quotas, and a running job is never paused for a more important one.
+- **For machines you don't trust.** Jobs run as your user with no sandbox. A host can see the job's code, environment and secrets.
+
+Known limits:
+
+- Hosts run Linux or Windows (Git Bash). No macOS yet. The daemon needs Linux with systemd.
+- GPUs must be NVIDIA, and a job gets whole GPUs.
+- `--here` needs a git repository and sends at most 256 MB. Ignored files and submodules stay behind.
+- `--out` brings back at most 256 MB per job.
+- `--mem` picks a machine with room. It doesn't stop a job from using more.
+- Restarting the daemon reruns running jobs from the start.
+
+The full list is in the [reference](docs/REFERENCE.md#limitations).
+
 More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md)
