@@ -815,6 +815,7 @@ dependencies = [
  "clap_mangen",
  "flate2",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

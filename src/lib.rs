@@ -14,6 +14,7 @@ pub mod outfiles;
 pub mod probe;
 pub mod scheduler;
 pub mod script;
+pub mod secretstore;
 pub mod server;
 pub mod snapshot;
 pub mod transport;
