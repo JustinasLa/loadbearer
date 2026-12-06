@@ -227,6 +227,16 @@ impl HostRt {
         self.cfg.slots.or(self.probe.as_ref().map(|p| p.cores))
     }
 
+    /// More runnable tasks than cores (see [`scheduler::overloaded`]).
+    /// Ignored, like other outside load, with `respect_external_load = false`.
+    fn overloaded(&self) -> bool {
+        self.cfg.respect_external_load
+            && self
+                .probe
+                .as_ref()
+                .is_some_and(|p| scheduler::overloaded(p.cores, p.load1, p.cpu_pressure))
+    }
+
     fn external(&self) -> u32 {
         match (&self.probe, self.cfg.respect_external_load) {
             (Some(p), true) => scheduler::external_cores(p.busy, self.used_at_probe),
@@ -345,6 +355,8 @@ impl HostRt {
                 self.mem_unsettled(),
             ),
             opt_in: self.opt_in.as_deref(),
+            overloaded: self.overloaded(),
+            fallback: self.cfg.is_fallback(),
         }
     }
 
@@ -426,6 +438,9 @@ impl HostRt {
                 .filter(|m| *m > 0),
             mem_reserved_mb: self.mem_unsettled(),
             load1: self.probe.as_ref().and_then(|p| p.load1),
+            cpu_pressure: self.probe.as_ref().and_then(|p| p.cpu_pressure),
+            overloaded: view.overloaded,
+            fallback: view.fallback,
             uname: self.probe.as_ref().map(|p| p.uname.clone()),
             tags: self.tags.clone(),
             tools: self.tools().to_vec(),

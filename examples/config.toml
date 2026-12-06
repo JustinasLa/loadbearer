@@ -26,6 +26,7 @@ name = "server"                # any name; it is also a tag (--requires server)
 os = "linux"
 reserve_cores = 1              # cores kept free for other work on this machine
 tags = ["always-on"]
+# fallback = true              # default here (no ssh): jobs go to the other hosts first
 
 # A Windows desktop whose ssh default shell is PowerShell; jobs run in Git Bash.
 [[host]]

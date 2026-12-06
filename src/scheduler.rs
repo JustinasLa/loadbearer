@@ -15,6 +15,15 @@
 //!
 //! A dedicated host (a Colab runtime, which costs money while it runs) only
 //! takes jobs that name it or one of its own tags in `requires`.
+//!
+//! Overload: busy cores (a short `/proc/stat` sample, capped at the core
+//! count) can't show work that is *waiting* for a core. So a Linux host
+//! whose 1-minute load is above its core count, with CPU pressure confirming
+//! that tasks wait for a CPU, is [`overloaded`] and takes no new jobs until
+//! the load drops back (see [`overloaded`] for why this doesn't flap).
+//!
+//! A fallback host (by default the daemon's own machine) only gets a job
+//! when no other eligible host has room for it.
 
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
@@ -40,6 +49,10 @@ pub struct HostView<'a> {
     pub mem_free_mb: u64,
     /// Dedicated host: a job must require one of these tags.
     pub opt_in: Option<&'a [String]>,
+    /// More runnable tasks than cores (see [`overloaded`]): no new jobs.
+    pub overloaded: bool,
+    /// Only used when no other eligible host has room.
+    pub fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,7 +92,11 @@ impl HostView<'_> {
         self.slots.saturating_sub(self.reserve)
     }
 
+    /// Slots free for new jobs: none while overloaded.
     pub fn free(&self) -> u32 {
+        if self.overloaded {
+            return 0;
+        }
         self.capacity()
             .saturating_sub(self.used)
             .saturating_sub(self.external)
@@ -148,6 +165,32 @@ impl HostView<'_> {
     fn score(&self, cpus: u32) -> f64 {
         (self.used + self.external + cpus) as f64 / self.capacity().max(1) as f64
     }
+}
+
+/// Least CPU pressure (`some avg10`, in percent) that confirms a load above
+/// the core count is tasks waiting for a CPU. Load also counts tasks stuck
+/// on disk or network I/O (a hung NFS mount can push it to 50 on an idle
+/// CPU); those leave the pressure near 0. A host with all its cores busy and
+/// a short run queue sits around 5-15%; one with twice as many runnable
+/// tasks as cores is near 100%.
+pub const OVERLOAD_PRESSURE: f64 = 20.0;
+
+/// Is a host oversubscribed: more runnable tasks than cores?
+///
+/// True when the 1-minute load is above the core count and, where the kernel
+/// reports CPU pressure (Linux PSI; not WSL1 or Windows), the pressure is at
+/// least [`OVERLOAD_PRESSURE`]. Without a load average (Windows) it is never
+/// overloaded; busy cores are all lb has there.
+///
+/// It doesn't flap: load1 is a one-minute moving average, so it crosses the
+/// core count slowly and takes a minute or more to fall back under it once
+/// the excess work ends, which is the settling time we want. Near the
+/// threshold the cores are all busy anyway, so busy-core accounting already
+/// leaves no free slots and it doesn't matter which side of it the load is.
+/// Pressure alone is not used as a trigger: its 10-second average swings
+/// with every burst, as often as the probe runs.
+pub fn overloaded(cores: u32, load1: Option<f64>, cpu_pressure: Option<f64>) -> bool {
+    load1.is_some_and(|l| l > cores as f64) && cpu_pressure.is_none_or(|p| p >= OVERLOAD_PRESSURE)
 }
 
 /// Busy cores that aren't ours: probed busy minus our running cpus, rounded
@@ -256,8 +299,9 @@ pub fn pick(hosts: &[HostView], d: &Demand) -> Option<usize> {
             .filter(|(_, h)| h.has_room(d))
             .filter(|(_, h)| !avoid.iter().any(|a| a == h.name))
             .min_by(|(_, a), (_, b)| {
-                a.score(cpus)
-                    .total_cmp(&b.score(cpus))
+                a.fallback
+                    .cmp(&b.fallback)
+                    .then(a.score(cpus).total_cmp(&b.score(cpus)))
                     .then(b.capacity().cmp(&a.capacity()))
                     .then(a.name.cmp(b.name))
             })
@@ -290,6 +334,8 @@ mod tests {
         mem_free: u64,
         probed: bool,
         opt_in: Option<Vec<String>>,
+        overloaded: bool,
+        fallback: bool,
     }
 
     fn h(name: &'static str, slots: u32) -> H {
@@ -306,6 +352,8 @@ mod tests {
             mem_free: 0,
             probed: true,
             opt_in: None,
+            overloaded: false,
+            fallback: false,
         }
     }
 
@@ -335,6 +383,8 @@ mod tests {
                 mem_total_mb: x.mem_total,
                 mem_free_mb: x.mem_free,
                 opt_in: x.opt_in.as_deref(),
+                overloaded: x.overloaded,
+                fallback: x.fallback,
             })
             .collect()
     }
@@ -735,5 +785,77 @@ mod tests {
         assert_eq!(external_cores(5.6, 2), 3);
         assert_eq!(external_cores(2.4, 2), 0);
         assert_eq!(external_cores(16.0, 0), 16);
+    }
+
+    #[test]
+    fn overload_needs_load_above_cores_and_pressure() {
+        // The incident: load 17 on 8 cores, the CPU contended.
+        assert!(overloaded(8, Some(17.0), Some(93.0)));
+        // No PSI (WSL1): the load alone decides.
+        assert!(overloaded(8, Some(8.5), None));
+        // Load at or under the core count is not overload.
+        assert!(!overloaded(8, Some(8.0), Some(100.0)));
+        assert!(!overloaded(8, Some(3.0), None));
+        // High load from tasks stuck on I/O: the CPU isn't contended.
+        assert!(!overloaded(8, Some(50.0), Some(2.0)));
+        assert!(overloaded(8, Some(9.0), Some(OVERLOAD_PRESSURE)));
+        // Pressure alone (load1 still catching up) doesn't trigger it.
+        assert!(!overloaded(8, Some(6.0), Some(80.0)));
+        // No load average (Windows): never.
+        assert!(!overloaded(8, None, Some(100.0)));
+    }
+
+    #[test]
+    fn overloaded_host_takes_no_jobs_until_it_settles() {
+        // The busy sample said 1 core busy with other work; the run queue
+        // says otherwise.
+        let mut hs = vec![h("contabo", 8), h("laptop", 22)];
+        hs[0].reserve = 3;
+        hs[0].external = 1;
+        hs[0].overloaded = true;
+        let d = Demand {
+            cpus: 4,
+            ..Default::default()
+        };
+        assert_eq!(views(&hs)[0].free(), 0);
+        assert_eq!(place(&mut hs, 5, &d), vec![0, 5], "all on the laptop");
+        assert!(pick(&views(&hs), &d).is_none(), "laptop full; wait");
+        assert!(placeable(&views(&hs), &d), "it can run once load settles");
+        // Load back under the core count: contabo takes work again.
+        hs[0].overloaded = false;
+        assert_eq!(pick(&views(&hs), &d), Some(0));
+        assert_eq!(views(&hs)[0].free(), 4);
+    }
+
+    #[test]
+    fn fallback_host_only_gets_jobs_others_have_no_room_for() {
+        // contabo runs the daemon: least loaded, but it goes last.
+        let mut hs = vec![h("contabo", 8), h("pc", 4), h("laptop", 4)];
+        hs[0].fallback = true;
+        hs[1].external = 2;
+        assert_eq!(place(&mut hs, 6, &one()), vec![0, 2, 4]);
+        // Only when the others are full does it take jobs.
+        assert_eq!(place(&mut hs, 3, &one()), vec![3, 0, 0]);
+        // A job the others can't fit goes there right away.
+        let mut hs = vec![h("contabo", 8), h("pc", 4)];
+        hs[0].fallback = true;
+        let wide = Demand {
+            cpus: 6,
+            ..Default::default()
+        };
+        assert_eq!(pick(&views(&hs), &wide), Some(0));
+        // So does one only it matches.
+        hs[0].tags.push("cargo".into());
+        let req = vec!["cargo".to_string()];
+        let cargo = Demand {
+            requires: &req,
+            ..one()
+        };
+        assert_eq!(pick(&views(&hs), &cargo), Some(0));
+        // Several fallback hosts split by load as usual.
+        let mut hs = vec![h("a", 4), h("b", 4)];
+        hs[0].fallback = true;
+        hs[1].fallback = true;
+        assert_eq!(place(&mut hs, 4, &one()), vec![2, 2]);
     }
 }
