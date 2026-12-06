@@ -2876,15 +2876,49 @@ async fn send_data(sess: &mut Session, path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Read the jobs in `jobs.json` (a JSON array of `Job`). A job this version
+/// can't read (say one saved by a newer version, after a downgrade) is
+/// skipped rather than stopping the daemon from starting, and the file as it
+/// was is kept next to it as `jobs.json.unreadable-<ms>`, since the next save
+/// would otherwise drop those jobs for good.
+fn read_jobs(state_dir: &Path) -> Vec<Job> {
+    let path = state_dir.join("jobs.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let (jobs, bad) = match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+        Ok(items) => {
+            let n = items.len();
+            let jobs: Vec<Job> = items
+                .into_iter()
+                .filter_map(|v| match serde_json::from_value::<Job>(v) {
+                    Ok(j) => Some(j),
+                    Err(e) => {
+                        warn!("skipping a job in jobs.json that this version can't read: {e}");
+                        None
+                    }
+                })
+                .collect();
+            let bad = n - jobs.len();
+            (jobs, bad)
+        }
+        Err(e) => {
+            warn!("jobs.json is unreadable ({e}); starting with no job history");
+            (Vec::new(), 1)
+        }
+    };
+    if bad > 0 {
+        let keep = state_dir.join(format!("jobs.json.unreadable-{}", now_ms()));
+        match write_private(&keep, &bytes) {
+            Ok(()) => warn!("kept the original jobs.json as {}", keep.display()),
+            Err(e) => warn!("cannot keep a copy of jobs.json at {}: {e}", keep.display()),
+        }
+    }
+    jobs
+}
+
 fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
-    let Ok(bytes) = std::fs::read(state_dir.join("jobs.json")) else {
-        return;
-    };
-    let Ok(jobs) = serde_json::from_slice::<Vec<Job>>(&bytes) else {
-        warn!("ignoring unreadable jobs.json");
-        return;
-    };
-    for mut job in jobs {
+    for mut job in read_jobs(state_dir) {
         let mut queue_it = false;
         match job.state {
             JobState::Queued if !job.spec.secrets.is_empty() => {
@@ -3082,6 +3116,92 @@ mod tests {
         d.flush();
         let again = Daemon::new(cfg).unwrap();
         assert_eq!(names(&again), names(&d));
+    }
+
+    /// A daemon must start on the jobs.json an older version saved: this
+    /// file is in the 0.1.0 format. Keep it as it is when adding fields.
+    #[test]
+    fn loads_jobs_json_from_0_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\n[[host]]\nname = \"pc\"\nslots = 1\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        std::fs::write(
+            dir.path().join("jobs.json"),
+            include_str!("../tests/fixtures/jobs-0.1.0.json"),
+        )
+        .unwrap();
+        let d = Daemon::new(cfg.clone()).unwrap();
+        {
+            let inner = d.lock();
+            assert_eq!(inner.jobs.len(), 8);
+            let j = |id: &str| &inner.jobs[id];
+            let ci = j("1a2b3c4d");
+            assert_eq!(ci.state, JobState::Succeeded);
+            assert_eq!(ci.spec.cpus, Some(6));
+            assert_eq!(ci.spec.out, ["target/*.xml"]);
+            assert_eq!(ci.spec.cache_key.as_deref(), Some("deps-v2"));
+            assert_eq!(ci.out_bytes, Some(2048));
+            let bench = j("2b3c4d5e");
+            assert_eq!((bench.state, bench.exit_code), (JobState::Failed, Some(2)));
+            assert_eq!(bench.gpu_ids, [0]);
+            assert_eq!(bench.spec.priority, Some(Priority::Low));
+            assert_eq!(j("3c4d5e6f").state, JobState::TimedOut);
+            assert_eq!(
+                j("4d5e6f70").error_kind.as_deref(),
+                Some("no_eligible_host")
+            );
+            assert_eq!(j("5e6f7081").state, JobState::Cancelled);
+            // Was running: queued again once its old attempt is killed.
+            assert_eq!(j("6f708192").state, JobState::Queued);
+            assert_eq!(inner.interrupted, ["6f708192"]);
+            let ids: Vec<&str> = inner.queue.iter().map(|k| k.id.as_str()).collect();
+            assert_eq!(ids, ["708192a3"]);
+            assert_eq!(j("8192a3b4").error_kind.as_deref(), Some("secrets_lost"));
+        }
+        assert!(unreadable_copies(dir.path()).is_empty());
+        // What it saves, the next daemon reads back.
+        d.flush();
+        let again = Daemon::new(cfg).unwrap();
+        assert_eq!(again.lock().jobs.len(), 8);
+    }
+
+    fn unreadable_copies(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("jobs.json.unreadable-")
+            })
+            .collect()
+    }
+
+    /// Jobs it can't read (from a newer version, say) don't stop the daemon
+    /// starting, and the file is kept so they aren't lost for good.
+    #[test]
+    fn unreadable_jobs_json_is_kept_aside() {
+        let good = r#"{"id":"aaaa0001","spec":{"command":"true"},"state":"succeeded","host":"pc","attempts":1,"exit_code":0,"error":null,"submitted_at":1,"started_at":2,"finished_at":3}"#;
+        let newer = r#"{"id":"aaaa0002","spec":{"command":"true","from_the_future":1},"state":"paused","host":null,"attempts":0,"exit_code":null,"error":null,"submitted_at":1,"started_at":null,"finished_at":null}"#;
+        for (text, n) in [(format!("[{good},{newer}]"), 1), ("{not json".into(), 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = Config::parse(&format!(
+                "state_dir = \"{}\"\n[[host]]\nname = \"pc\"\nslots = 1\n",
+                dir.path().display()
+            ))
+            .unwrap();
+            std::fs::write(dir.path().join("jobs.json"), &text).unwrap();
+            let d = Daemon::new(cfg).unwrap();
+            assert_eq!(d.lock().jobs.len(), n, "{text}");
+            let kept = unreadable_copies(dir.path());
+            assert_eq!(kept.len(), 1, "{text}");
+            assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), text);
+        }
     }
 
     #[test]

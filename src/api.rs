@@ -188,6 +188,10 @@ impl JobState {
     }
 }
 
+/// A job as the API returns it and as the daemon saves it in `jobs.json`.
+/// A daemon must start on the `jobs.json` an older version wrote, so a field
+/// added later needs `#[serde(default)]` (an `Option` is fine without it);
+/// `daemon::tests::loads_jobs_json_from_0_1` checks a saved file still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
