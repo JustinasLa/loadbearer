@@ -205,4 +205,4 @@ API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 i
 
 ## Development
 
-See [AGENTS.md](../AGENTS.md). Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
+Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).

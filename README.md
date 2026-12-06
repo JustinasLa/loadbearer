@@ -57,4 +57,4 @@ lb doctor                       # checks everything, prints fixes
 lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
 
-More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md) · [contributing](AGENTS.md)
+More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md)
