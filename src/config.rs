@@ -302,7 +302,10 @@ impl Default for Config {
 }
 
 pub fn home_dir() -> PathBuf {
+    // Windows cmd and PowerShell set USERPROFILE, not HOME (Git Bash sets both).
     std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }

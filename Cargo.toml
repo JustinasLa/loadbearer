@@ -2,6 +2,7 @@
 name = "loadbearer"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Turn the computers you already own into one big one: run shell commands over SSH on your machines, split by free CPU and GPU."
 repository = "https://github.com/JustinasLa/loadbearer"
 homepage = "https://github.com/JustinasLa/loadbearer"

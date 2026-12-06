@@ -24,3 +24,52 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test
+
+  # The lb client is supported on macOS and Windows; the daemon only on Linux.
+  # Build there and check that the client runs (tests need a Linux shell).
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --locked
+      - name: client smoke test
+        run: |
+          lb=target/debug/lb
+          $lb --version
+          $lb guide | grep -q 'lb (loadbearer) cheat sheet'
+          # No daemon here: the client must say so with exit 69.
+          code=0; $lb --url http://127.0.0.1:9 status || code=$?
+          test "$code" = 69
+      - name: daemon starts (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cfg=$RUNNER_TEMP/lb.toml
+          printf 'listen = "127.0.0.1:7979"\nstate_dir = "%s/lb-state"\n[[host]]\nname = "far"\nssh = "far.invalid"\nos = "linux"\n' "$RUNNER_TEMP" > "$cfg"
+          target/debug/lb --config "$cfg" serve & pid=$!
+          for _ in $(seq 50); do target/debug/lb --config "$cfg" hosts --json > hosts.json 2>/dev/null && break; sleep 0.2; done
+          kill $pid
+          grep -q '"name": "far"' hosts.json
+      - name: daemon refuses to start (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          code=0; target/debug/lb serve 2> err.txt || code=$?
+          test "$code" = 2 && grep -q 'needs Linux' err.txt
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+      - name: check
+        run: cargo check --locked --all-targets
