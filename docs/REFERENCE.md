@@ -72,11 +72,27 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 
 ## Requirements
 
-- Coordinator: Linux with `ssh`, systemd (user units) for the service (`lb init` sets it up; elsewhere run `lb serve` under your own supervisor).
-- Linux hosts: `bash`, coreutils, `git` for `--repo`.
-- Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed, but a WSL distro can be a second, Linux host on the same machine: see [WSL hosts](#wsl-hosts).
-- GPU hosts: an NVIDIA driver with `nvidia-smi` on the job shell's `PATH`.
-- Colab: a runtime paid for with compute units, and an sshd on the daemon's machine that Colab can reach. See [COLAB.md](COLAB.md).
+`lb` is one binary with three roles: the **daemon** (`lb serve`, on one always-on machine), **workers** (the machines that run jobs; nothing is installed on them) and the **client** (every other `lb` command, which talks to the daemon over HTTP).
+
+| | Linux | macOS | Windows | WSL2 |
+|---|---|---|---|---|
+| Daemon (`lb serve`) | supported | untested | no | untested |
+| Worker host | supported | no | supported | supported |
+| Client (`lb run`, `lb hosts`, ...) | supported | supported | supported | supported |
+
+- **Daemon**: Linux with the system `ssh` client, `git` (for `--here` snapshots), GNU `df`, and systemd user units for the service (`lb init` sets it up, or copy `deploy/loadbearer.service`; without systemd, run `lb serve` under any supervisor that sends SIGTERM to stop it). The daemon can also be one of the worker hosts (a host with no `ssh`, run through `sh`). `lb colab setup` also needs `ssh-keygen`, `ssh-keyscan`, `ss` and an sshd that Colab can reach.
+  - macOS: it builds and starts (CI checks this), but has never run real jobs: there is no launchd unit, BSD `df` has no `--output`, so the daemon's own free-disk check is missing, and the Mac can't also be a worker.
+  - Windows: `lb serve` refuses to start. Windows OpenSSH has no `ControlMaster`, and the daemon relies on SIGTERM and Unix file modes. Run the daemon on a Linux machine or in WSL.
+  - WSL2: it is Linux, so it should work, but the service needs systemd enabled in the distro (`[boot] systemd=true` in `/etc/wsl.conf`), and the distro has to stay running.
+- **Every worker**: reachable from the daemon with `ssh -o BatchMode=yes <alias>`, so key login with no password or passphrase prompt (an ssh agent is fine), with the host key already in `known_hosts`. Test it with `ssh -o BatchMode=yes <alias> true`; `lb doctor` prints the same kind of command for a host that is offline.
+- **Linux workers**: bash 4 or newer, GNU coreutils (`nproc`, `df --output`, `base64 -w`, `du`), `awk`, `tar` and `/proc` (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg`). `gzip` is optional (`--out` archives are compressed when it is there). `git` for `--repo` and `--here`. `renice` and `ionice` (util-linux) for `low_cpu_priority`; without them jobs run at normal priority.
+- **Windows workers**: the OpenSSH server (an optional Windows feature), with cmd or PowerShell as its default shell, and [Git for Windows](https://gitforwindows.org/): jobs run in its Git Bash (`C:\PROGRA~1\Git\bin\bash.exe -s`), which brings bash, coreutils, `tar`, `gzip` and `git`. The probe calls `powershell.exe` for load and memory, and cancel uses `taskkill`, both part of Windows. No WSL needed. Tested on Windows 11 with Git for Windows' bash 5.2.
+- **WSL2 workers**: a distro reached through its Windows machine's ssh alias, with `shell = "wsl.exe -d <distro> -- bash -s"`. The distro needs what a Linux worker needs. See [WSL hosts](#wsl-hosts).
+- **macOS workers**: not supported. The probe reads `/proc` and uses GNU `nproc` and `df`, the worker script needs bash 4 or newer (macOS ships 3.2), and `os` in the config can only be `linux` or `windows`.
+- **GPU workers**: an NVIDIA driver with `nvidia-smi` on the job shell's `PATH`. Other GPUs aren't scheduled.
+- **Client**: any machine that can reach the daemon's HTTP port. It needs `git` for `--here`, and nothing else. The daemon listens on `127.0.0.1`, so from another machine use an ssh tunnel (`ssh -L 7878:127.0.0.1:7878 <daemon machine>`) or bind it to a private address with a `token` (see [Security](#security)), then point the client at it with `--url`/`LB_URL` and `--token`/`LB_TOKEN`. On Windows the client works from cmd, PowerShell or Git Bash, and finds its config under `%USERPROFILE%\.config\loadbearer\` when `HOME` isn't set. CI builds the client on macOS and Windows and runs basic commands; day-to-day use has been on Linux.
+- **Colab**: a runtime paid for with compute units, and an sshd on the daemon's machine that Colab can reach. See [COLAB.md](COLAB.md).
+- **Building**: Rust 1.88 or newer (`rust-version` in `Cargo.toml`; CI checks it). No C toolchain beyond what `cargo` needs for `aws-lc-rs` (a C compiler; on Windows, the MSVC build tools).
 
 ## WSL hosts
 
