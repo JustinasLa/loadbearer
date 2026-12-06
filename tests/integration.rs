@@ -555,26 +555,38 @@ async fn a_host_low_on_disk_gets_no_new_jobs() {
     assert_eq!(log(&f.client, &b.id).await, "full\n");
 }
 
-/// A host whose `nvidia-smi` reports two idle GPUs.
-fn gpu_shell(dir: &Path) -> String {
-    let bin = dir.join("fakebin");
+/// A shell with a fake `nvidia-smi` that prints `script`'s output, ahead of
+/// any real one on the machine running the tests.
+fn smi_shell(dir: &Path, bin: &str, script: &str) -> String {
+    let bin = dir.join(bin);
     std::fs::create_dir_all(&bin).unwrap();
     let smi = bin.join("nvidia-smi");
-    std::fs::write(
-        &smi,
-        "#!/bin/sh\necho '0, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'\necho '1, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'\n",
-    )
-    .unwrap();
+    std::fs::write(&smi, format!("#!/bin/sh\n{script}\n")).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
     format!("PATH={}:$PATH bash -s", bin.display())
+}
+
+/// A host whose `nvidia-smi` reports two idle GPUs.
+fn gpu_shell(dir: &Path) -> String {
+    smi_shell(
+        dir,
+        "fakebin",
+        "echo '0, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'\necho '1, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'",
+    )
+}
+
+/// A host with no GPU, also when the machine running the tests has one.
+fn no_gpu_shell(dir: &Path) -> String {
+    smi_shell(dir, "nogpubin", "exit 1")
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_jobs_get_their_own_gpu() {
     let dir = tempfile::tempdir().unwrap();
     let shell = gpu_shell(dir.path());
-    let f = start(dir, &[("cpu", 8, bash()), ("gpu", 8, shell)], "").await;
+    let cpu = no_gpu_shell(dir.path());
+    let f = start(dir, &[("cpu", 8, cpu), ("gpu", 8, shell)], "").await;
     let t = Instant::now();
     let gpu_host = loop {
         let hs = f.client.hosts().await.unwrap();
