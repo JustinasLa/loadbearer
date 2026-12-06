@@ -214,8 +214,8 @@ const LOCK_FN: &str = r#"lb_lock() {
     if [ $(( $(date +%s) - lb_m )) -gt 900 ]; then
       echo "loadbearer: removing stale lock $1"; rm -rf "$1"; continue
     fi
-    lb_i=$((lb_i+1)); [ "$lb_i" -gt 3600 ] && return 1
-    sleep 1
+    lb_i=$((lb_i+1)); [ "$lb_i" -gt 36000 ] && return 1
+    if [ "$lb_i" -le 20 ]; then sleep 0.05; elif [ "$lb_i" -le 40 ]; then sleep 0.2; else sleep 1; fi
   done
 }"#;
 
@@ -232,9 +232,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
     s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
     s += match p.os {
         Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
-        Os::Windows => {
-            "lb_alt=$(cygpath -m \"$lb_store/objects\" 2>/dev/null || echo \"$lb_store/objects\")\n"
-        }
+        Os::Windows => "lb_alt=\n",
     };
     s += &startup_prio(p.os, p.low_cpu_priority);
     s += kill_fn(p.os);
@@ -449,6 +447,7 @@ lb_unpack() {
     lb_unlock
   fi
   printf '%s\n' "$lb_snap" > "$lb_store/refs/lb/$lb_snap" 2>/dev/null
+  [ -n "$lb_alt" ] || lb_alt=$(cygpath -m "$lb_store/objects" 2>/dev/null || echo "$lb_store/objects")
   lb_cd="$lb_work/src"
   {
     mkdir -p "$lb_cd/.git/objects/info" "$lb_cd/.git/refs/heads" &&
