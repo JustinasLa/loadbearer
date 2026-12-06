@@ -13,16 +13,24 @@ pub struct JobSpec {
     /// Slots the job needs (default 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<u32>,
-    /// GPUs the job needs to itself (default 0). They show up in
-    /// CUDA_VISIBLE_DEVICES and LB_GPUS.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpus: Option<u32>,
+    /// GPUs the job needs (default 0). A whole number N: N GPUs to itself.
+    /// Below 1 (e.g. 0.5): that share of one GPU, which other shared jobs
+    /// may use too (see `gpu_mem_mb`). They show up in LB_GPUS and the
+    /// vendor's variable (CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "ser_gpus"
+    )]
+    pub gpus: Option<f64>,
     /// RAM in MiB the job needs free on its host. Only hosts with that much
     /// free (minus memory promised to jobs the last probe doesn't show yet)
     /// take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_mb: Option<u64>,
-    /// With `gpus`: only GPUs with at least this much memory (MiB) in total.
+    /// GPU memory (MiB) the job needs. With whole `gpus`: only GPUs with at
+    /// least this much in total. Without `gpus`, or with a share: the job
+    /// shares a GPU and needs this much of it free, kept for it while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_mem_mb: Option<u64>,
     /// Host tags the job needs, e.g. ["windows"] or ["cargo"].
@@ -79,8 +87,22 @@ impl JobSpec {
     pub fn cpus(&self) -> u32 {
         self.cpus.unwrap_or(1).max(1)
     }
+    /// Whole GPUs the job gets to itself (0 for a shared job).
     pub fn gpus(&self) -> u32 {
-        self.gpus.unwrap_or(0)
+        match self.gpus {
+            Some(g) if g >= 1.0 => g as u32,
+            _ => 0,
+        }
+    }
+    /// For a job that shares a GPU: its share in thousandths (0 when it
+    /// only asked for `gpu_mem_mb`). None for other jobs.
+    pub fn gpu_share_milli(&self) -> Option<u32> {
+        match self.gpus {
+            Some(g) if g > 0.0 && g < 1.0 => Some(((g * 1000.0).round() as u32).clamp(1, 999)),
+            Some(g) if g >= 1.0 => None,
+            _ if self.gpu_mem_mb() > 0 => Some(0),
+            _ => None,
+        }
     }
     pub fn mem_mb(&self) -> u64 {
         self.mem_mb.unwrap_or(0)
@@ -90,6 +112,18 @@ impl JobSpec {
     }
     pub fn priority(&self) -> Priority {
         self.priority.unwrap_or_default()
+    }
+}
+
+/// Whole GPU counts as integers, as before shares existed (older clients
+/// read them as integers); shares as decimals.
+fn ser_gpus<S: serde::Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+    match *v {
+        Some(g) if g.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&g) => {
+            s.serialize_some(&(g as u32))
+        }
+        Some(g) => s.serialize_some(&g),
+        None => s.serialize_none(),
     }
 }
 
@@ -340,8 +374,21 @@ pub struct GpuInfo {
     pub mem_mb: u64,
     pub mem_used_mb: u64,
     pub util: u32,
-    /// "free", "lb" (held by one of our jobs) or "busy" (used by other work).
+    /// "free", "lb" (one of our jobs has it to itself), "shared" (our
+    /// shared jobs use it; more may fit) or "busy" (used by other work).
     pub state: String,
+    /// Our jobs sharing it.
+    #[serde(default)]
+    pub shared_jobs: u32,
+    /// The share of it those jobs hold, 0 to 1.
+    #[serde(default)]
+    pub share_used: f64,
+    /// Memory a new shared job can count on: total minus the larger of
+    /// what the probe saw in use (plus what jobs started since were
+    /// promised) and what all our shared jobs on it were promised. None
+    /// if the size is unknown.
+    #[serde(default)]
+    pub mem_room_mb: Option<u64>,
 }
 
 /// Who made a GPU, which decides how the probe finds it and which variable
@@ -453,6 +500,41 @@ mod tests {
         let s: JobSpec = serde_json::from_str(r#"{"command":"x","priority":"high"}"#).unwrap();
         assert_eq!(s.priority(), Priority::High);
         assert!(Priority::Low < Priority::Normal && Priority::Normal < Priority::High);
+    }
+
+    #[test]
+    fn gpus_are_integers_unless_shared() {
+        let mut s = JobSpec {
+            command: "x".into(),
+            gpus: Some(2.0),
+            ..Default::default()
+        };
+        // Older clients read a whole count as an integer.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains("\"gpus\":2") && !json.contains("2.0"),
+            "{json}"
+        );
+        #[derive(serde::Deserialize)]
+        struct Old {
+            gpus: Option<u32>,
+        }
+        assert_eq!(serde_json::from_str::<Old>(&json).unwrap().gpus, Some(2));
+        assert_eq!((s.gpus(), s.gpu_share_milli()), (2, None));
+        s.gpus = Some(0.5);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"gpus\":0.5"), "{json}");
+        assert_eq!(serde_json::from_str::<JobSpec>(&json).unwrap(), s);
+        assert_eq!((s.gpus(), s.gpu_share_milli()), (0, Some(500)));
+        s.gpus = Some(0.0004);
+        assert_eq!(s.gpu_share_milli(), Some(1), "never 0 for a share");
+        s.gpus = None;
+        assert_eq!(s.gpu_share_milli(), None);
+        s.gpu_mem_mb = Some(1024);
+        assert_eq!(s.gpu_share_milli(), Some(0), "--gpu-mem alone shares");
+        // jobs.json from before shares.
+        let old: JobSpec = serde_json::from_str(r#"{"command":"x","gpus":1}"#).unwrap();
+        assert_eq!(old.gpus(), 1);
     }
 
     #[test]
