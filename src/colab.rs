@@ -97,12 +97,24 @@ fn key_body(pub_line: &str) -> String {
         .join(" ")
 }
 
+/// Set a Unix file mode. Colab setup only runs on the daemon's (Linux)
+/// machine; elsewhere this only lets the client build.
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 /// Write with mode 0600 (or `mode`) through a temp file and a rename.
 pub(crate) fn write_private(path: &Path, text: &str, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = path.with_extension("lbtmp");
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    set_mode(&tmp, mode)?;
     std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
@@ -219,6 +231,9 @@ fn load_dial(dir: &Path) -> Option<Dial> {
 
 /// Set up (or update) Colab host `name`. Idempotent.
 pub fn setup(o: &SetupOpts) -> Result<SetupReport> {
+    if !cfg!(unix) {
+        bail!("lb colab setup runs on the daemon's machine, which must be Linux");
+    }
     if !crate::config::is_safe_name(&o.name) {
         bail!("host name {:?} must use only [A-Za-z0-9_.-]", o.name);
     }
@@ -227,10 +242,7 @@ pub fn setup(o: &SetupOpts) -> Result<SetupReport> {
         .with_context(|| format!("in {}", o.config_path.display()))?;
     let dir = cfg.colab_dir_for(&o.config_path);
     std::fs::create_dir_all(&dir)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    set_mode(&dir, 0o700)?;
     let old = load_dial(&dir);
 
     // Ports: the config's colab hosts, then this one.
@@ -319,8 +331,7 @@ pub fn setup(o: &SetupOpts) -> Result<SetupReport> {
         && !parent.exists()
     {
         std::fs::create_dir_all(parent)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        set_mode(parent, 0o700)?;
     }
     let before = std::fs::read_to_string(ak).unwrap_or_default();
     let line = tunnel_key_line(&read_pub(&dir, "tunnel_key")?, &all_ports, &guard);

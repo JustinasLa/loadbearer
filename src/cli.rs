@@ -783,6 +783,12 @@ fn join_cmd(cmd: &[String]) -> String {
 }
 
 async fn serve(ctx: &Ctx) -> R<i32> {
+    if cfg!(windows) {
+        return Err(Fail::new(
+            exit::USAGE,
+            "lb serve (the daemon) needs Linux; on Windows run it in WSL or on another machine.\nFix: point this client at it with --url or LB_URL (and --token or LB_TOKEN).".to_string(),
+        ));
+    }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),

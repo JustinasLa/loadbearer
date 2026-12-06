@@ -457,18 +457,39 @@ pub async fn serve(cfg: Config) -> Result<()> {
     }
     let (addr, d) = start(cfg).await?;
     tracing::info!("loadbearer listening on http://{addr}");
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
+    let mut stop = stop_signals()?;
+    stop.recv().await;
     tracing::info!("shutting down");
     tokio::select! {
         _ = d.shutdown(SHUTDOWN_GRACE) => {}
-        _ = tokio::signal::ctrl_c() => d.flush(),
-        _ = term.recv() => d.flush(),
+        _ = stop.recv() => d.flush(),
     }
     Ok(())
+}
+
+/// Ctrl-C, and on Unix also SIGTERM (what systemd sends on stop/restart).
+struct StopSignals {
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+}
+
+fn stop_signals() -> Result<StopSignals> {
+    Ok(StopSignals {
+        #[cfg(unix)]
+        term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+    })
+}
+
+impl StopSignals {
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = self.term.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
