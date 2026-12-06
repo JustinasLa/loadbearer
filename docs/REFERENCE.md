@@ -181,6 +181,25 @@ Exit codes are stable: `lb run` exits with the job's own code; otherwise 69 daem
 
 API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 if the daemon has it), `POST /jobs`, `POST /jobs/batch` (a list of jobs: all are queued or none), `GET /jobs`, `GET /jobs/{id}`, `GET /jobs/{id}/log?offset=N` (raw bytes; `x-lb-next-offset`, `x-lb-done`, `x-lb-state` and `x-lb-host` headers), `POST /watch` (`{"jobs":[{"id","offset"}],"wait_ms"}`: new output, base64, for whichever of the jobs has any), `POST /jobs/{id}/cancel`, `GET /jobs/{id}/out` (the job's `--out` files as a tar; `DELETE` drops them), `GET /hosts`, `POST /hosts/{name}/drain`, `POST /hosts/{name}/enable`, `GET /health` (`version`, plus `state_dir` and its `state_dir_free_mb`/`state_dir_total_mb`). Nothing polls on a timer: `wait_ms` (up to 25 s) on `GET /jobs/{id}`, on the log and on `/watch` makes the daemon hold the request until the job finishes or prints something, which is how the CLI follows jobs.
 
+## Shell completions and man page
+
+`lb completions <shell>` prints a completion script for bash, zsh, fish, powershell or elvish. It covers commands, flags and fixed values (`--priority`, shells), not host names or job ids. Install it once, and again after upgrading `lb`:
+
+```sh
+# bash (also Git Bash)
+mkdir -p ~/.local/share/bash-completion/completions && lb completions bash > ~/.local/share/bash-completion/completions/lb
+# zsh: put `fpath=(~/.zfunc $fpath)` in ~/.zshrc before `compinit`
+mkdir -p ~/.zfunc && lb completions zsh > ~/.zfunc/_lb
+# fish
+lb completions fish > ~/.config/fish/completions/lb.fish
+# PowerShell: add this line to $PROFILE
+lb completions powershell | Out-String | Invoke-Expression
+# elvish: add this line to ~/.config/elvish/rc.elv
+eval (lb completions elvish | slurp)
+```
+
+The man page comes from the binary too, so it always matches `lb --help`. `lb man` prints `lb(1)` (`lb man | man -l -` to read it); `lb man --dir ~/.local/share/man/man1` writes it and a page per command (`man lb-run`).
+
 ## Agents
 
 - `lb guide` (alias `lb agent-help`) prints [`docs/AGENT_GUIDE.md`](AGENT_GUIDE.md), compiled into the binary.
