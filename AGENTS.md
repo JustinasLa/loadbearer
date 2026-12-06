@@ -19,6 +19,12 @@ Layout:
 
 Test: `cargo test`. Rust is in `~/.cargo` (`source ~/.cargo/env` first).
 
+Don't build on this box when another machine is free: several agents compiling here at once stall it. Run the checks on your working tree (uncommitted files included) through `lb`, which picks the freest machine that has cargo:
+
+```sh
+lb run --here --requires cargo --cpus 6 -- 'export CARGO_TARGET_DIR=$LB_CACHE/target; cargo fmt --check && cargo clippy --all-targets -j $LB_CPUS -- -D warnings && cargo test -j $LB_CPUS'
+```
+
 ## Rules
 
 - Commit as often as possible: small, focused commits.
