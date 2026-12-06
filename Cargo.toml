@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.88"
 description = "Turn the computers you already own into one big one: run shell commands over SSH on your machines, split by free CPU and GPU."
 repository = "https://github.com/JustinasLa/loadbearer"
-homepage = "https://github.com/JustinasLa/loadbearer"
 readme = "README.md"
 keywords = ["ssh", "scheduler", "distributed", "cli", "ci"]
 categories = ["command-line-utilities", "development-tools::build-utils", "concurrency"]
