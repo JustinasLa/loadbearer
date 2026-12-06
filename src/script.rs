@@ -543,6 +543,7 @@ lb_startup_clean() {
   case "$lb_last" in ''|*[!0-9]*) lb_last=0 ;; esac
   [ "$lb_now" -ge "$lb_last" ] && [ $((lb_now - lb_last)) -lt 1800 ] && return 0
   echo "$lb_now" 2>/dev/null > "$lb_base/.cleaned" || return 0
+  [ "$lb_base" -ef "$HOME" ] || chmod 700 "$lb_base" 2>/dev/null
   (
     find "$lb_run" "$lb_base/work" "$lb_base/cache/here" -mindepth 1 -maxdepth 1 \( \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete \) -o \( -name '*.git' ! -name 'store.git' -mmin +2880 -exec rm -rf {} + \) 2>/dev/null
     if [ -d "$lb_store/refs/lb" ]; then
@@ -943,6 +944,42 @@ mod tests {
         );
         assert_eq!(entries(&dir.path().join("work")), 0, "work dirs removed");
         assert_eq!(entries(&dir.path().join("run")), 0, "pidfile removed");
+    }
+
+    /// Work dirs hold the submitter's files and caches: other users on the
+    /// host can't get at them, unless base_dir is the home dir itself.
+    #[cfg(unix)]
+    #[test]
+    fn worker_makes_base_dir_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("lb");
+        let home = dir.path().join("home");
+        for d in [&base, &home] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = run_worker(base.to_str().unwrap(), &[ping_line("p")]);
+        assert_eq!(markers(&out)[1], Marker::Pong("p".into()), "{out}");
+        assert_eq!(mode(&base), 0o700);
+
+        let script = worker_script(&WorkerScript {
+            host: "h1",
+            os: Os::Linux,
+            base_dir: home.to_str().unwrap(),
+            wid: "w1",
+            low_cpu_priority: false,
+            cache_max_kb: 1 << 30,
+            prune_mirrors_days: 14,
+        });
+        let out = run_bash(&format!(
+            "export HOME={}\n{script}{}",
+            ansi_quote(home.to_str().unwrap()),
+            ping_line("p")
+        ));
+        assert_eq!(markers(&out)[1], Marker::Pong("p".into()), "{out}");
+        assert_eq!(mode(&home), 0o755, "the home dir keeps its mode");
     }
 
     #[test]
