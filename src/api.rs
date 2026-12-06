@@ -31,6 +31,13 @@ pub struct JobSpec {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    /// Snapshot commit (uploaded with `PUT /snapshots/{id}`) to check out
+    /// into the job's directory: `lb ... --here`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// Directory inside the checkout to start in (relative, no `..`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Scope of the job's persistent `LB_CACHE` dir (default: the repo, or
     /// "default" without one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
