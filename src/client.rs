@@ -1,18 +1,60 @@
 //! HTTP client for the daemon API, used by the CLI.
 
 use crate::api::{
-    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec,
-    MAX_WAIT_MS, WatchItem, WatchRequest, WatchResponse,
+    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION, HostInfo, Job,
+    JobSpec, MAX_WAIT_MS, WatchItem, WatchRequest, WatchResponse,
 };
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a client following a job keeps trying to reach a daemon that went
 /// away (a restart takes a few seconds) before it gives up.
 pub const RECONNECT_FOR: Duration = Duration::from_secs(60);
+
+/// Set once the version warning was printed (or isn't wanted), so `lb`
+/// prints it at most once per run.
+static VERSION_NOTED: AtomicBool = AtomicBool::new(false);
+
+/// Don't print the version warning in this process (`lb doctor` reports
+/// the mismatch as one of its checks instead).
+pub fn quiet_version_warning() {
+    VERSION_NOTED.store(true, Ordering::Relaxed);
+}
+
+/// The warning to print when the daemon runs another version than this `lb`.
+pub fn version_warning(daemon: &str) -> Option<String> {
+    let mine = env!("CARGO_PKG_VERSION");
+    (daemon != mine).then(|| {
+        format!(
+            "lb: warning: daemon is {daemon}, lb is {mine}: restart loadbearer.service \
+             (`systemctl --user restart loadbearer`) so both run the same version"
+        )
+    })
+}
+
+/// Warn once on stderr when the daemon that answered `resp` runs another
+/// version. Daemons older than the version header send none and are skipped.
+fn note_version(resp: &reqwest::Response) {
+    if VERSION_NOTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(v) = resp
+        .headers()
+        .get(HDR_VERSION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    if let Some(w) = version_warning(v)
+        && !VERSION_NOTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!("{w}");
+    }
+}
 
 /// Errors the CLI maps to fixed exit codes.
 #[derive(Debug)]
@@ -175,6 +217,7 @@ impl Client {
     }
 
     async fn check(&self, resp: reqwest::Response) -> Result<reqwest::Response> {
+        note_version(&resp);
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -297,6 +340,7 @@ impl Client {
             .send()
             .await
             .map_err(|e| self.send_err(e))?;
+        note_version(&resp);
         if resp.status().is_success() {
             return Ok(SnapshotCheck::Exists);
         }
@@ -407,4 +451,21 @@ fn root_cause(e: &dyn std::error::Error) -> String {
         cur = next;
     }
     cur.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_warning;
+
+    #[test]
+    fn warns_only_on_another_version() {
+        assert_eq!(version_warning(env!("CARGO_PKG_VERSION")), None);
+        let w = version_warning("0.0.1").unwrap();
+        assert!(
+            w.contains("daemon is 0.0.1")
+                && w.contains(concat!("lb is ", env!("CARGO_PKG_VERSION")))
+                && w.contains("restart loadbearer"),
+            "{w}"
+        );
+    }
 }

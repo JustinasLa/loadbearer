@@ -209,7 +209,9 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
         Some("sudo apt install openssh-client".into()),
     ));
 
-    // Daemon
+    // Daemon. The version check below reports a mismatch, so skip the
+    // client's own warning.
+    crate::client::quiet_version_warning();
     let client = ctx.client();
     let mut hosts = None;
     let mut state_disk = None;
@@ -232,8 +234,11 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
                 checks.push(check(
                     "version",
                     v == mine,
-                    format!("cli {mine}, daemon {v}"),
-                    Some("systemctl --user restart loadbearer".into()),
+                    format!("lb {mine}, daemon {v}"),
+                    Some(
+                        "systemctl --user restart loadbearer (the daemon keeps running the old binary until restarted)"
+                            .into(),
+                    ),
                 ));
                 match c.hosts().await {
                     Ok(hs) => hosts = Some(hs),
