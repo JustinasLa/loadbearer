@@ -1,12 +1,12 @@
 //! The `lb` command line. Never interactive (except `lb init` at a terminal); `--json` everywhere.
 
 use crate::api::{
-    HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, SECRET_MASK, Secrets,
-    WatchItem,
+    GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, SECRET_MASK,
+    Secrets, WatchItem,
 };
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
-use crate::scheduler::GpuView;
+use crate::scheduler::{self, Demand, GpuView};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -1181,12 +1181,23 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
                 .iter()
                 .filter(|h| takes(h, &a.job.requires))
                 .map(|h| {
-                    let free_gpus = h
+                    let views: Vec<GpuView> = h
                         .gpus
                         .iter()
-                        .filter(|g| g.state == "free" && GpuView::fits(g.mem_mb, gpu_mem))
-                        .count() as u32;
-                    let by_gpu = free_gpus.checked_div(gpus).unwrap_or(u32::MAX);
+                        .map(|g| GpuView {
+                            vendor: g.vendor,
+                            mem_mb: g.mem_mb,
+                            free: g.state == "free",
+                        })
+                        .collect();
+                    let d = Demand {
+                        cpus,
+                        gpus,
+                        gpu_mem_mb: gpu_mem,
+                        requires: &a.job.requires,
+                        ..Default::default()
+                    };
+                    let by_gpu = scheduler::gpu_jobs_fit(&views, &d);
                     let by_mem = mem_room(h).checked_div(mem).unwrap_or(u64::MAX);
                     (h.free / cpus)
                         .min(by_gpu)
@@ -1761,7 +1772,8 @@ fn mem_cell(h: &HostInfo) -> String {
     }
 }
 
-/// `1/1 RTX 2070 SUPER 8G`: free/total, then the model (or `2x A100 40G`).
+/// `1/1 nvidia RTX 2070 SUPER 8G`: free/total, the vendor, then the model
+/// (`nvidia mixed` for different models, `mixed` for different vendors).
 fn gpu_cell(h: &HostInfo) -> String {
     let Some(g) = h.gpus.first() else {
         return "-".into();
@@ -1769,10 +1781,21 @@ fn gpu_cell(h: &HostInfo) -> String {
     let name = g
         .name
         .trim_start_matches("NVIDIA ")
-        .trim_start_matches("GeForce ");
+        .trim_start_matches("GeForce ")
+        .trim_start_matches("AMD ");
     let mem = (g.mem_mb as f64 / 1024.0).round();
-    let model = if h.gpus.iter().all(|x| x.name == g.name) {
-        format!("{name} {mem}G")
+    let vendor = match g.vendor {
+        GpuVendor::Unknown => String::new(),
+        v => format!("{} ", v.as_str()),
+    };
+    let model = if h
+        .gpus
+        .iter()
+        .all(|x| x.name == g.name && x.vendor == g.vendor)
+    {
+        format!("{vendor}{name} {mem}G")
+    } else if h.gpus.iter().all(|x| x.vendor == g.vendor) {
+        format!("{vendor}mixed")
     } else {
         "mixed".into()
     };
@@ -1862,6 +1885,53 @@ pub fn subcommand_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_cell_names_vendor_and_model() {
+        let host = |gpus: serde_json::Value| -> HostInfo {
+            serde_json::from_value(serde_json::json!({
+                "name": "pc", "ssh": null, "os": "linux", "status": "online",
+                "enabled": true, "suspect": false, "cores": 8, "slots": null,
+                "reserve": 0, "used": 0, "running_jobs": 0, "external": 0, "free": 8,
+                "busy": 0.0, "mem_free_mb": null, "load1": null, "uname": null,
+                "tags": [], "last_error": null, "last_probe_secs_ago": 3,
+                "gpus": gpus, "gpus_free": 1,
+            }))
+            .unwrap()
+        };
+        let g = |vendor: &str, name: &str| {
+            serde_json::json!({"index": 0, "vendor": vendor, "name": name,
+                "mem_mb": 8192, "mem_used_mb": 0, "util": 0, "state": "free"})
+        };
+        let nv = g("nvidia", "NVIDIA GeForce RTX 2070 SUPER");
+        assert_eq!(
+            gpu_cell(&host(serde_json::json!([nv]))),
+            "1/1 nvidia RTX 2070 SUPER 8G"
+        );
+        let amd = g("amd", "AMD Radeon RX 7900 XTX");
+        assert_eq!(
+            gpu_cell(&host(serde_json::json!([amd]))),
+            "1/1 amd Radeon RX 7900 XTX 8G"
+        );
+        let amd2 = g("amd", "AMD Instinct MI210");
+        assert_eq!(
+            gpu_cell(&host(serde_json::json!([amd, amd2]))),
+            "1/2 amd mixed"
+        );
+        assert_eq!(gpu_cell(&host(serde_json::json!([nv, amd]))), "1/2 mixed");
+        assert_eq!(
+            gpu_cell(&host(serde_json::json!([g("unknown", "GPU")]))),
+            "1/1 GPU 8G"
+        );
+        // From a daemon that predates vendors.
+        let mut old = nv.clone();
+        old.as_object_mut().unwrap().remove("vendor");
+        assert_eq!(
+            gpu_cell(&host(serde_json::json!([old]))),
+            "1/1 nvidia RTX 2070 SUPER 8G"
+        );
+        assert_eq!(gpu_cell(&host(serde_json::json!([]))), "-");
+    }
 
     #[test]
     fn overload_note_says_why() {
