@@ -1,4 +1,4 @@
-//! The `lb` command line. Never interactive; `--json` everywhere.
+//! The `lb` command line. Never interactive (except `lb init` at a terminal); `--json` everywhere.
 
 use crate::api::{
     HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, SECRET_MASK, Secrets,
@@ -67,6 +67,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
+    /// First-run setup: write a config, install and start the daemon's systemd user service, run the checks.
+    #[command(
+        after_help = "Examples:\n  lb init                                   # asks which ~/.ssh/config machines to add\n  lb init --yes --host pc=my-desktop --host laptop=my-laptop:windows\n  lb init --keep-config                     # only (re)install and start the service\n\nEach --host is [NAME=]ALIAS[:linux|:windows]. Without :OS, lb asks the machine over ssh.\nExits 0 once the config and service are in place; the checks after it are a report."
+    )]
+    Init(InitArgs),
     /// Run the coordinator daemon (normally via systemd: loadbearer.service).
     #[command(
         after_help = "Examples:\n  lb serve\n  RUST_LOG=debug lb serve --config ./config.toml"
@@ -162,6 +167,31 @@ pub enum ColabCmd {
         #[arg(short, long, default_value = "loadbearer-colab.ipynb")]
         output: PathBuf,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// Add a machine by its ~/.ssh/config alias: [NAME=]ALIAS[:linux|:windows] (repeatable).
+    #[arg(long, value_parser = crate::init::parse_host_arg, value_name = "[NAME=]ALIAS[:OS]")]
+    pub host: Vec<crate::init::HostArg>,
+    /// Name for this machine in lb [default: its hostname].
+    #[arg(long, value_name = "NAME")]
+    pub local_name: Option<String>,
+    /// Leave this machine out of the hosts (it then only runs the daemon).
+    #[arg(long, conflicts_with = "local_name")]
+    pub no_local: bool,
+    /// Don't ask anything: add only this machine and the --host machines.
+    #[arg(short, long)]
+    pub yes: bool,
+    /// Replace an existing config.
+    #[arg(long)]
+    pub force: bool,
+    /// Keep an existing config; only install and start the service.
+    #[arg(long, conflicts_with_all = ["force", "host", "local_name", "no_local"])]
+    pub keep_config: bool,
+    /// Don't install or start the systemd user service.
+    #[arg(long)]
+    pub no_service: bool,
 }
 
 #[derive(Args, Debug)]
@@ -578,6 +608,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
     };
     let res = match cli.cmd {
         Cmd::Serve => serve(&ctx).await,
+        Cmd::Init(a) => crate::init::run(&ctx, a).await,
         Cmd::Run(a) => run(&ctx, a).await,
         Cmd::Batch(a) => batch(&ctx, a).await,
         Cmd::Shard(a) => shard(&ctx, a).await,
@@ -705,7 +736,7 @@ async fn serve(ctx: &Ctx) -> R<i32> {
         Fail::new(
             exit::CONFIG,
             format!(
-                "no config at {}.\nFix: copy examples/config.toml from the loadbearer repo there and edit the hosts.",
+                "no config at {}.\nFix: run `lb init` to write one.",
                 ctx.config_path.display()
             ),
         )

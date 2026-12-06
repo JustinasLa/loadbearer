@@ -98,7 +98,7 @@ fn key_body(pub_line: &str) -> String {
 }
 
 /// Write with mode 0600 (or `mode`) through a temp file and a rename.
-fn write_private(path: &Path, text: &str, mode: u32) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = path.with_extension("lbtmp");
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;

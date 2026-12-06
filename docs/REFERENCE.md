@@ -7,16 +7,24 @@ The technical details behind the [README](../README.md): how scheduling and exec
 ```sh
 cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
 sudo ln -sf ~/.local/bin/lb /usr/local/bin/lb        # so non-login shells (and agents) find it
-mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/config.toml   # edit hosts
-cp deploy/loadbearer.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now loadbearer
-lb doctor                                           # checks everything, prints fixes
+lb init                                             # config, systemd user service, then the doctor checks
+lb doctor                                           # checks everything again later, prints fixes
 lb hosts                                            # all machines online?
 lb each -- 'uname -a'                               # once on every machine
 lb run --here -- 'cargo test'                       # this folder's tests on one machine; exits with their exit code
 lb run --gpus 1 -- 'nvidia-smi'                     # a job with a GPU to itself
 lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is free
 ```
+
+### `lb init`
+
+First-run setup, in three steps:
+
+1. **Config.** Writes `~/.config/loadbearer/config.toml` (mode 600): this machine as a local host (named after its hostname; `--local-name NAME`, or `--no-local` to keep jobs off it) plus the machines you pick. At a terminal it lists the `Host` aliases in `~/.ssh/config` (and files it `Include`s) and asks which to add; `--host [NAME=]ALIAS[:linux|:windows]` (repeatable) picks them without asking, and `--yes` never asks. Without `:OS`, lb asks each machine over ssh (`BatchMode`, 5 s connect timeout); one it can't reach is written as `linux` with a comment, so check it. It refuses to replace an existing config: `--force` replaces it, `--keep-config` keeps it and only does the next step.
+2. **Service.** Installs `~/.config/systemd/user/loadbearer.service` from the copy of [`deploy/loadbearer.service`](../deploy/loadbearer.service) built into `lb`, with `ExecStart` set to the running `lb` binary's real path (and `--config` when the config is not at the default path). A changed unit is saved as `loadbearer.service.bak` first. Then `daemon-reload`, `enable`, and `start` (or `restart` if it was running and the config or unit changed: running jobs then rerun). It warns when linger is off (`loginctl enable-linger $USER` keeps the daemon running after you log out). Without a systemd user manager (macOS, WSL without systemd, containers) it installs nothing and tells you to run `lb serve` yourself; `--no-service` skips this step.
+3. **Checks.** Waits a few seconds for the daemon to probe the hosts, then prints the `lb doctor` checks.
+
+It exits 0 once the config and service are in place: the checks are a report (`doctor.ok` in `--json`, next to `config`, `hosts` with each `os_source`, `service` and `warnings`). Rerun `lb init --keep-config` after moving the `lb` binary.
 
 AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` installs a skill and instructions for Claude Code, Codex and Antigravity (see [Agents](#agents)).
 
@@ -41,7 +49,7 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 
 ## Requirements
 
-- Coordinator: Linux with `ssh`, systemd (user units) for the service.
+- Coordinator: Linux with `ssh`, systemd (user units) for the service (`lb init` sets it up; elsewhere run `lb serve` under your own supervisor).
 - Linux hosts: `bash`, coreutils, `git` for `--repo`.
 - Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed, but a WSL distro can be a second, Linux host on the same machine: see [WSL hosts](#wsl-hosts).
 - GPU hosts: an NVIDIA driver with `nvidia-smi` on the job shell's `PATH`.
@@ -263,7 +271,7 @@ The keys, `known_hosts`, `tunnel-guard`, `setup.json` and the notebook are in th
 
 ```sh
 systemctl --user disable --now loadbearer         # stops the daemon, its workers and ssh sessions
-rm -f ~/.config/systemd/user/loadbearer.service
+rm -f ~/.config/systemd/user/loadbearer.service ~/.config/systemd/user/loadbearer.service.bak
 systemctl --user daemon-reload
 rm -rf ~/.local/state/loadbearer                  # state_dir: logs, jobs.json, ssh sockets (mux/), snapshots, --out files
 rm -rf ~/.config/loadbearer                       # config.toml and colab/

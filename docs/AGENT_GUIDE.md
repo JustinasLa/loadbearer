@@ -42,7 +42,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
 - Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS`, `LB_CACHE` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
-- Other commands: `lb fetch ID` (copy a `--detach` job's `--out` files; once, within a day), `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
+- Other commands: `lb init` (first-run setup: config and daemon service; `lb init --yes --host pc=my-desktop` asks nothing), `lb fetch ID` (copy a `--detach` job's `--out` files; once, within a day), `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
 
 ## Exit codes
 - `lb run`: the job's own exit code (0 = success). `batch`/`shard`/`each`: 0 if every job succeeded, else 1.

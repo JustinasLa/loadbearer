@@ -50,7 +50,7 @@ fn is_executable(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn unit_path() -> PathBuf {
+pub fn unit_path() -> PathBuf {
     crate::config::home_dir().join(".config/systemd/user/loadbearer.service")
 }
 
@@ -62,6 +62,42 @@ fn mb_text(mb: u64) -> String {
 }
 
 pub async fn run(ctx: &Ctx) -> i32 {
+    let checks = checks(ctx).await;
+    let ok = checks.iter().all(|c| c.ok);
+    if ctx.json {
+        print_json(&serde_json::json!({ "ok": ok, "checks": checks }));
+    } else {
+        print_text(&checks);
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Print checks as `ok`/`FAIL` lines with their fixes, then a verdict.
+pub fn print_text(checks: &[Check]) {
+    for c in checks {
+        println!(
+            "{} {}: {}",
+            if c.ok { "ok  " } else { "FAIL" },
+            c.name,
+            c.detail
+        );
+        if let Some(f) = &c.fix {
+            println!("     fix: {f}");
+        }
+    }
+    let ok = checks.iter().all(|c| c.ok);
+    println!(
+        "{}",
+        if ok {
+            "all good"
+        } else {
+            "some checks failed; run the fixes above"
+        }
+    );
+}
+
+/// Every `lb doctor` check, without printing.
+pub async fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut checks = Vec::new();
 
     // Config
@@ -85,11 +121,7 @@ pub async fn run(ctx: &Ctx) -> i32 {
                 "config",
                 ctx.url.is_some(),
                 format!("no config at {}", ctx.config_path.display()),
-                Some(format!(
-                    "mkdir -p {dir} && cp <loadbearer repo>/examples/config.toml {path}  # then edit the hosts",
-                    dir = ctx.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
-                    path = ctx.config_path.display()
-                )),
+                Some("lb init  # writes a starter config and starts the daemon".into()),
             ));
             None
         }
@@ -215,7 +247,7 @@ pub async fn run(ctx: &Ctx) -> i32 {
                     "systemctl --user start loadbearer && journalctl --user -u loadbearer -n 30"
                         .to_string()
                 } else {
-                    "install the systemd user unit from the loadbearer README (deploy/loadbearer.service), or run `lb serve` in a terminal".to_string()
+                    "lb init --keep-config  # installs and starts the systemd user service; or run `lb serve` in a terminal".to_string()
                 };
                 checks.push(check(
                     "daemon",
@@ -338,31 +370,7 @@ pub async fn run(ctx: &Ctx) -> i32 {
         Some("lb setup-agents".into()),
     ));
 
-    let ok = checks.iter().all(|c| c.ok);
-    if ctx.json {
-        print_json(&serde_json::json!({ "ok": ok, "checks": checks }));
-    } else {
-        for c in &checks {
-            println!(
-                "{} {}: {}",
-                if c.ok { "ok  " } else { "FAIL" },
-                c.name,
-                c.detail
-            );
-            if let Some(f) = &c.fix {
-                println!("     fix: {f}");
-            }
-        }
-        println!(
-            "{}",
-            if ok {
-                "all good"
-            } else {
-                "some checks failed; run the fixes above"
-            }
-        );
-    }
-    if ok { 0 } else { 1 }
+    checks
 }
 
 /// Where each configured tool was found, as tags for `--requires`. Only a
