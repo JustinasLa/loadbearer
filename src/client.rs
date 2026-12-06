@@ -295,6 +295,30 @@ impl Client {
         self.send(rb).await.map(|_| ())
     }
 
+    /// The job's `--out` files as a tar archive; None if it has none here.
+    pub async fn out(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let rb = self
+            .req(Method::GET, &format!("/jobs/{id}/out"))
+            .timeout(TRANSFER_TIMEOUT);
+        let resp = match self.send(rb).await {
+            Ok(r) => r,
+            Err(ClientError::Api { status: 404, .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| ClientError::Other(format!("downloading --out files: {e}")))?;
+        Ok(Some(body.to_vec()))
+    }
+
+    /// Let the daemon delete the job's `--out` files.
+    pub async fn delete_out(&self, id: &str) -> Result<()> {
+        self.send(self.req(Method::DELETE, &format!("/jobs/{id}/out")))
+            .await
+            .map(|_| ())
+    }
+
     pub async fn hosts(&self) -> Result<Vec<HostInfo>> {
         self.get("/hosts").await
     }

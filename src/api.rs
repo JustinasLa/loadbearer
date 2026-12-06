@@ -46,6 +46,10 @@ pub struct JobSpec {
     /// Directory inside the checkout to start in (relative, no `..`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Globs (relative to where the command started) of files to send back
+    /// when the job ends: `lb ... --out GLOB`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out: Vec<String>,
     /// Scope of the job's persistent `LB_CACHE` dir (default: the repo, or
     /// "default" without one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +202,10 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_ids: Vec<u32>,
     pub exit_code: Option<i32>,
+    /// Size of the `--out` files the job sent back (fetch them with
+    /// `GET /jobs/{id}/out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_bytes: Option<u64>,
     pub error: Option<String>,
     /// Machine-readable reason for `error` (e.g. "no_eligible_host", "transport").
     #[serde(default)]

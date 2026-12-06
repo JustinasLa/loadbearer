@@ -19,6 +19,9 @@ pub const MARK: u8 = 0x1e;
 pub const SETUP_FAILED: i32 = 125;
 /// Work dirs a worker creates per `mkdir`, and jobs it finishes per `rm`.
 const POOL: usize = 8;
+/// Base64 characters per line of `--out` data a worker sends back (a
+/// multiple of 4, so each line decodes by itself).
+pub const OUT_LINE: usize = 32 * 1024;
 /// Raw bytes per line of base64 data sent to a worker (a multiple of 3, so
 /// each line is whole base64).
 pub const DATA_LINE: usize = 24 * 1024;
@@ -65,6 +68,10 @@ pub struct JobLine<'a> {
     pub push: bool,
     /// Directory inside the checkout to start in.
     pub cwd: Option<&'a str>,
+    /// `--out` globs: matching files are sent back after the command.
+    pub out: &'a [String],
+    /// Most bytes of `--out` files the worker sends.
+    pub out_max: u64,
 }
 
 impl JobLine<'_> {
@@ -218,6 +225,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(3 * POOL).to_string())
+        .replace("@OUT_LINE@", &OUT_LINE.to_string())
         .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
             "@PRUNE_MIN@",
@@ -405,6 +413,34 @@ lb_unpack() {
     git -C "$lb_cd" -c advice.detachedHead=false checkout -q --detach "$lb_snap"
   } </dev/null || lb_fail "cannot check out snapshot $lb_snap"
 }
+lb_collect() (
+  cd "$lb_cd" 2>/dev/null || exit 0
+  shopt -s nullglob globstar
+  set -f; IFS=$'\n'; lb_ps=($lb_outs); set +f; IFS=
+  lb_m=(); declare -A lb_seen
+  for lb_p in "${lb_ps[@]}"; do
+    lb_n=0
+    for lb_f in $lb_p; do
+      [ -e "$lb_f" ] || continue
+      lb_n=1
+      [ -n "${lb_seen["$lb_f"]}" ] && continue
+      lb_seen["$lb_f"]=1; lb_m+=("$lb_f")
+    done
+    [ "$lb_n" = 1 ] || echo "loadbearer: --out $lb_p matched nothing"
+  done
+  [ "${#lb_m[@]}" -gt 0 ] || exit 0
+  lb_sz=$(du -scbL -- "${lb_m[@]}" 2>/dev/null)
+  lb_sz=${lb_sz##*$'\n'}; lb_sz=${lb_sz%%[!0-9]*}
+  if [ "${lb_sz:-0}" -gt "$lb_outmax" ]; then
+    echo "loadbearer: --out files are $lb_sz bytes, over the limit of $lb_outmax; nothing copied"
+    exit 0
+  fi
+  lb_err="$lb_run/$lb_id.tarerr"
+  printf '\036LB-OUT-BEGIN\n'
+  tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | base64 -w @OUT_LINE@ | sed $'s/^/\036LB-D /'
+  printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+  cat "$lb_err" 2>/dev/null; rm -f "$lb_err"
+)
 lb_job() {
   lb_pidfile="$lb_run/$lb_id.pid"
   lb_cancel="$lb_run/$lb_id.cancel"
@@ -447,6 +483,7 @@ lb_job() {
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -n "$lb_repo" ] && touch "$lb_cache/lb-used" 2>/dev/null
+  [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && lb_collect </dev/null
   return "$lb_rc"
 }
 lb_mkpool 2>/dev/null
@@ -488,7 +525,7 @@ pub fn job_line(p: &JobLine) -> String {
     }
     let key = p.repo.map(repo_key).unwrap_or_default(); // path-safe by construction
     line(&format!(
-        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_snap={} lb_push={} lb_sub={} lb_cmd={}",
+        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_snap={} lb_push={} lb_sub={} lb_outs={} lb_outmax={} lb_cmd={}",
         ansi_quote(p.job_id),
         p.shard,
         p.shards.max(1),
@@ -501,6 +538,8 @@ pub fn job_line(p: &JobLine) -> String {
         ansi_quote(p.snapshot.unwrap_or("")),
         if p.push { "1" } else { "''" },
         ansi_quote(p.cwd.unwrap_or("")),
+        ansi_quote(&p.out.join("\n")),
+        p.out_max,
         ansi_quote(p.command),
     ))
 }
@@ -589,6 +628,12 @@ pub enum Marker {
     BadLine,
     /// The worker needs the data of this snapshot sent to it.
     Need(String),
+    /// `--out` files follow as `Data` lines (a tar archive).
+    OutBegin,
+    /// One line of base64 data.
+    Data(String),
+    /// The end of the `--out` files, with tar's exit code.
+    OutEnd(i32),
 }
 
 /// Split one line of worker output into the user-visible bytes and an optional
@@ -605,6 +650,12 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
         Some(Marker::Ready)
     } else if rest == "LB-BADLINE" {
         Some(Marker::BadLine)
+    } else if let Some(d) = rest.strip_prefix("LB-D ") {
+        Some(Marker::Data(d.to_string()))
+    } else if rest == "LB-OUT-BEGIN" {
+        Some(Marker::OutBegin)
+    } else if let Some(code) = rest.strip_prefix("LB-OUT-END ") {
+        code.trim().parse().ok().map(Marker::OutEnd)
     } else if let Some(id) = rest.strip_prefix("LB-NEED ") {
         Some(Marker::Need(id.trim().to_string()))
     } else if let Some(code) = rest.strip_prefix("LB-EXIT ") {
@@ -750,6 +801,18 @@ mod tests {
             Some(Marker::Pong("abc".into()))
         );
         assert_eq!(split_marker(b"\x1eLB-BADLINE\n").1, Some(Marker::BadLine));
+        assert_eq!(
+            split_marker(b"\x1eLB-OUT-BEGIN\n").1,
+            Some(Marker::OutBegin)
+        );
+        assert_eq!(
+            split_marker(b"\x1eLB-D QUJD\n").1,
+            Some(Marker::Data("QUJD".into()))
+        );
+        assert_eq!(
+            split_marker(b"\x1eLB-OUT-END 2\n").1,
+            Some(Marker::OutEnd(2))
+        );
         assert_eq!(
             split_marker(b"\x1eLB-NEED abc\n").1,
             Some(Marker::Need("abc".into()))
@@ -1141,6 +1204,76 @@ mod tests {
             "{out}"
         );
         assert_eq!(entries(&dir.path().join("cache/here")), 0);
+    }
+
+    /// The `--out` archive a worker printed, decoded.
+    fn out_tar(out: &str) -> Option<(Vec<u8>, i32)> {
+        use base64::Engine;
+        let mut tar = None;
+        for m in markers(out) {
+            match m {
+                Marker::OutBegin => tar = Some(Vec::new()),
+                Marker::Data(d) => tar
+                    .as_mut()
+                    .unwrap()
+                    .extend(base64::engine::general_purpose::STANDARD.decode(d).unwrap()),
+                Marker::OutEnd(rc) => return Some((tar.unwrap(), rc)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sends_out_files_back_after_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let globs: Vec<String> = ["f*.bin", "res/**/*.txt", "f1.bin", "missing.*", "dir"]
+            .map(String::from)
+            .to_vec();
+        let cmd = "head -c 100000 /dev/urandom > f1.bin; echo two > 'f 2.bin'; \
+                   mkdir -p res/a/b dir; echo deep > res/a/b/x.txt; echo d > dir/y; echo skip > other.bin; exit 3";
+        let line = |id: &'static str, max: u64| {
+            job_line(&JobLine {
+                job_id: id,
+                command: cmd,
+                out: &globs,
+                out_max: max,
+                shards: 1,
+                ..Default::default()
+            })
+        };
+        let out = run_worker(&base(&dir), &[line("o1", 1 << 20), line("o2", 1000)]);
+        // The job's own exit code survives; the files come back as a tar.
+        assert_eq!(exit_codes(&out), vec![3, 3], "{out}");
+        assert!(
+            out.contains("loadbearer: --out missing.* matched nothing"),
+            "{out}"
+        );
+        let (tar, rc) = out_tar(&out).expect("an archive");
+        assert_eq!(rc, 0);
+        let dst = tempfile::tempdir().unwrap();
+        let x = crate::outfiles::extract(&tar, dst.path()).unwrap();
+        let mut files = x.files.clone();
+        files.sort();
+        assert_eq!(files, ["dir/y", "f 2.bin", "f1.bin", "res/a/b/x.txt"]);
+        assert_eq!(
+            std::fs::metadata(dst.path().join("f1.bin")).unwrap().len(),
+            100000
+        );
+        // Over the limit: nothing is sent, and the log says why.
+        assert!(
+            out.contains("over the limit of 1000; nothing copied"),
+            "{out}"
+        );
+        assert_eq!(
+            markers(&out)
+                .iter()
+                .filter(|m| **m == Marker::OutBegin)
+                .count(),
+            1
+        );
+        assert_eq!(entries(&dir.path().join("work")), 0);
+        assert_eq!(entries(&dir.path().join("run")), 0);
     }
 
     #[test]

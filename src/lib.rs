@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod doctor;
 pub mod joblog;
+pub mod outfiles;
 pub mod probe;
 pub mod scheduler;
 pub mod script;

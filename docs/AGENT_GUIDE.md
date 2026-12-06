@@ -13,7 +13,8 @@ lb batch jobs.txt                                  # 2. fan out: one command per
 lb shard --auto -- './sim --part $LB_SHARD --of $LB_SHARDS'   # 3. simulation over all free slots
 lb shard -n 40 --timeout 2h -- 'python sim.py --seed $LB_SHARD'
 lb shard -n 8 --mem 4G -- './sim --seed $LB_SHARD'  #    each shard needs 4 GB free RAM on its host
-lb run --gpus 1 -- 'blender -b scene.blend -f 1'   #    GPU job: waits for a free GPU, gets CUDA_VISIBLE_DEVICES
+lb run --here --requires blender --gpus 1 --out 'frames/*' -- 'blender -b scene.blend -o //frames/f_#### -f 1'  # GPU render: sends the scene, copies the frame back
+lb shard -n 4 --here --gpus 1 --out 'frames/*' -- 'blender -b scene.blend -o //frames/f_#### -f $((LB_SHARD+1))'  # frames land in shard-0/ .. shard-3/
 lb run --gpus 1 --gpu-mem 10G -- 'python train.py' #    only on a GPU with at least 10 GB of memory
 lb run --priority high -- 'cargo check'           #    quick check jumps the queue ahead of normal/low jobs
 lb shard -n 400 --priority low -- './sim $LB_SHARD'   #  big background sweep: yields to everyone else
@@ -34,13 +35,14 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
 - `--priority low|normal|high` (default normal, also for batch/shard): queued jobs start highest priority first, then oldest first. Running jobs are never stopped. A waiting job keeps lower-priority jobs off the room it needs, so a wide `--cpus 8` job still gets its turn. Use `low` for big sweeps, `high` only for short jobs someone is waiting on.
 - `--here` send the current git working tree (committed, uncommitted and untracked files; not ignored ones) and start in the same subdirectory. Max 256 MB compressed; cached per host, so reruns of an unchanged tree send nothing. `$LB_CACHE` is then per local repo.
+- `--out GLOB` (repeatable) copy matching files (relative to where the job started; `**` recurses, `*` skips dotfiles) back when the job ends, also when it fails, into `--out-dir DIR` (default `.`); batch/shard/each put each job's files in `job-N/`, `shard-N/` or `HOST/`. Max 256 MB per job. Not on cancel or timeout.
 - `--repo URL --rev REV` check out pushed code into the job dir instead · `--env K=V` (repeatable) · `--name NAME` · `--retries N`.
 - `--secret NAME` (repeatable) passes your `$NAME` to the job without saving or showing it: `lb status`/`--json` show `NAME=***`. Use it for tokens instead of `--env`. `--secret NAME=VALUE` works too but lands in shell history. A queued job with secrets fails (`error_kind` `secrets_lost`) if the daemon restarts before it runs: resubmit it.
 - `--cache-key NAME` share `$LB_CACHE` under this name instead of per repo (`[A-Za-z0-9_.-]`).
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
 - Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS`, `LB_CACHE` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
-- Other commands: `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
+- Other commands: `lb fetch ID` (copy a `--detach` job's `--out` files; once, within a day), `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST`, `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb serve` (the daemon itself).
 
 ## Exit codes
 - `lb run`: the job's own exit code (0 = success). `batch`/`shard`/`each`: 0 if every job succeeded, else 1.
@@ -48,8 +50,8 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost (or daemon restarted) on every retry
 
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
-- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","spec":{"command",...}}` (`priority`: low, normal or high)
-- `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output"}]}`
+- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","out_bytes","out_files","spec":{"command",...}}` (`priority`: low, normal or high)
+- `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output","out_files"}]}` (`out_files`: local paths of `--out` files)
 - `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","mem_free_mb","mem_total_mb","mem_reserved_mb","disk_free_mb","disk_total_mb","disk_low","tags","tools","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy; `disk_low`: under `min_free_disk_mb` free, so no new jobs go there)
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
 - `state` is one of queued, running, succeeded, failed, cancelled, timed_out, error. `output` keeps the last 64 KB.
@@ -58,11 +60,12 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - Single-quote the command (`lb run -- 'echo $LB_HOST'`) or your local shell expands it first.
 - A job holds `--cpus` slots but nothing stops it using every core: pass `$LB_CPUS` to parallel tools (`make -j$LB_CPUS`, `cargo build -j $LB_CPUS`, `cargo test -j $LB_CPUS -- --test-threads=$LB_CPUS`, `pytest -n $LB_CPUS`) and ask for as many `--cpus` as it will use.
 - Jobs run at low CPU priority (nice 10; below-normal on Windows; unrelated to `--priority`, which orders the queue) so the machines stay usable; a busy machine gives them less CPU. Timing-sensitive benchmarks: ask the user to set `low_cpu_priority = false` for that host.
-- Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: print results or push them somewhere. Background processes a job leaves behind are killed when its command exits.
+- Jobs run in bash (Git Bash on Windows) in a fresh temp dir that is deleted afterwards: bring results back with `--out`, print them or push them somewhere. Background processes a job leaves behind are killed when its command exits.
 - `$LB_CACHE` is a dir on that host kept between jobs: one per `--repo` (or `--cache-key`), else one shared `default`. Put build output there (`CARGO_TARGET_DIR=$LB_CACHE/target`, `npm_config_cache=$LB_CACHE/npm`). Cargo still rebuilds the repo's own crates (a fresh checkout has new mtimes). It is per host, may be empty (first job there, or evicted when the host's caches pass `cache_max_gb`, 20 GB), and jobs running at once share it: cargo locks its target dir, other tools may need their own lock or a subdir per job.
 - No stdin. Local files reach a job only through `--here` (a git repo is needed) or `--repo/--rev`. Private repos need git credentials on each host. A host's mirror of a repo that no job has used for 14 days is deleted (the next `--repo` job clones it again).
 - A job's log is capped (100 MB by default): past it, the log keeps the first and the last output and says `[lb] ... output cut`. Pipe chatty commands through `tail -n 200`, or save big output somewhere that lasts.
 - Ask for the tool the job needs, not an OS: `--requires cargo` for Rust, `--requires python3`, `--requires docker`. Not every machine has every tool; a tool no machine has fails at once with exit 76. A tool tag only means the command is on PATH: `docker` doesn't mean its daemon is running.
+- Blender on Windows: write output with `-o //frames/f_####` (blend-relative, in a subdir). A plain relative `-o` lands in `C:\`, and Git Bash rewrites a bare `//name`.
 - A GPU running something else (a game, another render: 50%+ busy) counts as taken until it calms down. `--requires gpu` alone doesn't reserve a GPU; use `--gpus 1`.
 - The laptop may be asleep or offline; jobs then go elsewhere or wait in the queue (`--queue-timeout`).
 - A daemon restart (every deploy) stops running jobs and runs them again from the start; each restart uses one of the job's `--retries`. Commands that follow jobs (run, logs -f, batch, shard, each) wait up to 60 s for the daemon to come back and carry on; after that they exit 69, and `lb logs 1a2b3c4d -f` picks the job up again.
