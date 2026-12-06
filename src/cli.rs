@@ -143,6 +143,14 @@ pub enum Cmd {
         after_help = "Examples:\n  lb colab setup\n  lb colab secret\n  lb colab notebook -o loadbearer-colab.ipynb"
     )]
     Colab(ColabCmd),
+    /// Print a shell completion script to stdout.
+    #[command(
+        after_help = "Examples:\n  lb completions bash > ~/.local/share/bash-completion/completions/lb\n  lb completions zsh > ~/.zfunc/_lb\n  lb completions fish > ~/.config/fish/completions/lb.fish"
+    )]
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -631,6 +639,10 @@ pub async fn run_cli(cli: Cli) -> i32 {
         Cmd::Doctor => Ok(crate::doctor::run(&ctx).await),
         Cmd::SetupAgents(a) => crate::agents::run(&ctx, a),
         Cmd::Colab(c) => colab(&ctx, c),
+        Cmd::Completions { shell } => {
+            completions(shell, &mut std::io::stdout());
+            Ok(exit::OK)
+        }
     };
     match res {
         Ok(code) => code,
@@ -643,6 +655,12 @@ pub async fn run_cli(cli: Cli) -> i32 {
             f.code
         }
     }
+}
+
+/// Write `shell`'s completion script for `lb`. Host names and job ids are not
+/// completed: they live in the daemon, and clap's dynamic completion is unstable.
+pub fn completions(shell: clap_complete::Shell, out: &mut dyn Write) {
+    clap_complete::generate(shell, &mut Cli::command(), "lb", out);
 }
 
 fn colab(ctx: &Ctx, c: ColabCmd) -> R<i32> {
@@ -1810,6 +1828,17 @@ mod tests {
             v.insert(2, "--mem");
             v.insert(3, "1G");
             assert!(Cli::try_parse_from(&v).is_ok(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn completions_generate_for_every_shell() {
+        use clap::ValueEnum;
+        for &shell in clap_complete::Shell::value_variants() {
+            let mut out = Vec::new();
+            completions(shell, &mut out);
+            let script = String::from_utf8(out).unwrap();
+            assert!(script.contains("setup-agents"), "{shell}: {script}");
         }
     }
 
