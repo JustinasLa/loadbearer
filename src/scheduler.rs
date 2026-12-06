@@ -27,7 +27,7 @@
 //! A fallback host (by default the daemon's own machine) only gets a job
 //! when no other eligible host has room for it.
 
-use crate::api::GpuVendor;
+use crate::api::{GpuVendor, JobSpec};
 
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
@@ -64,11 +64,35 @@ pub struct GpuView {
     pub vendor: GpuVendor,
     /// Total memory; 0 if unknown (then any `gpu_mem_mb` could fit).
     pub mem_mb: u64,
-    /// Neither held by our jobs nor busy with other work.
+    /// Idle: no job of ours on it, whole or shared, and not busy with other
+    /// work. A job with whole GPUs needs idle ones.
     pub free: bool,
+    /// Shared jobs may start here: no job of ours has it to itself, it isn't
+    /// busy with other work, and no waiting job is holding it back.
+    pub open: bool,
+    /// Thousandths of it that our shared jobs hold.
+    pub share_used: u32,
+    /// Memory a new shared job can count on (see [`gpu_mem_room`]).
+    /// Ignored when `mem_mb` is 0.
+    pub mem_room_mb: u64,
 }
 
+/// A whole GPU, in thousandths.
+pub const WHOLE_GPU: u32 = 1000;
+
 impl GpuView {
+    /// An idle GPU with nothing of ours on it.
+    pub fn idle(vendor: GpuVendor, mem_mb: u64) -> GpuView {
+        GpuView {
+            vendor,
+            mem_mb,
+            free: true,
+            open: true,
+            share_used: 0,
+            mem_room_mb: mem_mb,
+        }
+    }
+
     /// Does a GPU with `mem_mb` (0 = unknown) have at least `need_mb`?
     pub fn fits(mem_mb: u64, need_mb: u64) -> bool {
         mem_mb == 0 || mem_mb >= need_mb
@@ -78,16 +102,43 @@ impl GpuView {
         Self::fits(self.mem_mb, mb)
     }
 
-    /// Could this GPU serve the job, ignoring whether it is free? A GPU of
-    /// unknown vendor (from `gpus = N`) matches any vendor tag.
+    /// Could this GPU ever serve the job: the right vendor and big enough?
+    /// A GPU of unknown vendor (from `gpus = N`) matches any vendor tag.
     fn suits(&self, d: &Demand) -> bool {
         self.has_mem(d.gpu_mem_mb)
             && d.gpu_vendor()
                 .is_none_or(|v| self.vendor == v || self.vendor == GpuVendor::Unknown)
     }
+
+    /// Is there room on it now for a shared job taking `share` thousandths
+    /// and `d.gpu_mem_mb` of its memory?
+    fn share_fits(&self, d: &Demand, share: u32) -> bool {
+        self.open
+            && self.suits(d)
+            && self.share_used + share <= WHOLE_GPU
+            && (self.mem_mb == 0 || self.mem_room_mb >= d.gpu_mem_mb)
+    }
 }
 
-/// The most GPUs of one vendor that suit the job (free ones only if
+/// Memory on a GPU of `total_mb` that a new shared job can count on.
+///
+/// The probe shows what was in use (`probed_used_mb`, other work and ours),
+/// but it is up to a probe interval old and a job that just started hasn't
+/// allocated yet. So memory promised to our jobs that started since
+/// (`unsettled_mb`, as with `--mem`) is added to it. And a job may not use
+/// all it was promised yet, or only at its peak, so the GPU never counts as
+/// having more room than what all our shared jobs on it were promised
+/// (`promised_mb`) leaves: the larger of the two is taken as used.
+pub fn gpu_mem_room(
+    total_mb: u64,
+    probed_used_mb: u64,
+    unsettled_mb: u64,
+    promised_mb: u64,
+) -> u64 {
+    total_mb.saturating_sub((probed_used_mb.saturating_add(unsettled_mb)).max(promised_mb))
+}
+
+/// The most GPUs of one vendor that suit the job (idle ones only if
 /// `free_only`): a job's GPUs never mix vendors.
 fn gpus_suiting(gpus: &[GpuView], d: &Demand, free_only: bool) -> u32 {
     let count = |v: GpuVendor| {
@@ -101,21 +152,52 @@ fn gpus_suiting(gpus: &[GpuView], d: &Demand, free_only: bool) -> u32 {
     vendors.into_iter().map(count).max().unwrap_or(0)
 }
 
-/// Pick the GPUs for a job that [`pick`] placed on this host: `d.gpus` free
-/// ones that suit it, all of one vendor (the first vendor in `gpus` order
-/// that has enough), in index order. Marks them taken and returns their
-/// positions, or None if they don't fit (then nothing changes).
+/// Pick the GPUs for a job that [`pick`] placed on this host, mark them
+/// taken and return their positions, or None if they don't fit (then
+/// nothing changes). See [`choose_gpus`].
 pub fn take_gpus(gpus: &mut [GpuView], d: &Demand) -> Option<Vec<usize>> {
+    let picked = choose_gpus(gpus, d)?;
+    apply_gpus(gpus, &picked, d);
+    Some(picked)
+}
+
+/// The positions of the GPUs a job would get, or None if they don't fit.
+///
+/// Whole GPUs: `d.gpus` idle ones that suit it, all of one vendor (the first
+/// vendor in `gpus` order that has enough), in index order.
+///
+/// A shared job: the one GPU with room for it that is already the fullest
+/// (most share held, then least memory left), so shared jobs pack together
+/// and leave other GPUs idle for jobs that need whole ones.
+pub fn choose_gpus(gpus: &[GpuView], d: &Demand) -> Option<Vec<usize>> {
+    if let Some(share) = d.gpu_share {
+        let (i, _) = gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.share_fits(d, share))
+            .min_by_key(|(i, g)| {
+                (
+                    std::cmp::Reverse(g.share_used + u32::from(!g.free)),
+                    if g.mem_mb == 0 {
+                        u64::MAX
+                    } else {
+                        g.mem_room_mb
+                    },
+                    *i,
+                )
+            })?;
+        return Some(vec![i]);
+    }
     if d.gpus == 0 {
         return Some(Vec::new());
     }
     let mut vendors: Vec<GpuVendor> = Vec::new();
-    for g in gpus.iter() {
+    for g in gpus {
         if !vendors.contains(&g.vendor) {
             vendors.push(g.vendor);
         }
     }
-    for v in vendors {
+    vendors.into_iter().find_map(|v| {
         let picked: Vec<usize> = gpus
             .iter()
             .enumerate()
@@ -123,25 +205,34 @@ pub fn take_gpus(gpus: &mut [GpuView], d: &Demand) -> Option<Vec<usize>> {
             .map(|(i, _)| i)
             .take(d.gpus as usize)
             .collect();
-        if picked.len() == d.gpus as usize {
-            for &i in &picked {
-                gpus[i].free = false;
-            }
-            return Some(picked);
-        }
-    }
-    None
+        (picked.len() == d.gpus as usize).then_some(picked)
+    })
 }
 
-/// How many jobs like `d` the free GPUs in `gpus` could take at once.
-/// `u32::MAX` for a job without GPUs.
+/// Mark the GPUs at `picked` as taken by the job.
+pub fn apply_gpus(gpus: &mut [GpuView], picked: &[usize], d: &Demand) {
+    for &i in picked {
+        let Some(g) = gpus.get_mut(i) else { continue };
+        g.free = false;
+        match d.gpu_share {
+            Some(share) => {
+                g.share_used += share;
+                g.mem_room_mb = g.mem_room_mb.saturating_sub(d.gpu_mem_mb);
+            }
+            None => g.open = false,
+        }
+    }
+}
+
+/// How many jobs like `d` the GPUs in `gpus` could take at once, as far as
+/// GPUs go (at most a few thousand). `u32::MAX` for a job without GPUs.
 pub fn gpu_jobs_fit(gpus: &[GpuView], d: &Demand) -> u32 {
-    if d.gpus == 0 {
+    if !d.uses_gpu() {
         return u32::MAX;
     }
     let mut left = gpus.to_vec();
     let mut n = 0;
-    while take_gpus(&mut left, d).is_some() {
+    while n < 4096 && take_gpus(&mut left, d).is_some() {
         n += 1;
     }
     n
@@ -150,20 +241,43 @@ pub fn gpu_jobs_fit(gpus: &[GpuView], d: &Demand) -> u32 {
 #[derive(Debug, Clone, Default)]
 pub struct Demand<'a> {
     pub cpus: u32,
+    /// Whole GPUs, each to itself.
     pub gpus: u32,
+    /// A job that shares one GPU: its share in thousandths (0 when it only
+    /// asked for GPU memory). `gpus` is then 0.
+    pub gpu_share: Option<u32>,
     /// RAM the job needs free (0 = don't care).
     pub mem_mb: u64,
-    /// Smallest total memory each of its GPUs must have (0 = any).
+    /// GPU memory: whole GPUs must have at least this much in total; a
+    /// shared job needs this much of its GPU's room (0 = any).
     pub gpu_mem_mb: u64,
     pub requires: &'a [String],
     /// Hosts this job already failed on; avoided while another host could run it.
     pub avoid: &'a [String],
 }
 
-impl Demand<'_> {
+impl<'a> Demand<'a> {
+    /// What the scheduler needs to know about a job.
+    pub fn of(spec: &'a JobSpec, avoid: &'a [String]) -> Demand<'a> {
+        Demand {
+            cpus: spec.cpus(),
+            gpus: spec.gpus(),
+            gpu_share: spec.gpu_share_milli(),
+            mem_mb: spec.mem_mb(),
+            gpu_mem_mb: spec.gpu_mem_mb(),
+            requires: &spec.requires,
+            avoid,
+        }
+    }
+
     /// The GPU vendor a tag in `requires` asks for (`nvidia`, `amd`).
     pub fn gpu_vendor(&self) -> Option<GpuVendor> {
         self.requires.iter().find_map(|t| GpuVendor::from_tag(t))
+    }
+
+    /// Does it need a GPU, whole or shared?
+    pub fn uses_gpu(&self) -> bool {
+        self.gpus > 0 || self.gpu_share.is_some()
     }
 }
 
@@ -188,17 +302,31 @@ impl HostView<'_> {
     }
 
     /// Leave room for jobs that are waiting for this host: `cpus` more in
-    /// use, `mem_mb` less free, and the `gpus` biggest free GPUs taken (so a
-    /// waiting job that needs a big GPU keeps it).
+    /// use, `mem_mb` less free, and `gpus` GPUs held back (see
+    /// [`HostView::hold_back_gpus`]).
     pub fn hold_back(&mut self, cpus: u32, gpus: u32, mem_mb: u64) {
         self.used = self.used.saturating_add(cpus);
         self.mem_free_mb = self.mem_free_mb.saturating_sub(mem_mb);
-        if gpus > 0 && !self.gpus.is_empty() {
-            let mut free: Vec<&mut GpuView> = self.gpus.iter_mut().filter(|g| g.free).collect();
-            free.sort_by_key(|g| std::cmp::Reverse(g.mem_mb));
-            for g in free.into_iter().take(gpus as usize) {
-                g.free = false;
-            }
+        self.hold_back_gpus(gpus);
+    }
+
+    /// Keep `n` GPUs for waiting jobs: no new job starts on them. Idle ones
+    /// first, biggest first (so a waiting job that needs a big GPU keeps
+    /// it); then the ones our shared jobs use least, which drain as those
+    /// jobs end instead of taking on new ones, so a job that needs a whole
+    /// GPU gets one even while shared jobs keep coming.
+    pub fn hold_back_gpus(&mut self, n: u32) {
+        if n == 0 {
+            return;
+        }
+        let mut open: Vec<&mut GpuView> = self.gpus.iter_mut().filter(|g| g.open).collect();
+        open.sort_by_key(|g| {
+            let idle_mem = if g.free { g.mem_mb } else { 0 };
+            (!g.free, std::cmp::Reverse(idle_mem), g.share_used)
+        });
+        for g in open.into_iter().take(n as usize) {
+            g.free = false;
+            g.open = false;
         }
     }
 
@@ -214,7 +342,21 @@ impl HostView<'_> {
     }
 
     fn gpus_could_fit(&self, d: &Demand) -> bool {
-        !self.probed || gpus_suiting(&self.gpus, d, false) >= d.gpus
+        if !self.probed {
+            return true;
+        }
+        if d.gpu_share.is_some() {
+            return self.gpus.iter().any(|g| g.suits(d));
+        }
+        gpus_suiting(&self.gpus, d, false) >= d.gpus
+    }
+
+    /// Room on its GPUs for the job right now.
+    fn gpus_have_room(&self, d: &Demand) -> bool {
+        match d.gpu_share {
+            Some(share) => self.gpus.iter().any(|g| g.share_fits(d, share)),
+            None => gpus_suiting(&self.gpus, d, true) >= d.gpus,
+        }
     }
 
     /// Could this host ever run the job (ignoring current load and state)?
@@ -231,7 +373,7 @@ impl HostView<'_> {
             && self.matches(d)
             && self.free() >= d.cpus.max(1)
             && self.mem_free_mb >= d.mem_mb
-            && gpus_suiting(&self.gpus, d, true) >= d.gpus
+            && self.gpus_have_room(d)
     }
 
     fn score(&self, cpus: u32) -> f64 {
@@ -351,11 +493,20 @@ pub fn unplaceable_reason(hosts: &[HostView], d: &Demand) -> String {
             } else {
                 format!("the biggest GPU is {} on {host}", fmt_mb(mb))
             };
+            if d.gpu_share.is_some() {
+                return format!(
+                    "{what} has a {kind} with {} of memory ({biggest})",
+                    fmt_mb(d.gpu_mem_mb)
+                );
+            }
             return format!(
                 "{what} has {} {kind}(s) with {} of memory each ({biggest})",
                 d.gpus,
                 fmt_mb(d.gpu_mem_mb)
             );
+        }
+        if d.gpu_share.is_some() {
+            return format!("{what} has a {kind}");
         }
         let (n, host) = best(&before, &|h| gpus_suiting(&h.gpus, &any_size, false) as u64);
         return format!(
@@ -447,14 +598,7 @@ mod tests {
 
     /// `n` free GPUs with `mb` of memory each.
     fn gpus(n: usize, mb: u64) -> Vec<GpuView> {
-        vec![
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: mb,
-                free: true
-            };
-            n
-        ]
+        vec![GpuView::idle(GpuVendor::Nvidia, mb); n]
     }
 
     fn views(hs: &[H]) -> Vec<HostView<'_>> {
@@ -617,11 +761,7 @@ mod tests {
     }
 
     fn gpu(vendor: GpuVendor, mem_mb: u64) -> GpuView {
-        GpuView {
-            vendor,
-            mem_mb,
-            free: true,
-        }
+        GpuView::idle(vendor, mem_mb)
     }
 
     #[test]
@@ -693,6 +833,128 @@ mod tests {
             unplaceable_reason(&views(&hs), &d),
             "no host with tags [\"amd\"] has 1 amd GPU(s) with 20G of memory each (the biggest GPU is 16G on box)"
         );
+    }
+
+    fn shared(share: u32, gpu_mem_mb: u64) -> Demand<'static> {
+        Demand {
+            cpus: 1,
+            gpu_share: Some(share),
+            gpu_mem_mb,
+            ..Default::default()
+        }
+    }
+
+    fn whole(n: u32) -> Demand<'static> {
+        Demand {
+            cpus: 1,
+            gpus: n,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_jobs_pack_onto_one_gpu_and_leave_the_others_idle() {
+        let mut hs = vec![h("pc", 16)];
+        hs[0].gpus = gpus(2, 8 * G);
+        // Two half-GPU jobs share GPU 0; GPU 1 stays idle for a whole-GPU job.
+        let mut g = hs[0].gpus.clone();
+        assert_eq!(take_gpus(&mut g, &shared(500, 0)), Some(vec![0]));
+        assert_eq!(take_gpus(&mut g, &shared(500, 0)), Some(vec![0]));
+        assert_eq!((g[0].share_used, g[0].free, g[1].free), (1000, false, true));
+        assert_eq!(take_gpus(&mut g, &whole(1)), Some(vec![1]));
+        assert_eq!(
+            take_gpus(&mut g, &shared(1, 0)),
+            None,
+            "GPU 0 full, GPU 1 whole"
+        );
+        // A whole-GPU job never lands next to a shared one.
+        let mut g = hs[0].gpus.clone();
+        take_gpus(&mut g, &shared(250, 0)).unwrap();
+        take_gpus(&mut g, &whole(1)).unwrap();
+        assert_eq!(take_gpus(&mut g, &whole(1)), None);
+        assert!(take_gpus(&mut g, &shared(750, 0)).is_some(), "fills GPU 0");
+        // Through pick(): it counts as room on the host.
+        hs[0].gpus = g;
+        assert!(pick(&views(&hs), &shared(1, 0)).is_none());
+        assert!(placeable(&views(&hs), &shared(1, 0)));
+    }
+
+    #[test]
+    fn gpu_mem_only_jobs_pack_by_free_memory() {
+        let mut hs = vec![h("pc", 16)];
+        // An 8G GPU on which other work already holds 1G.
+        let mut g = GpuView::idle(GpuVendor::Nvidia, 8 * G);
+        g.mem_room_mb = gpu_mem_room(8 * G, G, 0, 0);
+        hs[0].gpus = vec![g];
+        let d = shared(0, 3 * G);
+        assert_eq!(gpu_jobs_fit(&hs[0].gpus, &d), 2, "7G room: two 3G jobs");
+        assert_eq!(place(&mut hs, 2, &d), vec![2]);
+        assert!(pick(&views(&hs), &d).is_none(), "1G left");
+        assert!(pick(&views(&hs), &shared(0, G)).is_some());
+        assert!(placeable(&views(&hs), &d), "fits once one ends");
+        // Bigger than the GPU: refused, with the biggest GPU named.
+        let huge = shared(500, 16 * G);
+        assert!(!placeable(&views(&hs), &huge));
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &huge),
+            "no host has a GPU with 16G of memory (the biggest GPU is 8G on pc)"
+        );
+        assert_eq!(
+            unplaceable_reason(&views(&[h("cpu", 4)]), &shared(500, 0)),
+            "no host has a GPU"
+        );
+        // A GPU of unknown size: memory can't be checked, shares still count.
+        let mut g = vec![GpuView::idle(GpuVendor::Unknown, 0)];
+        assert_eq!(take_gpus(&mut g, &shared(600, 99 * G)), Some(vec![0]));
+        assert_eq!(take_gpus(&mut g, &shared(600, 0)), None);
+        assert_eq!(
+            gpu_jobs_fit(&[GpuView::idle(GpuVendor::Unknown, 0)], &shared(0, G)),
+            4096
+        );
+    }
+
+    #[test]
+    fn gpu_mem_room_takes_the_larger_of_probe_and_promises() {
+        // Probe saw 2G used, a job that started since was promised 3G.
+        assert_eq!(gpu_mem_room(8 * G, 2 * G, 3 * G, 3 * G), 3 * G);
+        // Jobs promised 6G but use 1G so far: still count 6G.
+        assert_eq!(gpu_mem_room(8 * G, G, 0, 6 * G), 2 * G);
+        // A game took 7G on top of our settled 1G job.
+        assert_eq!(gpu_mem_room(8 * G, 8 * G, 0, G), 0);
+        assert_eq!(gpu_mem_room(8 * G, 9 * G, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_waiting_whole_gpu_job_drains_a_shared_gpu() {
+        // Both GPUs have shared jobs; a whole-GPU job waits for one.
+        let mut hs = vec![h("pc", 16)];
+        hs[0].gpus = gpus(2, 8 * G);
+        let mut g = hs[0].gpus.clone();
+        take_gpus(&mut g, &shared(500, 0)).unwrap();
+        g[1] = g[0];
+        g[1].share_used = 250;
+        hs[0].gpus = g;
+        assert!(pick(&views(&hs), &whole(1)).is_none());
+        let mut v = views(&hs);
+        v[0].hold_back_gpus(1);
+        // The least-used GPU (1) is held back: new shared jobs go to GPU 0.
+        assert_eq!((v[0].gpus[0].open, v[0].gpus[1].open), (true, false));
+        let mut gg = v[0].gpus.clone();
+        assert_eq!(take_gpus(&mut gg, &shared(500, 0)), Some(vec![0]));
+        assert_eq!(take_gpus(&mut gg, &shared(250, 0)), None, "GPU 1 drains");
+        // An idle GPU is held back before a shared one, biggest first.
+        let mut hs = vec![h("pc", 16)];
+        hs[0].gpus = vec![
+            GpuView::idle(GpuVendor::Nvidia, 8 * G),
+            GpuView::idle(GpuVendor::Nvidia, 8 * G),
+        ];
+        take_gpus(&mut hs[0].gpus, &shared(100, 0)).unwrap();
+        let mut v = views(&hs);
+        v[0].hold_back_gpus(1);
+        assert_eq!((v[0].gpus[0].open, v[0].gpus[1].open), (true, false));
+        assert_eq!(v[0].gpus_free(), 0);
+        v[0].hold_back_gpus(5);
+        assert!(v[0].gpus.iter().all(|g| !g.open));
     }
 
     #[test]
@@ -833,16 +1095,8 @@ mod tests {
     fn gpu_mem_counts_per_gpu_on_mixed_hosts() {
         let mut hs = vec![h("mixed", 8)];
         hs[0].gpus = vec![
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: 6 * G,
-                free: true,
-            },
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: 16 * G,
-                free: true,
-            },
+            GpuView::idle(GpuVendor::Nvidia, 6 * G),
+            GpuView::idle(GpuVendor::Nvidia, 16 * G),
         ];
         let d = |n, gpu_mem_mb| Demand {
             cpus: 1,
@@ -854,6 +1108,7 @@ mod tests {
         assert_eq!(pick(&views(&hs), &d(2, 6 * G)), Some(0));
         assert!(!placeable(&views(&hs), &d(2, 10 * G)), "only one 16G GPU");
         hs[0].gpus[1].free = false;
+        hs[0].gpus[1].open = false;
         assert!(
             pick(&views(&hs), &d(1, 10 * G)).is_none(),
             "6G one is free, too small"
@@ -904,21 +1159,9 @@ mod tests {
         let mut hs = vec![h("mixed", 8)];
         hs[0].mem_free = 8 * G;
         hs[0].gpus = vec![
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: 6 * G,
-                free: true,
-            },
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: 16 * G,
-                free: true,
-            },
-            GpuView {
-                vendor: GpuVendor::Nvidia,
-                mem_mb: 8 * G,
-                free: true,
-            },
+            GpuView::idle(GpuVendor::Nvidia, 6 * G),
+            GpuView::idle(GpuVendor::Nvidia, 16 * G),
+            GpuView::idle(GpuVendor::Nvidia, 8 * G),
         ];
         let mut v = views(&hs);
         v[0].hold_back(6, 1, 6 * G);

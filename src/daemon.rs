@@ -78,13 +78,29 @@ impl Mode {
 #[derive(Clone, Copy, Default)]
 struct Claim {
     cpus: u32,
+    /// Whole GPUs waiting jobs need: held back from lower-priority jobs, and
+    /// from shared jobs of the same priority (so a stream of shared jobs
+    /// can't keep every GPU partly busy forever).
     gpus: u32,
+    /// One GPU per waiting shared job: held back from lower-priority jobs.
+    shared_gpus: u32,
     mem_mb: u64,
 }
 
 /// A GPU on a host: indices are per vendor, so a box with an NVIDIA and an
 /// AMD card has two GPU 0s.
 type GpuKey = (GpuVendor, u32);
+
+/// A running job's share of a GPU (`--gpus 0.5`, or `--gpu-mem` alone).
+struct GpuShare {
+    job: String,
+    key: GpuKey,
+    /// Thousandths of the GPU.
+    milli: u32,
+    /// GPU memory it was promised.
+    mem_mb: u64,
+    since: Instant,
+}
 
 /// Memory a running `--mem` job was promised on a host.
 struct MemHold {
@@ -164,8 +180,10 @@ struct HostRt {
     running: u32,
     /// GPUs our running jobs hold.
     gpus_held: Vec<GpuKey>,
-    /// GPUs we held while the last probe ran: their load is ours.
+    /// GPUs we held, or shared, while the last probe ran: their load is ours.
     gpus_held_at_probe: Vec<GpuKey>,
+    /// Shares of GPUs our running shared jobs hold.
+    gpu_shares: Vec<GpuShare>,
     /// Memory promised to our running `--mem` jobs.
     mem_holds: Vec<MemHold>,
     /// When the last good probe began.
@@ -209,6 +227,7 @@ impl HostRt {
             running: 0,
             gpus_held: Vec::new(),
             gpus_held_at_probe: Vec::new(),
+            gpu_shares: Vec::new(),
             mem_holds: Vec::new(),
             probe_began: None,
             mux: Vec::new(),
@@ -286,8 +305,43 @@ impl HostRt {
         self.probed_gpu(key).map_or(0, |g| g.mem_mb)
     }
 
-    fn gpu_free(&self, key: GpuKey) -> bool {
-        !self.gpus_held.contains(&key) && !self.gpu_busy_elsewhere(key)
+    /// GPUs our jobs use, whole or shared.
+    fn gpus_in_use(&self) -> Vec<GpuKey> {
+        let mut keys = self.gpus_held.clone();
+        keys.extend(self.gpu_shares.iter().map(|s| s.key));
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// What our shared jobs hold on a GPU: (jobs, thousandths, promised
+    /// memory, memory promised to jobs the last probe can't show yet).
+    fn gpu_share_load(&self, key: GpuKey) -> (u32, u32, u64, u64) {
+        let mut load = (0, 0, 0, 0);
+        for s in self.gpu_shares.iter().filter(|s| s.key == key) {
+            load.0 += 1;
+            load.1 += s.milli;
+            load.2 += s.mem_mb;
+            if self.probe_began.is_none_or(|b| b < s.since + MEM_SETTLE) {
+                load.3 += s.mem_mb;
+            }
+        }
+        load
+    }
+
+    fn gpu_view(&self, key: GpuKey) -> GpuView {
+        let mem_mb = self.gpu_mem(key);
+        let used = self.probed_gpu(key).map_or(0, |g| g.mem_used_mb);
+        let (jobs, milli, promised, unsettled) = self.gpu_share_load(key);
+        let open = !self.gpus_held.contains(&key) && !self.gpu_busy_elsewhere(key);
+        GpuView {
+            vendor: key.0,
+            mem_mb,
+            free: open && jobs == 0,
+            open,
+            share_used: milli,
+            mem_room_mb: scheduler::gpu_mem_room(mem_mb, used, unsettled, promised),
+        }
     }
 
     /// Memory promised to `--mem` jobs that the last probe can't be trusted
@@ -359,11 +413,7 @@ impl HostRt {
             gpus: self
                 .gpu_ids()
                 .into_iter()
-                .map(|k| GpuView {
-                    vendor: k.0,
-                    mem_mb: self.gpu_mem(k),
-                    free: self.gpu_free(k),
-                })
+                .map(|k| self.gpu_view(k))
                 .collect(),
             mem_total_mb: self.probe.as_ref().map_or(0, |p| p.mem_total_mb),
             mem_free_mb: scheduler::mem_free_for_jobs(
@@ -404,10 +454,14 @@ impl HostRt {
             .into_iter()
             .map(|k| {
                 let g = self.probed_gpu(k);
+                let v = self.gpu_view(k);
+                let (shared_jobs, _, _, _) = self.gpu_share_load(k);
                 let state = if self.gpus_held.contains(&k) {
                     "lb"
                 } else if self.gpu_busy_elsewhere(k) {
                     "busy"
+                } else if shared_jobs > 0 {
+                    "shared"
                 } else {
                     "free"
                 };
@@ -419,6 +473,9 @@ impl HostRt {
                     mem_used_mb: g.map_or(0, |g| g.mem_used_mb),
                     util: g.map_or(0, |g| g.util),
                     state: state.into(),
+                    shared_jobs,
+                    share_used: v.share_used as f64 / scheduler::WHOLE_GPU as f64,
+                    mem_room_mb: (v.mem_mb > 0).then_some(v.mem_room_mb),
                 }
             })
             .collect()
@@ -801,7 +858,7 @@ impl Daemon {
                         "snapshot {id} is not on the daemon; upload it first (PUT /snapshots/{id})"
                     )));
                 }
-                let demand = demand(spec, &[]);
+                let demand = Demand::of(spec, &[]);
                 if !scheduler::placeable(&views, &demand) {
                     return Err(ApiErr::new(
                         422,
@@ -1360,7 +1417,7 @@ impl Daemon {
                 return;
             }
             h.probing = true;
-            (h.cfg.clone(), h.used, h.gpus_held.clone())
+            (h.cfg.clone(), h.used, h.gpus_in_use())
         };
         let timeout = Duration::from_secs(self.cfg.probe_timeout_secs);
         let res = self
@@ -1397,7 +1454,7 @@ impl Daemon {
                 h.last_error = None;
                 h.used_at_probe = used_before.max(h.used);
                 let mut held = gpus_before;
-                held.extend(&h.gpus_held);
+                held.extend(h.gpus_in_use());
                 held.sort_unstable();
                 held.dedup();
                 h.gpus_held_at_probe = held;
@@ -1470,6 +1527,8 @@ impl Daemon {
             // claims[host][priority] = what waiting jobs hold back there.
             let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
             let mut prio_claimed = [false; Priority::ALL.len()];
+            // Some job of this priority waits for whole GPUs.
+            let mut prio_gpu_claimed = [false; Priority::ALL.len()];
             let mut scratch_views: Vec<HostView> = Vec::new();
             let mut picks: Vec<(usize, String, Vec<GpuKey>)> = Vec::new();
             let mut changed_ids: Vec<String> = Vec::new();
@@ -1491,23 +1550,34 @@ impl Daemon {
                     continue;
                 };
                 let prio = job.spec.priority() as usize;
-                let demand = demand(&job.spec, &job.hosts_tried);
+                let demand = Demand::of(&job.spec, &job.hosts_tried);
+                // The GPUs it would get, chosen on the same views it was
+                // placed with, so it never lands on a GPU held back.
+                let mut chosen_gpus = Vec::new();
                 let picked = if room {
                     let has_higher = prio_claimed[prio + 1..].iter().any(|&b| b);
-                    if has_higher {
+                    // A shared job also stays off GPUs that jobs of its own
+                    // priority wait for whole.
+                    let drain = demand.gpu_share.is_some() && prio_gpu_claimed[prio];
+                    let views = if has_higher || drain {
                         scratch_views.clear();
                         scratch_views.extend(base_views.iter().cloned());
                         for (v, c) in scratch_views.iter_mut().zip(&claims) {
                             for c in &c[prio + 1..] {
-                                if c.cpus > 0 || c.gpus > 0 || c.mem_mb > 0 {
-                                    v.hold_back(c.cpus, c.gpus, c.mem_mb);
-                                }
+                                v.hold_back(c.cpus, c.gpus + c.shared_gpus, c.mem_mb);
+                            }
+                            if drain {
+                                v.hold_back_gpus(c[prio].gpus);
                             }
                         }
-                        scheduler::pick(&scratch_views, &demand)
+                        &scratch_views
                     } else {
-                        scheduler::pick(&base_views, &demand)
-                    }
+                        &base_views
+                    };
+                    scheduler::pick(views, &demand).and_then(|hi| {
+                        chosen_gpus = scheduler::choose_gpus(&views[hi].gpus, &demand)?;
+                        Some(hi)
+                    })
                 } else {
                     None
                 };
@@ -1529,12 +1599,16 @@ impl Daemon {
                                 let c = &mut c[prio];
                                 c.cpus = c.cpus.saturating_add(demand.cpus);
                                 c.gpus = c.gpus.saturating_add(demand.gpus);
+                                if demand.gpu_share.is_some() {
+                                    c.shared_gpus += 1;
+                                }
                                 c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
                                 any_claim = true;
                             }
                         }
                         if any_claim {
                             prio_claimed[prio] = true;
+                            prio_gpu_claimed[prio] |= demand.gpus > 0;
                         }
                         waiting.insert(key);
                     }
@@ -1545,11 +1619,10 @@ impl Daemon {
                 let v = &mut base_views[hi];
                 v.used += cpus;
                 v.mem_free_mb = v.mem_free_mb.saturating_sub(mem_mb);
-                // pick() checked that they fit.
-                let gpus: Vec<GpuKey> = scheduler::take_gpus(&mut v.gpus, &demand)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|i| gpu_ids_per_host[hi][i])
+                scheduler::apply_gpus(&mut v.gpus, &chosen_gpus, &demand);
+                let gpus: Vec<GpuKey> = chosen_gpus
+                    .iter()
+                    .map(|&i| gpu_ids_per_host[hi][i])
                     .collect();
                 let host_name = v.name.to_string();
                 job.gpu_ids = gpus.iter().map(|g| g.1).collect();
@@ -1570,14 +1643,24 @@ impl Daemon {
             inner.queue = waiting;
             let now_inst = Instant::now();
             for (hi, id, gpus) in picks {
-                let (cpus, mem_mb) = {
+                let (cpus, mem_mb, share, gpu_mem_mb) = {
                     let j = &inner.jobs[&id];
-                    (j.spec.cpus(), j.spec.mem_mb())
+                    let s = &j.spec;
+                    (s.cpus(), s.mem_mb(), s.gpu_share_milli(), s.gpu_mem_mb())
                 };
                 let host = &mut inner.hosts[hi];
                 host.used += cpus;
                 host.running += 1;
-                host.gpus_held.extend(&gpus);
+                match (share, gpus.first()) {
+                    (Some(milli), Some(&key)) => host.gpu_shares.push(GpuShare {
+                        job: id.clone(),
+                        key,
+                        milli,
+                        mem_mb: gpu_mem_mb,
+                        since: now_inst,
+                    }),
+                    _ => host.gpus_held.extend(&gpus),
+                }
                 if mem_mb > 0 {
                     host.mem_holds.push(MemHold {
                         job: id.clone(),
@@ -1678,6 +1761,9 @@ impl Daemon {
         let mut env = Vec::new();
         if !job.gpu_ids.is_empty() {
             env.extend(gpu_env(job.gpu_vendor.unwrap_or_default(), &job.gpu_ids));
+            if let Some(milli) = job.spec.gpu_share_milli() {
+                env.extend(shared_gpu_env(milli, job.spec.gpu_mem_mb()));
+            }
         }
         env.extend(job.spec.env.clone());
         // Jobs whose secrets were lost in a restart fail on load, so they're here.
@@ -2330,9 +2416,13 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
-            let vendor = job.gpu_vendor.unwrap_or_default();
-            host.gpus_held
-                .retain(|k| k.0 != vendor || !job.gpu_ids.contains(&k.1));
+            if job.spec.gpu_share_milli().is_some() {
+                host.gpu_shares.retain(|s| s.job != id);
+            } else {
+                let vendor = job.gpu_vendor.unwrap_or_default();
+                host.gpus_held
+                    .retain(|k| k.0 != vendor || !job.gpu_ids.contains(&k.1));
+            }
             host.mem_holds.retain(|m| m.job != id);
             if inner.stopping && o.exit.is_none() {
                 // The attempt may still be running there. The job stays
@@ -3063,16 +3153,26 @@ fn gpu_env(vendor: GpuVendor, ids: &[u32]) -> Vec<(String, String)> {
     env
 }
 
-/// What the scheduler needs to know about a job.
-fn demand<'a>(spec: &'a JobSpec, avoid: &'a [String]) -> Demand<'a> {
-    Demand {
-        cpus: spec.cpus(),
-        gpus: spec.gpus(),
-        mem_mb: spec.mem_mb(),
-        gpu_mem_mb: spec.gpu_mem_mb(),
-        requires: &spec.requires,
-        avoid,
+/// The extra variables of a job that shares its GPU. JAX and TensorFlow
+/// grab most of a GPU's memory at start by default, which would starve the
+/// jobs next to it; these make them allocate as they go. The job's own
+/// `--env` comes later and wins.
+fn shared_gpu_env(milli: u32, gpu_mem_mb: u64) -> Vec<(String, String)> {
+    let mut env = vec![
+        (
+            "LB_GPU_SHARE".to_string(),
+            format!("{}", milli as f64 / scheduler::WHOLE_GPU as f64),
+        ),
+        (
+            "XLA_PYTHON_CLIENT_PREALLOCATE".to_string(),
+            "false".to_string(),
+        ),
+        ("TF_FORCE_GPU_ALLOW_GROWTH".to_string(), "true".to_string()),
+    ];
+    if gpu_mem_mb > 0 {
+        env.push(("LB_GPU_MEM_MB".to_string(), gpu_mem_mb.to_string()));
     }
+    env
 }
 
 fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
@@ -3140,10 +3240,18 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
             "cwd {dir:?} must be a relative path without '..'"
         )));
     }
-    if spec.gpu_mem_mb() > 0 && spec.gpus() == 0 {
-        return Err(ApiErr::bad(
-            "gpu_mem_mb needs gpus (--gpu-mem needs --gpus N)",
-        ));
+    if let Some(g) = spec.gpus
+        && !(g.is_finite() && g >= 0.0 && (g < 1.0 || g.fract() == 0.0) && g <= 1024.0)
+    {
+        return Err(ApiErr::bad(format!(
+            "gpus {g} must be a whole number of GPUs, or a share of one below 1 (e.g. 0.5)"
+        )));
+    }
+    if let Some(g) = spec.gpus
+        && g > 0.0
+        && g < 0.001
+    {
+        return Err(ApiErr::bad("a GPU share must be at least 0.001"));
     }
     Ok(())
 }

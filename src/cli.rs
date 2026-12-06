@@ -1,8 +1,8 @@
 //! The `lb` command line. Never interactive (except `lb init` at a terminal); `--json` everywhere.
 
 use crate::api::{
-    GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority, SECRET_MASK,
-    Secrets, WatchItem,
+    GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, MAX_WAIT_MS, Priority,
+    SECRET_MASK, Secrets, WatchItem,
 };
 use crate::client::{Client, ClientError};
 use crate::config::{self, Config};
@@ -241,14 +241,17 @@ pub struct JobOpts {
     /// Slots each job needs (the job sees the number in LB_CPUS).
     #[arg(long, value_name = "N")]
     pub cpus: Option<u32>,
-    /// Whole GPUs each job needs to itself (sets CUDA_VISIBLE_DEVICES).
-    #[arg(long, value_name = "N")]
-    pub gpus: Option<u32>,
+    /// GPUs each job needs: N whole ones to itself, or a share of one below 1
+    /// (e.g. 0.5) that other shared jobs may use too. Sets LB_GPUS and
+    /// CUDA_VISIBLE_DEVICES (NVIDIA) or ROCR_VISIBLE_DEVICES (AMD).
+    #[arg(long, value_parser = parse_gpus, value_name = "N")]
+    pub gpus: Option<f64>,
     /// RAM each job needs free on its host (e.g. 512M, 4G).
     #[arg(long, value_parser = parse_size, value_name = "SIZE")]
     pub mem: Option<u64>,
-    /// With --gpus: only GPUs with at least this much memory (e.g. 10G).
-    #[arg(long, requires = "gpus", value_parser = parse_size, value_name = "SIZE")]
+    /// GPU memory each job needs (e.g. 10G). With whole --gpus: only GPUs that
+    /// big. Alone or with a share: shares a GPU that has this much free.
+    #[arg(long, value_parser = parse_size, value_name = "SIZE")]
     pub gpu_mem: Option<u64>,
     /// Kill a job after it has run this long (e.g. 90, 90s, 10m, 2h).
     #[arg(long, value_parser = parse_duration, value_name = "DURATION")]
@@ -450,6 +453,19 @@ pub fn parse_duration(s: &str) -> Result<u64, String> {
 
 /// A memory size in MiB: `512M`, `4G`, `1.5G`, `2T` (also `4GB`, `4GiB`).
 /// Units are binary; a bare number is rejected so `4` can't mean 4 MiB.
+/// `--gpus`: a whole number, or a share of one GPU below 1.
+fn parse_gpus(s: &str) -> Result<f64, String> {
+    let bad = || format!("{s:?} is not a GPU count like 1 or 2, or a share of one GPU like 0.5");
+    let g: f64 = s.trim().parse().map_err(|_| bad())?;
+    if !g.is_finite() || g < 0.0 || (g >= 1.0 && g.fract() != 0.0) || g > 1024.0 {
+        return Err(bad());
+    }
+    if g > 0.0 && g < 0.001 {
+        return Err(format!("{s:?}: a GPU share must be at least 0.001"));
+    }
+    Ok(g)
+}
+
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let bad = || format!("{s:?} is not a size like 512M, 4G or 1.5G");
     let t = s.trim().to_ascii_uppercase();
@@ -1172,31 +1188,16 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
         (Some(n), _) if n > 0 => n,
         (Some(_), _) => return Err(Fail::new(exit::USAGE, "-n must be at least 1")),
         (None, _) => {
-            let cpus = a.job.cpus.unwrap_or(1).max(1);
-            let gpus = a.job.gpus.unwrap_or(0);
-            let mem = a.job.mem.unwrap_or(0);
-            let gpu_mem = a.job.gpu_mem.unwrap_or(0);
+            let probe = a.job.spec(String::new());
+            let d = Demand::of(&probe, &[]);
+            let cpus = d.cpus;
+            let mem = d.mem_mb;
             let hosts = c.hosts().await?;
             let n: u32 = hosts
                 .iter()
                 .filter(|h| takes(h, &a.job.requires))
                 .map(|h| {
-                    let views: Vec<GpuView> = h
-                        .gpus
-                        .iter()
-                        .map(|g| GpuView {
-                            vendor: g.vendor,
-                            mem_mb: g.mem_mb,
-                            free: g.state == "free",
-                        })
-                        .collect();
-                    let d = Demand {
-                        cpus,
-                        gpus,
-                        gpu_mem_mb: gpu_mem,
-                        requires: &a.job.requires,
-                        ..Default::default()
-                    };
+                    let views: Vec<GpuView> = h.gpus.iter().map(gpu_view).collect();
                     let by_gpu = scheduler::gpu_jobs_fit(&views, &d);
                     let by_mem = mem_room(h).checked_div(mem).unwrap_or(u64::MAX);
                     (h.free / cpus)
@@ -1238,6 +1239,19 @@ fn mem_room(h: &HostInfo) -> u64 {
 }
 
 /// Would `host` take a job with these `requires` (tags and dedicated opt-in)?
+/// A GPU as the scheduler sees it, from `lb hosts` data.
+fn gpu_view(g: &GpuInfo) -> GpuView {
+    let open = g.state == "free" || g.state == "shared";
+    GpuView {
+        vendor: g.vendor,
+        mem_mb: g.mem_mb,
+        free: g.state == "free",
+        open,
+        share_used: (g.share_used * scheduler::WHOLE_GPU as f64).round() as u32,
+        mem_room_mb: g.mem_room_mb.unwrap_or(g.mem_mb),
+    }
+}
+
 fn takes(h: &HostInfo, requires: &[String]) -> bool {
     requires.iter().all(|t| h.tags.contains(t))
         && (h.opt_in.is_empty() || requires.iter().any(|t| h.opt_in.contains(t)))
@@ -1683,6 +1697,20 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
         if h.gpus.iter().any(|g| g.state == "busy") {
             note.push("GPU busy with other work".to_string());
         }
+        for g in h.gpus.iter().filter(|g| g.state == "shared") {
+            let mut n = format!(
+                "GPU {} shared by {} job{} ({:.0}% held",
+                g.index,
+                g.shared_jobs,
+                if g.shared_jobs == 1 { "" } else { "s" },
+                g.share_used * 100.0
+            );
+            if let Some(room) = g.mem_room_mb {
+                n.push_str(&format!(", {} free", gb(Some(room))));
+            }
+            n.push(')');
+            note.push(n);
+        }
         if h.overloaded {
             note.push(overload_note(h));
         }
@@ -1983,10 +2011,26 @@ mod tests {
         let Cmd::Run(a) = c.cmd else { panic!() };
         let s = a.job.spec("x".into());
         assert_eq!((s.mem_mb, s.gpu_mem_mb), (Some(4096), Some(10240)));
-        assert!(
-            Cli::try_parse_from("lb run --gpu-mem 10G -- x".split(' ')).is_err(),
-            "--gpu-mem needs --gpus"
+        // Shares, and --gpu-mem alone, ask to share a GPU.
+        let spec = |args: &str| {
+            let c = Cli::try_parse_from(format!("lb run {args} -- x").split(' ')).unwrap();
+            let Cmd::Run(a) = c.cmd else { panic!() };
+            a.job.spec("x".into())
+        };
+        let s = spec("--gpus 0.25");
+        assert_eq!((s.gpus(), s.gpu_share_milli()), (0, Some(250)));
+        let s = spec("--gpu-mem 3G");
+        assert_eq!(
+            (s.gpus(), s.gpu_share_milli(), s.gpu_mem_mb),
+            (0, Some(0), Some(3072))
         );
+        let s = spec("--gpus 2 --gpu-mem 3G");
+        assert_eq!((s.gpus(), s.gpu_share_milli()), (2, None));
+        assert_eq!(spec("--gpus 0").gpu_share_milli(), None);
+        for bad in ["1.5", "-1", "x", "0.0001", "NaN", "inf"] {
+            let args = format!("lb run --gpus {bad} -- x");
+            assert!(Cli::try_parse_from(args.split(' ')).is_err(), "{bad}");
+        }
         for cmd in ["batch f", "shard -n 2 -- x", "each -- x"] {
             let args = format!("lb {cmd}");
             let mut v: Vec<&str> = args.split(' ').collect();
