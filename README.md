@@ -32,6 +32,7 @@ You need one always-on Linux machine to run the daemon, with SSH key login from 
 lb run --here --out 'dist/*' -- 'make dist'   # build elsewhere, get the files back
 lb shard -n 40 -- './sim --seed $LB_SHARD'    # 40 copies over every machine
 lb run --gpus 1 -- 'python train.py'          # a whole GPU to itself
+lb run --gpus 0.5 -- 'python eval.py'         # half a GPU; small jobs share
 lb run --requires cargo -- 'cargo check'      # only machines that have cargo
 lb hosts                                      # which machines are on, and how busy
 ```
