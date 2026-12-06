@@ -873,23 +873,67 @@ async fn send_here(ctx: &Ctx, c: &Client, opts: &JobOpts, specs: &mut [JobSpec])
             format!("cannot read the current directory: {e}"),
         )
     })?;
-    let snap = crate::snapshot::take(&cwd).map_err(|e| Fail::new(exit::USAGE, e))?;
-    if !ctx.json {
-        eprintln!(
-            "lb: sending working tree as snapshot {} ({})",
-            &snap.commit[..12],
-            fmt_bytes(snap.pack.len() as u64)
-        );
-    }
-    c.put_snapshot(&snap.commit, snap.pack).await?;
-    let sub = snap.prefix.trim_end_matches('/');
+    let prep = crate::snapshot::prepare(&cwd).map_err(|e| Fail::new(exit::USAGE, e))?;
     // Snapshots change with every edit; keep LB_CACHE per local repository.
     let scope = format!(
         "here-{}",
-        crate::script::repo_key(&snap.top.to_string_lossy())
+        crate::script::repo_key(&prep.top.to_string_lossy())
     );
+    match c.check_snapshot(&prep.commit, Some(&scope)).await? {
+        crate::client::SnapshotCheck::Exists => {
+            if !ctx.json {
+                eprintln!(
+                    "lb: using cached snapshot {} (unchanged)",
+                    &prep.commit[..12]
+                );
+            }
+        }
+        crate::client::SnapshotCheck::Missing { base } => {
+            let delta = base.as_deref().filter(|b| *b != prep.commit).and_then(|b| {
+                crate::snapshot::pack(&prep.top, &prep.commit, Some(b))
+                    .ok()
+                    .map(|p| (b.to_string(), p))
+            });
+            let uploaded = if let Some((b, pack)) = delta {
+                let len = pack.len() as u64;
+                match c
+                    .upload_snapshot(&prep.commit, pack, Some(&b), Some(&scope))
+                    .await
+                {
+                    Ok(()) => {
+                        if !ctx.json {
+                            eprintln!(
+                                "lb: sending working tree as snapshot {} ({} delta)",
+                                &prep.commit[..12],
+                                fmt_bytes(len)
+                            );
+                        }
+                        true
+                    }
+                    Err(ClientError::Api { status: 409, .. }) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                false
+            };
+            if !uploaded {
+                let pack = crate::snapshot::pack(&prep.top, &prep.commit, None)
+                    .map_err(|e| Fail::new(exit::USAGE, e))?;
+                if !ctx.json {
+                    eprintln!(
+                        "lb: sending working tree as snapshot {} ({})",
+                        &prep.commit[..12],
+                        fmt_bytes(pack.len() as u64)
+                    );
+                }
+                c.upload_snapshot(&prep.commit, pack, None, Some(&scope))
+                    .await?;
+            }
+        }
+    }
+    let sub = prep.prefix.trim_end_matches('/');
     for s in specs {
-        s.snapshot = Some(snap.commit.clone());
+        s.snapshot = Some(prep.commit.clone());
         s.cwd = (!sub.is_empty()).then(|| sub.to_string());
         s.cache_key.get_or_insert_with(|| scope.clone());
     }
@@ -1021,10 +1065,11 @@ async fn batch(ctx: &Ctx, a: BatchArgs) -> R<i32> {
     if lines.is_empty() {
         return Err(Fail::new(exit::USAGE, "the batch file has no commands"));
     }
+    let c = ctx.client()?;
     let mut specs: Vec<JobSpec> = lines.into_iter().map(|l| a.job.spec(l)).collect();
-    send_here(ctx, &ctx.client()?, &a.job, &mut specs).await?;
+    send_here(ctx, &c, &a.job, &mut specs).await?;
     let out = out_dirs(&a.job, |i, _| format!("job-{i}"));
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("{i}"), out).await
+    submit_and_wait(ctx, &c, specs, a.quiet, |i, _| format!("{i}"), out).await
 }
 
 async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
@@ -1079,7 +1124,7 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     }
     send_here(ctx, &c, &a.job, &mut specs).await?;
     let out = out_dirs(&a.job, |i, _| format!("shard-{i}"));
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}"), out).await
+    submit_and_wait(ctx, &c, specs, a.quiet, |i, _| format!("shard {i}"), out).await
 }
 
 /// RAM a `--mem` job can count on there now (what the scheduler checks).
@@ -1133,6 +1178,7 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
     });
     submit_and_wait(
         ctx,
+        &c,
         specs,
         a.quiet,
         |_, j| j.host.clone().unwrap_or_default(),
@@ -1184,12 +1230,12 @@ fn out_dirs(opts: &JobOpts, sub: impl Fn(usize, &Job) -> String + 'static) -> Ou
 /// of them and print a summary.
 async fn submit_and_wait(
     ctx: &Ctx,
+    c: &Client,
     specs: Vec<JobSpec>,
     quiet: bool,
     label: impl Fn(usize, &Job) -> String,
     out_dir: OutDirs,
 ) -> R<i32> {
-    let c = ctx.client()?;
     // One request: either every job is queued or none is.
     let mut jobs: Vec<Job> = c.submit_many(&specs).await?;
     let n = jobs.len();
@@ -1226,6 +1272,7 @@ async fn submit_and_wait(
                 continue;
             }
         };
+        let mut to_fetch: Vec<(usize, PathBuf)> = Vec::new();
         for u in news.updates {
             let Some(&i) = index.get(&u.id) else {
                 continue;
@@ -1252,12 +1299,45 @@ async fn submit_and_wait(
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
                 }
                 if let Some(dir) = &out_dir {
-                    match fetch_out(ctx, &c, &jobs[i], &dir(i, &jobs[i])).await {
-                        Ok(f) => out_files[i] = f,
-                        Err(f) => {
-                            eprintln!("lb: {}", f.msg);
-                            out_failed = true;
-                        }
+                    to_fetch.push((i, dir(i, &jobs[i])));
+                }
+            }
+        }
+        if to_fetch.len() == 1 {
+            let (i, dir) = to_fetch.pop().unwrap();
+            match fetch_out(ctx, c, &jobs[i], &dir).await {
+                Ok(f) => out_files[i] = f,
+                Err(f) => {
+                    eprintln!("lb: {}", f.msg);
+                    out_failed = true;
+                }
+            }
+        } else if to_fetch.len() > 1 {
+            let mut set = tokio::task::JoinSet::new();
+            let json = ctx.json;
+            for (i, dir) in to_fetch {
+                let c = c.clone();
+                let job = jobs[i].clone();
+                set.spawn(async move {
+                    let tmp_ctx = Ctx {
+                        json,
+                        config_path: PathBuf::new(),
+                        url: None,
+                        token: None,
+                    };
+                    (i, fetch_out(&tmp_ctx, &c, &job, &dir).await)
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok((i, Ok(f))) => out_files[i] = f,
+                    Ok((_, Err(f))) => {
+                        eprintln!("lb: {}", f.msg);
+                        out_failed = true;
+                    }
+                    Err(e) => {
+                        eprintln!("lb: fetching --out failed: {e}");
+                        out_failed = true;
                     }
                 }
             }
@@ -1332,14 +1412,22 @@ fn line_prefix(label: &str, host: Option<&str>) -> String {
 }
 
 fn emit_lines(json: bool, prefix: &str, buf: &mut Vec<u8>, flush_all: bool) {
-    let mut out = Vec::new();
-    while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
-        out.extend_from_slice(prefix.as_bytes());
-        out.extend(buf.drain(..=nl));
+    let p = prefix.as_bytes();
+    let mut out = Vec::with_capacity(buf.len() + p.len() * 8);
+    let mut start = 0;
+    while let Some(rel) = buf[start..].iter().position(|b| *b == b'\n') {
+        let end = start + rel + 1;
+        out.extend_from_slice(p);
+        out.extend_from_slice(&buf[start..end]);
+        start = end;
+    }
+    if start > 0 {
+        buf.drain(..start);
     }
     if flush_all && !buf.is_empty() {
-        out.extend_from_slice(prefix.as_bytes());
-        out.append(buf);
+        out.extend_from_slice(p);
+        out.extend_from_slice(buf);
+        buf.clear();
         out.push(b'\n');
     }
     if !out.is_empty() {
@@ -1459,7 +1547,12 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
 
 async fn hosts(ctx: &Ctx) -> R<i32> {
     let c = ctx.client()?;
-    let hs = c.hosts().await?;
+    let (hs, health) = if ctx.json {
+        (c.hosts().await?, None)
+    } else {
+        let (hs, h) = tokio::join!(c.hosts(), c.health());
+        (hs?, h.ok())
+    };
     if ctx.json {
         print_json(&hs);
         return Ok(exit::OK);
@@ -1523,7 +1616,7 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
     }
     let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU TOOLS NOTE";
     print_table(&header.split(' ').collect::<Vec<_>>(), rows);
-    if let Ok(h) = c.health().await
+    if let Some(h) = health
         && let (Some(dir), Some(free)) = (h["state_dir"].as_str(), h["state_dir_free_mb"].as_u64())
     {
         println!("daemon state dir {dir}: {} free", gb(Some(free)));

@@ -27,6 +27,17 @@ pub struct Snapshot {
     pub top: PathBuf,
 }
 
+/// A working-tree snapshot commit before packing, so callers can check if the
+/// daemon already has it before spending CPU running `git pack-objects`.
+pub struct Prepared {
+    /// The snapshot commit's id.
+    pub commit: String,
+    /// Where `dir` is inside the repository ("" at the top), with a `/` at the end.
+    pub prefix: String,
+    /// The repository's top directory.
+    pub top: PathBuf,
+}
+
 /// A snapshot commit and pack id: 40 or 64 lowercase hex digits.
 pub fn is_commit_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -85,28 +96,43 @@ impl Drop for TempIndex {
     }
 }
 
-/// Snapshot the working tree of the git repository that contains `dir`.
-pub fn take(dir: &Path) -> Result<Snapshot, String> {
-    let top = git(dir, &["rev-parse", "--show-toplevel"], &[], None).map_err(|_| {
+/// Build the snapshot commit for the working tree containing `dir` without
+/// packing it yet.
+pub fn prepare(dir: &Path) -> Result<Prepared, String> {
+    // Combine three rev-parse queries into one git process.
+    let raw = git(
+        dir,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--show-prefix",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        ],
+        &[],
+        None,
+    )
+    .map_err(|_| {
         format!(
             "--here needs a git repository, and {} is not inside one.\nFix: run lb from your project's directory, `git init` it, or use --repo URL --rev REV.",
             dir.display()
         )
     })?;
-    let top = PathBuf::from(text(top));
-    let prefix = text(git(dir, &["rev-parse", "--show-prefix"], &[], None)?);
+    let info = String::from_utf8_lossy(&raw);
+    let mut lines = info.split('\n').map(|l| l.trim_end_matches('\r'));
+    let top = PathBuf::from(lines.next().unwrap_or(""));
+    let prefix = lines.next().unwrap_or("").to_string();
+    let real_index = PathBuf::from(lines.next().unwrap_or(""));
+    if top.as_os_str().is_empty() || real_index.as_os_str().is_empty() {
+        return Err(format!("unexpected git rev-parse output: {info:?}"));
+    }
     let head = git(&top, &["rev-parse", "-q", "--verify", "HEAD"], &[], None)
         .map(text)
         .unwrap_or_default();
 
     // Start from a copy of the real index so `git add` can trust its stat
     // data instead of hashing every file again.
-    let real_index = PathBuf::from(text(git(
-        &top,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        &[],
-        None,
-    )?));
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = TempIndex(std::env::temp_dir().join(format!(
@@ -147,11 +173,35 @@ pub fn take(dir: &Path) -> Result<Snapshot, String> {
     if !is_commit_id(&commit) {
         return Err(format!("git commit-tree gave {commit:?}"));
     }
+    Ok(Prepared {
+        commit,
+        prefix,
+        top,
+    })
+}
+
+/// Pack `commit` from `top`. When `base` is given (a commit whose tree the
+/// receiver already has), only the objects not in `base`'s tree are packed.
+/// `--window=0` + `pack.compression=1` skips expensive cross-file delta search
+/// and makes every packed object standalone (no `--fix-thin` needed).
+pub fn pack(top: &Path, commit: &str, base: Option<&str>) -> Result<Vec<u8>, String> {
+    let revs = match base {
+        Some(b) => format!("{commit}\n^{b}^{{tree}}\n"),
+        None => format!("{commit}\n"),
+    };
     let pack = git(
-        &top,
-        &["pack-objects", "--stdout", "-q", "--revs"],
+        top,
+        &[
+            "-c",
+            "pack.compression=1",
+            "pack-objects",
+            "--stdout",
+            "-q",
+            "--revs",
+            "--window=0",
+        ],
         &[],
-        Some(format!("{commit}\n").as_bytes()),
+        Some(revs.as_bytes()),
     )?;
     if pack.len() as u64 > MAX_SNAPSHOT {
         return Err(format!(
@@ -160,11 +210,18 @@ pub fn take(dir: &Path) -> Result<Snapshot, String> {
             MAX_SNAPSHOT >> 20
         ));
     }
+    Ok(pack)
+}
+
+/// Snapshot the working tree of the git repository that contains `dir`.
+pub fn take(dir: &Path) -> Result<Snapshot, String> {
+    let p = prepare(dir)?;
+    let pack = pack(&p.top, &p.commit, None)?;
     Ok(Snapshot {
-        commit,
+        commit: p.commit,
         pack,
-        prefix,
-        top,
+        prefix: p.prefix,
+        top: p.top,
     })
 }
 

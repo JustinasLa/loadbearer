@@ -104,10 +104,12 @@ impl HostView<'_> {
     pub fn hold_back(&mut self, cpus: u32, gpus: u32, mem_mb: u64) {
         self.used = self.used.saturating_add(cpus);
         self.mem_free_mb = self.mem_free_mb.saturating_sub(mem_mb);
-        let mut free: Vec<&mut GpuView> = self.gpus.iter_mut().filter(|g| g.free).collect();
-        free.sort_by_key(|g| std::cmp::Reverse(g.mem_mb));
-        for g in free.into_iter().take(gpus as usize) {
-            g.free = false;
+        if gpus > 0 && !self.gpus.is_empty() {
+            let mut free: Vec<&mut GpuView> = self.gpus.iter_mut().filter(|g| g.free).collect();
+            free.sort_by_key(|g| std::cmp::Reverse(g.mem_mb));
+            for g in free.into_iter().take(gpus as usize) {
+                g.free = false;
+            }
         }
     }
 

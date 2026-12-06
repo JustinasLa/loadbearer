@@ -11,7 +11,7 @@ use crate::script::{self, JobLine, Marker, WorkerScript};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -101,8 +101,8 @@ struct Assignment {
     /// The line for a shell that needs all of its input at once: the
     /// snapshot (if any) is sent with it instead of on request.
     push_line: String,
-    /// The pack of the job's `--here` snapshot.
-    snapshot: Option<PathBuf>,
+    /// The job's `--here` snapshot commit id.
+    snapshot: Option<String>,
     log: JobLog,
     stop_rx: watch::Receiver<Option<Stop>>,
     timeout_secs: Option<u64>,
@@ -169,7 +169,11 @@ struct HostRt {
     mux: Vec<u32>,
     /// One lock per ssh pool so only one connection sets up its master.
     mux_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
+    /// When each job ssh pool's control master was last confirmed alive.
+    mux_warmed: Vec<Option<Instant>>,
     ctl_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When the control ssh master was last confirmed alive.
+    ctl_warmed: Option<Instant>,
     /// Caps concurrent probe/cancel sessions (sshd MaxSessions is 10).
     ctl_sem: Arc<tokio::sync::Semaphore>,
     probing: bool,
@@ -205,7 +209,9 @@ impl HostRt {
             probe_began: None,
             mux: Vec::new(),
             mux_locks: Vec::new(),
+            mux_warmed: Vec::new(),
             ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ctl_warmed: None,
             ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
             probing: false,
             mode: None,
@@ -264,14 +270,6 @@ impl HostRt {
 
     fn gpu_free(&self, idx: u32) -> bool {
         !self.gpus_held.contains(&idx) && !self.gpu_busy_elsewhere(idx)
-    }
-
-    /// Free GPUs with at least `min_mb` of memory (unknown sizes count).
-    fn free_gpus(&self, min_mb: u64) -> Vec<u32> {
-        self.gpu_ids()
-            .into_iter()
-            .filter(|&i| self.gpu_free(i) && GpuView::fits(self.gpu_mem(i), min_mb))
-            .collect()
     }
 
     /// Memory promised to `--mem` jobs that the last probe can't be trusted
@@ -357,8 +355,14 @@ impl HostRt {
         } else {
             self.mux.push(1);
             self.mux_locks.push(Arc::new(tokio::sync::Mutex::new(())));
+            self.mux_warmed.push(None);
             self.mux.len() - 1
         }
+    }
+
+    fn clear_warmed(&mut self) {
+        self.ctl_warmed = None;
+        self.mux_warmed.fill(None);
     }
 
     fn release_mux(&mut self, i: usize) {
@@ -439,13 +443,29 @@ impl HostRt {
     }
 }
 
+/// Queue ordering key: higher priority first, then older first, then in
+/// submission order (which breaks ties within a batch).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct QueueKey {
+    priority: std::cmp::Reverse<Priority>,
+    submitted_at: u64,
+    seq: u64,
+    id: String,
+}
+
 struct Inner {
     hosts: Vec<HostRt>,
     jobs: HashMap<String, Job>,
     order: Vec<String>,
-    /// Queued job ids in the order they are tried: see [`Inner::queue_before`].
-    queue: VecDeque<String>,
+    /// Monotonic submission sequence per job id (for O(log N) queue ordering).
+    submit_seq: HashMap<String, u64>,
+    next_seq: u64,
+    /// Queued jobs in the order they are tried: O(log N) insert/remove.
+    queue: BTreeSet<QueueKey>,
     stops: HashMap<String, watch::Sender<Option<Stop>>>,
+    /// Per-job notification channels for active jobs so waiting clients only
+    /// wake for their own job instead of every log write across the daemon.
+    job_events: HashMap<String, watch::Sender<u64>>,
     dirty: bool,
     /// Log sizes of jobs this daemon has written to, so waiting readers
     /// don't have to stat files.
@@ -458,6 +478,8 @@ struct Inner {
     /// Jobs that were running when the last daemon stopped and whose old
     /// attempt hasn't been killed yet. Each one is queued again after that.
     interrupted: Vec<String>,
+    /// Most recent snapshot commit per `--here` scope (for incremental deltas).
+    last_snapshots: HashMap<String, String>,
     /// Shutting down: start nothing new.
     stopping: bool,
     /// Shut down: jobs.json has its final state and is not written again.
@@ -471,33 +493,41 @@ impl Inner {
             .ok_or_else(|| ApiErr::not_found("job", id))
     }
 
-    /// Does queued job `a` go before queued job `b`? Higher priority first,
-    /// then older first, then in submission order (which breaks ties within a
-    /// batch). The key only uses persisted fields, so a restart rebuilds the
-    /// same order.
-    fn queue_before(&self, a: &str, b: &str) -> bool {
-        let key = |id: &str| {
-            self.jobs
-                .get(id)
-                .map(|j| (std::cmp::Reverse(j.spec.priority()), j.submitted_at))
-        };
-        match key(a).cmp(&key(b)) {
-            std::cmp::Ordering::Equal => {
-                let pos = |id: &str| self.order.iter().position(|o| o == id);
-                pos(a) < pos(b)
-            }
-            o => o.is_lt(),
+    fn queue_key(&self, id: &str) -> Option<QueueKey> {
+        let j = self.jobs.get(id)?;
+        let seq = self.submit_seq.get(id).copied().unwrap_or(u64::MAX);
+        Some(QueueKey {
+            priority: std::cmp::Reverse(j.spec.priority()),
+            submitted_at: j.submitted_at,
+            seq,
+            id: id.to_string(),
+        })
+    }
+
+    /// Put a job into the queue at its place in O(log N).
+    fn enqueue(&mut self, id: String) {
+        if let Some(key) = self.queue_key(&id) {
+            self.queue.insert(key);
         }
     }
 
-    /// Put a job into the queue at its place (searching from the back, since
-    /// new jobs usually go last).
-    fn enqueue(&mut self, id: String) {
-        let mut at = self.queue.len();
-        while at > 0 && self.queue_before(&id, &self.queue[at - 1]) {
-            at -= 1;
+    /// Remove a job from the queue in O(log N).
+    fn dequeue(&mut self, id: &str) {
+        if let Some(key) = self.queue_key(id) {
+            self.queue.remove(&key);
         }
-        self.queue.insert(at, id);
+    }
+
+    /// Notify clients waiting on a specific job. Drops the channel once done.
+    fn notify_job(&mut self, id: &str) {
+        let done = self.jobs.get(id).is_some_and(|j| j.state.is_done());
+        if done {
+            if let Some(tx) = self.job_events.remove(id) {
+                tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        } else if let Some(tx) = self.job_events.get(id) {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 
     /// Every job, oldest first.
@@ -509,6 +539,15 @@ impl Inner {
     }
 }
 
+type DiskCache = Option<(Instant, Option<(u64, u64)>)>;
+
+struct SpawnAttempt {
+    id: String,
+    hi: usize,
+    worker: Option<IdleWorker>,
+    stop_rx: watch::Receiver<Option<Stop>>,
+}
+
 pub struct Daemon {
     pub cfg: Config,
     pub state_dir: PathBuf,
@@ -517,8 +556,12 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     wake: Notify,
     seq: AtomicU64,
-    /// Bumped whenever a job's state or log changes; long-polls wait on it.
+    /// Bumped whenever any job's state or log changes; `/watch` and `shutdown` wait on it.
     events: watch::Sender<u64>,
+    /// Cached `df` result for `state_dir` so `/health` doesn't fork on every call.
+    disk_cache: Mutex<DiskCache>,
+    /// Serializes writes into the shared snapshot bare git store.
+    snapshot_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -587,13 +630,17 @@ impl Daemon {
             hosts,
             jobs: HashMap::new(),
             order: Vec::new(),
-            queue: VecDeque::new(),
+            submit_seq: HashMap::new(),
+            next_seq: 0,
+            queue: BTreeSet::new(),
             stops: HashMap::new(),
+            job_events: HashMap::new(),
             dirty: false,
             log_len: HashMap::new(),
             expiry_checked: 0,
             secrets: HashMap::new(),
             interrupted: Vec::new(),
+            last_snapshots: HashMap::new(),
             stopping: false,
             stopped: false,
         };
@@ -606,6 +653,8 @@ impl Daemon {
             wake: Notify::new(),
             seq: AtomicU64::new(0),
             events: watch::channel(0).0,
+            disk_cache: Mutex::new(None),
+            snapshot_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -699,7 +748,7 @@ impl Daemon {
             for spec in &specs {
                 validate_spec(spec)?;
                 if let Some(id) = &spec.snapshot
-                    && !self.snapshot_path(id)?.exists()
+                    && !self.snapshot_exists(id)?
                 {
                     return Err(ApiErr::bad(format!(
                         "snapshot {id} is not on the daemon; upload it first (PUT /snapshots/{id})"
@@ -748,6 +797,9 @@ impl Daemon {
                 started_at: None,
                 finished_at: None,
             };
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            inner.submit_seq.insert(id.clone(), seq);
             inner.jobs.insert(id.clone(), job.clone());
             inner.order.push(id.clone());
             inner.enqueue(id);
@@ -759,7 +811,7 @@ impl Daemon {
         Ok(jobs)
     }
 
-    /// Where an uploaded snapshot's pack is kept.
+    /// Where an uploaded snapshot's full pack is cached.
     pub fn snapshot_path(&self, id: &str) -> Result<PathBuf, ApiErr> {
         if !crate::snapshot::is_commit_id(id) {
             return Err(ApiErr::bad(format!("{id:?} is not a snapshot id")));
@@ -767,16 +819,156 @@ impl Daemon {
         Ok(self.state_dir.join("snapshots").join(format!("{id}.pack")))
     }
 
-    /// Is the snapshot here? Marks it as recently used if so.
-    pub fn has_snapshot(&self, id: &str) -> Result<bool, ApiErr> {
-        let path = self.snapshot_path(id)?;
-        match std::fs::File::options().append(true).open(&path) {
-            Ok(f) => {
-                let _ = f.set_modified(std::time::SystemTime::now());
-                Ok(true)
-            }
-            Err(_) => Ok(false),
+    fn snapshot_store_dir(&self) -> PathBuf {
+        self.state_dir.join("snapshots").join("store.git")
+    }
+
+    fn snapshot_ref_path(&self, id: &str) -> PathBuf {
+        self.snapshot_store_dir().join("refs").join("lb").join(id)
+    }
+
+    fn snapshot_exists(&self, id: &str) -> Result<bool, ApiErr> {
+        let pack = self.snapshot_path(id)?;
+        Ok(self.snapshot_ref_path(id).exists() || pack.exists())
+    }
+
+    fn ensure_snapshot_store(&self) -> std::io::Result<PathBuf> {
+        let store = self.snapshot_store_dir();
+        if !store.join("HEAD").exists() {
+            std::fs::create_dir_all(store.join("objects/pack"))?;
+            std::fs::create_dir_all(store.join("refs/lb"))?;
+            std::fs::write(store.join("HEAD"), "ref: refs/heads/lb\n")?;
+            std::fs::write(
+                store.join("config"),
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            )?;
         }
+        Ok(store)
+    }
+
+    /// Is the snapshot here? Marks it as recently used if so.
+    pub fn has_snapshot(&self, id: &str, scope: Option<&str>) -> Result<bool, ApiErr> {
+        let pack = self.snapshot_path(id)?;
+        let ref_path = self.snapshot_ref_path(id);
+        let touch = |p: &Path| {
+            if let Ok(f) = std::fs::File::options().append(true).open(p) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+                true
+            } else {
+                false
+            }
+        };
+        let found = touch(&ref_path) || touch(&pack);
+        if found
+            && let Some(sc) = scope.filter(|s| is_safe_name(s))
+            && ref_path.exists()
+        {
+            self.lock()
+                .last_snapshots
+                .insert(sc.to_string(), id.to_string());
+        }
+        Ok(found)
+    }
+
+    /// Most recent snapshot stored for `scope`, if it is still in `store.git`.
+    pub fn last_snapshot_for(&self, scope: &str) -> Option<String> {
+        let id = self.lock().last_snapshots.get(scope).cloned()?;
+        self.snapshot_ref_path(&id).exists().then_some(id)
+    }
+
+    /// Index an uploaded snapshot pack (full or delta against `base`) into the
+    /// daemon's shared bare git store, so future uploads and worker transfers
+    /// can send only changed objects.
+    pub async fn store_snapshot(
+        &self,
+        id: &str,
+        tmp_pack: &Path,
+        base: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<(), ApiErr> {
+        let full_pack = self.snapshot_path(id)?;
+        if let Some(b) = base
+            && !crate::snapshot::is_commit_id(b)
+        {
+            return Err(ApiErr::bad(format!("{b:?} is not a base snapshot id")));
+        }
+        let _guard = self.snapshot_lock.lock().await;
+        if let Some(b) = base
+            && !self.snapshot_ref_path(b).exists()
+        {
+            return Err(ApiErr::new(
+                409,
+                "missing_base",
+                format!("base snapshot {b} is not in the daemon store"),
+            ));
+        }
+        let store = self.ensure_snapshot_store().map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("cannot create snapshot store: {e}"),
+        })?;
+        let tmp = tmp_pack.to_path_buf();
+        let store_bg = store.clone();
+        let id_bg = id.to_string();
+        let indexed = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::process::{Command, Stdio};
+            let f = std::fs::File::open(&tmp).map_err(|e| format!("cannot read pack: {e}"))?;
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&store_bg)
+                .args(["index-pack", "--stdin"])
+                .stdin(Stdio::from(f))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("cannot run git index-pack: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "bad snapshot pack: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            let check = Command::new("git")
+                .arg("-C")
+                .arg(&store_bg)
+                .args(["cat-file", "-e", &format!("{id_bg}^{{commit}}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot verify snapshot commit: {e}"))?;
+            if !check.success() {
+                return Err(format!("snapshot pack does not contain commit {id_bg}"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("indexing snapshot failed: {e}"),
+        })?;
+        if let Err(msg) = indexed {
+            return Err(ApiErr::bad(msg));
+        }
+        let ref_path = self.snapshot_ref_path(id);
+        std::fs::write(&ref_path, format!("{id}\n")).map_err(|e| ApiErr {
+            status: 500,
+            code: "io",
+            msg: format!("cannot store snapshot ref: {e}"),
+        })?;
+        if base.is_none() {
+            // Keep standalone packs for zero-fork streaming to fresh hosts.
+            let _ = std::fs::rename(tmp_pack, &full_pack);
+        } else {
+            let _ = std::fs::remove_file(tmp_pack);
+        }
+        if let Some(sc) = scope.filter(|s| is_safe_name(s)) {
+            self.lock()
+                .last_snapshots
+                .insert(sc.to_string(), id.to_string());
+        }
+        Ok(())
     }
 
     /// Where a job's `--out` files are kept until the CLI fetches them.
@@ -829,9 +1021,6 @@ impl Daemon {
     /// Delete snapshots older than `ttl` that no queued or running job needs.
     pub fn sweep_snapshots(&self, ttl: Duration) {
         let dir = self.state_dir.join("snapshots");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
         let wanted: std::collections::HashSet<String> = self
             .lock()
             .jobs
@@ -839,18 +1028,50 @@ impl Daemon {
             .filter(|j| !j.state.is_done())
             .filter_map(|j| j.spec.snapshot.clone())
             .collect();
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let id = name.split('.').next().unwrap_or("");
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > ttl);
-            if old && !wanted.contains(id) {
-                let _ = std::fs::remove_file(e.path());
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let id = name.split('.').next().unwrap_or("");
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > ttl);
+                if old && !wanted.contains(id) {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
+        }
+        let store = self.snapshot_store_dir();
+        let refs = store.join("refs/lb");
+        let mut pruned = false;
+        if let Ok(entries) = std::fs::read_dir(&refs) {
+            for e in entries.flatten() {
+                let id = e.file_name().to_string_lossy().into_owned();
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > ttl);
+                if old && !wanted.contains(&id) && std::fs::remove_file(e.path()).is_ok() {
+                    pruned = true;
+                }
+            }
+        }
+        if pruned {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["gc", "--prune=now", "-q"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
     }
 
@@ -879,13 +1100,14 @@ impl Daemon {
         let job = inner.job(id)?.clone();
         match job.state {
             JobState::Queued => {
-                inner.queue.retain(|q| q != id);
+                inner.dequeue(id);
                 self.note_locked(&mut inner, id, "[lb] cancelled while queued\n");
                 let j = inner.jobs.get_mut(id).expect("present");
                 j.state = JobState::Cancelled;
                 j.finished_at = Some(now_ms());
                 let j = j.clone();
                 inner.dirty = true;
+                inner.notify_job(id);
                 drop(inner);
                 self.bump();
                 Ok(j)
@@ -925,6 +1147,44 @@ impl Daemon {
         Ok(info)
     }
 
+    /// Free and total MB on `state_dir`'s filesystem, cached for 5 seconds so
+    /// `/health` doesn't fork `df` on every call.
+    pub async fn state_disk(&self) -> Option<(u64, u64)> {
+        {
+            let cache = self.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, val)) = *cache
+                && at.elapsed() < Duration::from_secs(5)
+            {
+                return val;
+            }
+        }
+        let val = probe::local_disk(&self.state_dir).await;
+        *self.disk_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), val));
+        val
+    }
+
+    /// Does `id` have new log bytes past `offset`, has it finished, or has its
+    /// state moved away from `state`? Single lock, no file read.
+    pub fn log_ready(&self, id: &str, offset: u64, state: Option<&str>) -> Result<bool, ApiErr> {
+        let mut inner = self.lock();
+        let j = inner.job(id)?;
+        let j_state = j.state;
+        if j_state.is_done() || state.is_some_and(|s| s != j_state.as_str()) {
+            return Ok(true);
+        }
+        let len = match inner.log_len.get(id).copied() {
+            Some(l) => l,
+            None => {
+                let l = std::fs::metadata(self.log_path(id))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                inner.log_len.insert(id.to_string(), l);
+                l
+            }
+        };
+        Ok(len > offset)
+    }
+
     /// Up to `MAX_LOG_CHUNK` log bytes from `offset`.
     pub fn read_log(&self, id: &str, offset: u64) -> Result<LogRead, ApiErr> {
         let (state, host, known) = {
@@ -932,6 +1192,29 @@ impl Daemon {
             let j = inner.job(id)?;
             (j.state, j.host.clone(), inner.log_len.get(id).copied())
         };
+        self.read_log_file(id, offset, state, host, known)
+    }
+
+    /// Read a job's log chunk and its current `Job` snapshot under one lock.
+    pub fn read_log_and_job(&self, id: &str, offset: u64) -> Result<(LogRead, Job), ApiErr> {
+        let (job, known) = {
+            let inner = self.lock();
+            let j = inner.job(id)?.clone();
+            let known = inner.log_len.get(id).copied();
+            (j, known)
+        };
+        let read = self.read_log_file(id, offset, job.state, job.host.clone(), known)?;
+        Ok((read, job))
+    }
+
+    fn read_log_file(
+        &self,
+        id: &str,
+        offset: u64,
+        state: JobState,
+        host: Option<String>,
+        known: Option<u64>,
+    ) -> Result<LogRead, ApiErr> {
         let path = self.log_path(id);
         let len = known.unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
         let mut data = Vec::new();
@@ -954,16 +1237,21 @@ impl Daemon {
     /// Which of these (job, offset) pairs have something new: more log, or
     /// a finished job. Cheap, so many waiting readers can ask after every change.
     pub fn changed(&self, items: &[(&str, u64)]) -> Result<Vec<usize>, ApiErr> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         let mut out = Vec::new();
         for (i, (id, offset)) in items.iter().enumerate() {
-            let j = inner.job(id)?;
-            let len = inner.log_len.get(*id).copied().unwrap_or_else(|| {
-                std::fs::metadata(self.log_path(id))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            });
-            if len > *offset || j.state.is_done() {
+            let done = inner.job(id)?.state.is_done();
+            let len = match inner.log_len.get(*id).copied() {
+                Some(l) => l,
+                None => {
+                    let l = std::fs::metadata(self.log_path(id))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    inner.log_len.insert((*id).to_string(), l);
+                    l
+                }
+            };
+            if len > *offset || done {
                 out.push(i);
             }
         }
@@ -973,6 +1261,19 @@ impl Daemon {
     /// A receiver that changes whenever any job's state or log does.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.events.subscribe()
+    }
+
+    /// A receiver that only changes for this one job.
+    pub fn subscribe_job(&self, id: &str) -> Result<watch::Receiver<u64>, ApiErr> {
+        let mut inner = self.lock();
+        if inner.job(id)?.state.is_done() {
+            return Ok(watch::channel(0).1);
+        }
+        Ok(inner
+            .job_events
+            .entry(id.to_string())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe())
     }
 
     fn bump(&self) {
@@ -1052,6 +1353,7 @@ impl Daemon {
                 h.failures += 1;
                 // Idle workers there may be dead too; new ones start when it answers.
                 h.idle.clear();
+                h.clear_warmed();
                 h.last_error = Some(format!("probe failed: {e:#}"));
                 if h.status == HostStatus::Unknown
                     || (h.status == HostStatus::Online && h.failures >= offline_after)
@@ -1079,119 +1381,183 @@ impl Daemon {
     }
 
     fn dispatch_once(self: &Arc<Self>) {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        if inner.queue.is_empty() || inner.stopping {
-            return;
-        }
-        let now = now_ms();
-        // Queue timeouts only need a look about once a second.
-        let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000;
-        if check_expiry {
-            inner.expiry_checked = now;
-        }
-        let has_room = |hosts: &[HostRt]| {
-            hosts.iter().any(|h| {
-                let v = h.view();
-                v.schedulable && v.free() > 0
-            })
-        };
-        let mut room = has_room(&inner.hosts);
+        let mut to_spawn: Vec<SpawnAttempt> = Vec::new();
         let mut changed = false;
-        // The queue is in priority order (see `Inner::queue_before`) and a job
-        // that doesn't fit yet doesn't stop the jobs behind it. Without a guard
-        // that lets a wide job (say --cpus 8) wait forever: each slot that frees
-        // goes to a small job further back. So a job that has to wait claims
-        // its cpus, GPUs and memory on every host it could ever run on, and jobs of
-        // *lower* priority only start in the room left after those claims.
-        // Jobs of the same priority still fill gaps around it, as before, and
-        // nothing running is ever stopped.
-        // claims[host][priority] = what waiting jobs hold back there.
-        let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
-        let mut waiting = VecDeque::with_capacity(inner.queue.len());
-        while let Some(id) = inner.queue.pop_front() {
-            if !room && !check_expiry {
-                // Every host is full: the rest of the queue waits too.
-                waiting.push_back(id);
-                waiting.append(&mut inner.queue);
-                break;
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if inner.queue.is_empty() || inner.stopping {
+                return;
             }
-            let Some(job) = inner.jobs.get_mut(&id) else {
-                continue;
-            };
-            let prio = job.spec.priority() as usize;
-            let demand = demand(&job.spec, &job.hosts_tried);
-            let picked = if room {
-                let mut views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
-                for (v, c) in views.iter_mut().zip(&claims) {
-                    for c in &c[prio + 1..] {
-                        v.hold_back(c.cpus, c.gpus, c.mem_mb);
+            let now = now_ms();
+            // Queue timeouts only need a look about once a second.
+            let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000;
+            if check_expiry {
+                inner.expiry_checked = now;
+            }
+            let gpu_ids_per_host: Vec<Vec<u32>> = inner.hosts.iter().map(|h| h.gpu_ids()).collect();
+            let mut base_views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
+            let mut room = base_views.iter().any(|v| v.schedulable && v.free() > 0);
+            if !room && !check_expiry {
+                return;
+            }
+            // The queue is in priority order (see `QueueKey`) and a job that
+            // doesn't fit yet doesn't stop the jobs behind it. Without a guard
+            // that lets a wide job (say --cpus 8) wait forever: each slot that
+            // frees goes to a small job further back. So a job that has to wait
+            // claims its cpus, GPUs and memory on every host it could ever run
+            // on, and jobs of *lower* priority only start in the room left after
+            // those claims. Jobs of the same priority still fill gaps around it,
+            // as before, and nothing running is ever stopped.
+            // claims[host][priority] = what waiting jobs hold back there.
+            let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
+            let mut prio_claimed = [false; Priority::ALL.len()];
+            let mut scratch_views: Vec<HostView> = Vec::new();
+            let mut picks: Vec<(usize, String, Vec<u32>)> = Vec::new();
+            let mut changed_ids: Vec<String> = Vec::new();
+            let mut queue = std::mem::take(&mut inner.queue);
+            let mut waiting = BTreeSet::new();
+            while let Some(key) = queue.pop_first() {
+                if !room && !check_expiry {
+                    // Every host is full: the rest of the queue waits too.
+                    waiting.insert(key);
+                    if waiting.len() < queue.len() {
+                        queue.extend(waiting);
+                        waiting = queue;
+                    } else {
+                        waiting.extend(queue);
                     }
+                    break;
                 }
-                scheduler::pick(&views, &demand)
-            } else {
-                None
-            };
-            let Some(hi) = picked else {
-                if check_expiry
-                    && let Some(t) = job.spec.queue_timeout_secs
-                    && now.saturating_sub(job.submitted_at) > t * 1000
-                {
-                    job.state = JobState::Error;
-                    job.error_kind = Some("no_eligible_host".into());
-                    job.error = Some("no eligible host had room before the queue timeout".into());
-                    job.finished_at = Some(now);
-                    changed = true;
+                let Some(job) = inner.jobs.get_mut(&key.id) else {
+                    continue;
+                };
+                let prio = job.spec.priority() as usize;
+                let demand = demand(&job.spec, &job.hosts_tried);
+                let picked = if room {
+                    let has_higher = prio_claimed[prio + 1..].iter().any(|&b| b);
+                    if has_higher {
+                        scratch_views.clear();
+                        scratch_views.extend(base_views.iter().cloned());
+                        for (v, c) in scratch_views.iter_mut().zip(&claims) {
+                            for c in &c[prio + 1..] {
+                                if c.cpus > 0 || c.gpus > 0 || c.mem_mb > 0 {
+                                    v.hold_back(c.cpus, c.gpus, c.mem_mb);
+                                }
+                            }
+                        }
+                        scheduler::pick(&scratch_views, &demand)
+                    } else {
+                        scheduler::pick(&base_views, &demand)
+                    }
                 } else {
-                    for (h, c) in inner.hosts.iter().zip(claims.iter_mut()) {
-                        if h.view().could_fit(&demand) {
-                            let c = &mut c[prio];
-                            c.cpus = c.cpus.saturating_add(demand.cpus);
-                            c.gpus = c.gpus.saturating_add(demand.gpus);
-                            c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
+                    None
+                };
+                let Some(hi) = picked else {
+                    if check_expiry
+                        && let Some(t) = job.spec.queue_timeout_secs
+                        && now.saturating_sub(job.submitted_at) > t * 1000
+                    {
+                        job.state = JobState::Error;
+                        job.error_kind = Some("no_eligible_host".into());
+                        job.error =
+                            Some("no eligible host had room before the queue timeout".into());
+                        job.finished_at = Some(now);
+                        changed_ids.push(key.id);
+                    } else {
+                        let mut any_claim = false;
+                        for (v, c) in base_views.iter().zip(claims.iter_mut()) {
+                            if v.could_fit(&demand) {
+                                let c = &mut c[prio];
+                                c.cpus = c.cpus.saturating_add(demand.cpus);
+                                c.gpus = c.gpus.saturating_add(demand.gpus);
+                                c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
+                                any_claim = true;
+                            }
+                        }
+                        if any_claim {
+                            prio_claimed[prio] = true;
+                        }
+                        waiting.insert(key);
+                    }
+                    continue;
+                };
+                let cpus = job.spec.cpus();
+                let need_gpus = job.spec.gpus() as usize;
+                let gpu_mem = job.spec.gpu_mem_mb();
+                let mem_mb = job.spec.mem_mb();
+                let v = &mut base_views[hi];
+                v.used += cpus;
+                v.mem_free_mb = v.mem_free_mb.saturating_sub(mem_mb);
+                let mut gpus = Vec::with_capacity(need_gpus);
+                if need_gpus > 0 {
+                    for (gv, &idx) in v.gpus.iter_mut().zip(&gpu_ids_per_host[hi]) {
+                        if gv.free && GpuView::fits(gv.mem_mb, gpu_mem) {
+                            gv.free = false;
+                            gpus.push(idx);
+                            if gpus.len() == need_gpus {
+                                break;
+                            }
                         }
                     }
-                    waiting.push_back(id);
                 }
-                continue;
-            };
-            let host = &mut inner.hosts[hi];
-            host.used += job.spec.cpus();
-            host.running += 1;
-            let gpus: Vec<u32> = host
-                .free_gpus(job.spec.gpu_mem_mb())
-                .into_iter()
-                .take(job.spec.gpus() as usize)
-                .collect();
-            host.gpus_held.extend(&gpus);
-            job.gpu_ids = gpus;
-            if job.spec.mem_mb() > 0 {
-                host.mem_holds.push(MemHold {
-                    job: id.clone(),
-                    mb: job.spec.mem_mb(),
-                    since: Instant::now(),
+                let host_name = v.name.to_string();
+                job.gpu_ids = gpus.clone();
+                job.state = JobState::Running;
+                job.host = Some(host_name.clone());
+                job.attempts += 1;
+                job.hosts_tried.push(host_name);
+                if job.started_at.is_none() {
+                    job.started_at = Some(now);
+                }
+                changed_ids.push(key.id.clone());
+                picks.push((hi, key.id, gpus));
+                room = base_views.iter().any(|v| v.schedulable && v.free() > 0);
+            }
+            drop(scratch_views);
+            drop(base_views);
+            inner.queue = waiting;
+            let now_inst = Instant::now();
+            for (hi, id, gpus) in picks {
+                let (cpus, mem_mb) = {
+                    let j = &inner.jobs[&id];
+                    (j.spec.cpus(), j.spec.mem_mb())
+                };
+                let host = &mut inner.hosts[hi];
+                host.used += cpus;
+                host.running += 1;
+                host.gpus_held.extend(&gpus);
+                if mem_mb > 0 {
+                    host.mem_holds.push(MemHold {
+                        job: id.clone(),
+                        mb: mem_mb,
+                        since: now_inst,
+                    });
+                }
+                let worker = host.idle.pop();
+                let (tx, rx) = watch::channel(None);
+                inner.stops.insert(id.clone(), tx);
+                to_spawn.push(SpawnAttempt {
+                    id,
+                    hi,
+                    worker,
+                    stop_rx: rx,
                 });
             }
-            let worker = host.idle.pop();
-            let (tx, rx) = watch::channel(None);
-            inner.stops.insert(id.clone(), tx);
-            job.state = JobState::Running;
-            job.host = Some(host.cfg.name.clone());
-            job.attempts += 1;
-            job.hosts_tried.push(host.cfg.name.clone());
-            if job.started_at.is_none() {
-                job.started_at = Some(now);
+            if !changed_ids.is_empty() {
+                changed = true;
+                inner.dirty = true;
+                for id in &changed_ids {
+                    inner.notify_job(id);
+                }
             }
-            changed = true;
-            room = has_room(&inner.hosts);
-            let d = self.clone();
-            tokio::spawn(async move { d.run_attempt(id, hi, worker, rx).await });
         }
-        inner.queue = waiting;
         if changed {
-            inner.dirty = true;
-            drop(guard);
             self.bump();
+        }
+        for s in to_spawn {
+            let d = self.clone();
+            tokio::spawn(async move { d.run_attempt(s.id, s.hi, s.worker, s.stop_rx).await });
         }
     }
 
@@ -1209,7 +1575,11 @@ impl Daemon {
     }
 
     fn note(&self, id: &str, text: &str) {
-        self.note_locked(&mut self.lock(), id, text);
+        {
+            let mut inner = self.lock();
+            self.note_locked(&mut inner, id, text);
+            inner.notify_job(id);
+        }
         self.bump();
     }
 
@@ -1226,7 +1596,11 @@ impl Daemon {
 
     /// A worker wrote `n` bytes to the job's log.
     fn log_grew(&self, id: &str, n: usize) {
-        Self::grow(&mut self.lock(), &self.log_path(id), id, n);
+        {
+            let mut inner = self.lock();
+            Self::grow(&mut inner, &self.log_path(id), id, n);
+            inner.notify_job(id);
+        }
         self.bump();
     }
 
@@ -1281,11 +1655,7 @@ impl Daemon {
         let line = script::job_line(&jl);
         jl.push = jl.snapshot.is_some();
         let push_line = script::job_line(&jl);
-        let snapshot = job
-            .spec
-            .snapshot
-            .as_deref()
-            .and_then(|s| self.snapshot_path(s).ok());
+        let snapshot = job.spec.snapshot.clone();
         // A file from an earlier attempt is stale.
         let _ = std::fs::remove_file(self.out_path(&id));
         let outcome = loop {
@@ -1465,8 +1835,8 @@ impl Daemon {
                 };
                 let text = format!("{prelude}{}", a.push_line);
                 let mut sent = s.send(&text).await.is_ok();
-                if sent && let Some(p) = &a.snapshot {
-                    sent = send_data(&mut s, p).await.is_ok();
+                if sent && let Some(snap_id) = &a.snapshot {
+                    sent = self.send_snapshot(&mut s, snap_id, None).await.is_ok();
                 }
                 s.close_stdin();
                 let (outcome, reply, _) = self.run_job(hi, &mut s, a, sent).await;
@@ -1670,15 +2040,22 @@ impl Daemon {
                     Ev::Marker(Marker::Need(want)) => {
                         // Only the job's own snapshot; anything else gets
                         // "none", which fails the job's setup.
-                        let path = snapshot.as_ref().filter(|p| {
-                            p.file_stem().is_some_and(|s| s.to_string_lossy() == want)
-                        });
-                        let sent = match path {
-                            Some(p) => send_data(sess, p).await,
-                            None => sess.send("0\n").await,
+                        let sent = match snapshot.as_deref() {
+                            Some(s) if s == want => self.send_snapshot(sess, s, None).await,
+                            _ => sess.send("0\n").await,
                         };
                         if let Err(e) = sent {
                             debug!(job = %id, "sending snapshot failed: {e}");
+                            break;
+                        }
+                    }
+                    Ev::Marker(Marker::NeedDelta(want, have)) => {
+                        let sent = match snapshot.as_deref() {
+                            Some(s) if s == want => self.send_snapshot(sess, s, Some(&have)).await,
+                            _ => sess.send("0\n").await,
+                        };
+                        if let Err(e) = sent {
+                            debug!(job = %id, "sending snapshot delta failed: {e}");
                             break;
                         }
                     }
@@ -1687,7 +2064,10 @@ impl Daemon {
                         break;
                     }
                     Ev::Marker(Marker::OutBegin) => {
-                        out = Some(OutRecv::new(self.out_path(&id)));
+                        out = Some(OutRecv::new(self.out_path(&id), false));
+                    }
+                    Ev::Marker(Marker::OutBeginGz) => {
+                        out = Some(OutRecv::new(self.out_path(&id), true));
                     }
                     Ev::Marker(Marker::Data(line)) => {
                         if let Some(o) = out.as_mut() {
@@ -1766,22 +2146,95 @@ impl Daemon {
         (outcome, reply, reusable)
     }
 
+    /// Stream a snapshot pack to a worker. If `base` is given and present in
+    /// the daemon's shared store, packs only the changed objects (`commit ^base^{tree}`).
+    async fn send_snapshot(
+        &self,
+        sess: &mut Session,
+        commit: &str,
+        base: Option<&str>,
+    ) -> std::io::Result<()> {
+        let store = self.snapshot_store_dir();
+        if let Some(b) = base
+            && b != commit
+            && crate::snapshot::is_commit_id(b)
+            && self.snapshot_ref_path(b).exists()
+            && self.snapshot_ref_path(commit).exists()
+        {
+            let store_bg = store.clone();
+            let c_bg = commit.to_string();
+            let b_bg = b.to_string();
+            if let Ok(Ok(pack)) = tokio::task::spawn_blocking(move || {
+                crate::snapshot::pack(&store_bg, &c_bg, Some(&b_bg))
+            })
+            .await
+            {
+                return send_bytes(sess, &pack).await;
+            }
+        }
+        if let Ok(path) = self.snapshot_path(commit)
+            && path.exists()
+        {
+            return send_data(sess, &path).await;
+        }
+        if self.snapshot_ref_path(commit).exists() {
+            let store_bg = store;
+            let c_bg = commit.to_string();
+            if let Ok(Ok(pack)) =
+                tokio::task::spawn_blocking(move || crate::snapshot::pack(&store_bg, &c_bg, None))
+                    .await
+            {
+                return send_bytes(sess, &pack).await;
+            }
+        }
+        sess.send("0\n").await
+    }
+
     /// Bring up the ssh control master for a pool, one connection at a time.
+    /// Skips spawning `ssh -O check` if this pool was confirmed alive within
+    /// the last 10 seconds, avoiding serialized subprocess storms during bursts.
     async fn warm(&self, hi: usize, mux: Mux) -> Result<()> {
-        let (cfg, lock) = {
+        const WARM_TTL: Duration = Duration::from_secs(10);
+        let (cfg, lock, fresh) = {
             let inner = self.lock();
             let h = &inner.hosts[hi];
-            let lock = match mux {
-                Mux::Control => h.ctl_lock.clone(),
-                Mux::Job(n) => h.mux_locks[n].clone(),
+            let (lock, warmed) = match mux {
+                Mux::Control => (h.ctl_lock.clone(), h.ctl_warmed),
+                Mux::Job(n) => (h.mux_locks[n].clone(), h.mux_warmed[n]),
             };
-            (h.cfg.clone(), lock)
+            let fresh = !h.suspect && warmed.is_some_and(|t| t.elapsed() < WARM_TTL);
+            (h.cfg.clone(), lock, fresh)
         };
-        if cfg.is_local() {
+        if cfg.is_local() || fresh {
             return Ok(());
         }
         let _guard = lock.lock().await;
-        transport::ensure_master(&cfg, &self.mux_dir(), mux).await
+        // Re-check after acquiring the lock: another worker in the same burst
+        // may have just verified or started this control master.
+        {
+            let inner = self.lock();
+            let h = &inner.hosts[hi];
+            let warmed = match mux {
+                Mux::Control => h.ctl_warmed,
+                Mux::Job(n) => h.mux_warmed[n],
+            };
+            if !h.suspect && warmed.is_some_and(|t| t.elapsed() < WARM_TTL) {
+                return Ok(());
+            }
+        }
+        let res = transport::ensure_master(&cfg, &self.mux_dir(), mux).await;
+        let mut inner = self.lock();
+        let h = &mut inner.hosts[hi];
+        let now = res.is_ok().then(Instant::now);
+        match mux {
+            Mux::Control => h.ctl_warmed = now,
+            Mux::Job(n) => {
+                if let Some(slot) = h.mux_warmed.get_mut(n) {
+                    *slot = now;
+                }
+            }
+        }
+        res
     }
 
     /// Run a short script (probe, cancel) over the host's control connection.
@@ -1842,6 +2295,7 @@ impl Daemon {
                     host.cfg.name
                 );
                 self.note_locked(inner, id, &note);
+                inner.notify_job(id);
                 drop(guard);
                 self.bump();
                 return;
@@ -1881,6 +2335,7 @@ impl Daemon {
                     notes += &format!("[lb] {msg}\n");
                     host.suspect = true;
                     host.idle.clear();
+                    host.clear_warmed();
                     host.last_error = Some(msg.clone());
                     reprobe = true;
                     if may_retry(job, retries_default) {
@@ -1907,6 +2362,7 @@ impl Daemon {
                 inner.enqueue(id.to_string());
             }
             inner.dirty = true;
+            inner.notify_job(id);
         }
         self.bump();
         if o.exit.is_none() {
@@ -1941,6 +2397,8 @@ impl Daemon {
             for id in &dropped {
                 inner.jobs.remove(id);
                 inner.log_len.remove(id);
+                inner.submit_seq.remove(id);
+                inner.job_events.remove(id);
             }
             let Inner {
                 jobs,
@@ -2053,6 +2511,7 @@ impl Daemon {
                 ),
             };
             self.note_locked(&mut inner, &id, &note);
+            inner.notify_job(&id);
             (hi, host_name, rerun)
         };
         self.bump();
@@ -2114,12 +2573,17 @@ impl Daemon {
             .jobs
             .get(id)
             .is_some_and(|j| j.state == JobState::Queued);
-        if !queued || inner.queue.iter().any(|q| q == id) {
+        if !queued
+            || inner
+                .queue_key(id)
+                .is_some_and(|k| inner.queue.contains(&k))
+        {
             return;
         }
         self.note_locked(&mut inner, id, "[lb] requeued after the daemon restart\n");
         inner.enqueue(id.to_string());
         inner.dirty = true;
+        inner.notify_job(id);
         drop(inner);
         self.bump();
         self.wake.notify_one();
@@ -2245,12 +2709,41 @@ fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, Str
     None
 }
 
-/// `--out` files arriving as base64 lines; written to `<path>.part` and
-/// moved to `path` when complete.
+struct LimitedBufFile {
+    file: std::io::BufWriter<std::fs::File>,
+    bytes: u64,
+    limit_hit: bool,
+}
+
+impl Write for LimitedBufFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len() as u64);
+        if self.bytes > crate::outfiles::MAX_OUT {
+            self.limit_hit = true;
+            return Err(std::io::Error::other(format!(
+                "over the limit of {} bytes; nothing kept",
+                crate::outfiles::MAX_OUT
+            )));
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+enum OutSink {
+    Raw(LimitedBufFile),
+    Gzip(Box<flate2::write::GzDecoder<LimitedBufFile>>),
+}
+
+/// `--out` files arriving as base64 lines (raw or gzipped tar); written to
+/// `<path>.part` and moved to `path` when complete.
 struct OutRecv {
     path: PathBuf,
-    file: Option<std::fs::File>,
-    bytes: u64,
+    sink: Option<OutSink>,
+    decode_buf: Vec<u8>,
     error: Option<String>,
 }
 
@@ -2259,15 +2752,27 @@ impl OutRecv {
         path.with_extension("tar.part")
     }
 
-    fn new(path: PathBuf) -> OutRecv {
-        let (file, error) = match std::fs::File::create(Self::part(&path)) {
-            Ok(f) => (Some(f), None),
+    fn new(path: PathBuf, gzip: bool) -> OutRecv {
+        let (sink, error) = match std::fs::File::create(Self::part(&path)) {
+            Ok(f) => {
+                let lim = LimitedBufFile {
+                    file: std::io::BufWriter::with_capacity(256 * 1024, f),
+                    bytes: 0,
+                    limit_hit: false,
+                };
+                let s = if gzip {
+                    OutSink::Gzip(Box::new(flate2::write::GzDecoder::new(lim)))
+                } else {
+                    OutSink::Raw(lim)
+                };
+                (Some(s), None)
+            }
             Err(e) => (None, Some(format!("cannot store files: {e}"))),
         };
         OutRecv {
             path,
-            file,
-            bytes: 0,
+            sink,
+            decode_buf: Vec::with_capacity(crate::script::OUT_LINE),
             error,
         }
     }
@@ -2277,43 +2782,58 @@ impl OutRecv {
         if self.error.is_some() {
             return;
         }
+        self.decode_buf.clear();
         let res = base64::engine::general_purpose::STANDARD
-            .decode(line.trim())
+            .decode_vec(line.trim(), &mut self.decode_buf)
             .map_err(|e| format!("damaged data: {e}"))
-            .and_then(|raw| {
-                self.bytes += raw.len() as u64;
-                if self.bytes > crate::outfiles::MAX_OUT {
-                    return Err(format!(
-                        "over the limit of {} bytes; nothing kept",
-                        crate::outfiles::MAX_OUT
-                    ));
-                }
-                match self.file.as_mut() {
-                    Some(f) => f
-                        .write_all(&raw)
-                        .map_err(|e| format!("cannot store files: {e}")),
-                    None => Ok(()),
-                }
+            .and_then(|()| match self.sink.as_mut() {
+                Some(OutSink::Raw(w)) => w.write_all(&self.decode_buf).map_err(|e| {
+                    if w.limit_hit {
+                        e.to_string()
+                    } else {
+                        format!("cannot store files: {e}")
+                    }
+                }),
+                Some(OutSink::Gzip(gz)) => gz.write_all(&self.decode_buf).map_err(|e| {
+                    if gz.get_ref().limit_hit {
+                        e.to_string()
+                    } else {
+                        format!("damaged gzip data: {e}")
+                    }
+                }),
+                None => Ok(()),
             });
         if let Err(e) = res {
             self.error = Some(e);
-            self.file = None;
+            self.sink = None;
         }
     }
 
     /// Keep the archive if tar exited 0 and every line arrived intact.
     fn finish(mut self, tar_rc: i32) -> Result<u64, String> {
         let part = Self::part(&self.path);
-        let kept = match (self.error.take(), self.file.take()) {
+        let kept = match (self.error.take(), self.sink.take()) {
             (Some(e), _) => Err(e),
             (None, _) if tar_rc != 0 => {
                 Err(format!("tar failed (exit {tar_rc}); see the lines above"))
             }
-            (None, Some(f)) => f
-                .sync_all()
-                .and_then(|()| std::fs::rename(&part, &self.path))
-                .map(|()| self.bytes)
-                .map_err(|e| format!("cannot store files: {e}")),
+            (None, Some(sink)) => {
+                let flushed = match sink {
+                    OutSink::Raw(mut w) => w
+                        .flush()
+                        .map(|()| w.bytes)
+                        .map_err(|e| format!("cannot store files: {e}")),
+                    OutSink::Gzip(gz) => gz
+                        .finish()
+                        .and_then(|mut w| w.flush().map(|()| w.bytes))
+                        .map_err(|e| format!("damaged gzip data: {e}")),
+                };
+                flushed.and_then(|bytes| {
+                    std::fs::rename(&part, &self.path)
+                        .map(|()| bytes)
+                        .map_err(|e| format!("cannot store files: {e}"))
+                })
+            }
             (None, None) => Err("cannot store files".into()),
         };
         if kept.is_err() {
@@ -2321,6 +2841,18 @@ impl OutRecv {
         }
         kept
     }
+}
+
+/// Send raw bytes to a worker that reads them with `head -c`: its length line,
+/// then the data as base64 lines (see `script::data_lines`).
+async fn send_bytes(sess: &mut Session, data: &[u8]) -> std::io::Result<()> {
+    let len = data.len() as u64;
+    sess.send(&format!("{}\n", script::data_len(len))).await?;
+    let chunk_size = 48 * script::DATA_LINE;
+    for chunk in data.chunks(chunk_size) {
+        sess.send(&script::data_lines(chunk)).await?;
+    }
+    Ok(())
 }
 
 /// Send a file to a worker that reads it with `head -c`: its length line,
@@ -2353,6 +2885,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
         return;
     };
     for mut job in jobs {
+        let mut queue_it = false;
         match job.state {
             JobState::Queued if !job.spec.secrets.is_empty() => {
                 // Its --secret values were never written down, so it can't run.
@@ -2361,7 +2894,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
                 job.error = Some(SECRETS_LOST.into());
                 job.finished_at = Some(now_ms());
             }
-            JobState::Queued => inner.queue.push_back(job.id.clone()),
+            JobState::Queued => queue_it = true,
             JobState::Running => {
                 // Its old attempt may still be running: `recover` kills it,
                 // then queues the job again if it may run again.
@@ -2379,16 +2912,16 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
             }
             _ => {}
         }
-        inner.order.push(job.id.clone());
-        inner.jobs.insert(job.id.clone(), job);
+        let id = job.id.clone();
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.submit_seq.insert(id.clone(), seq);
+        inner.order.push(id.clone());
+        inner.jobs.insert(id.clone(), job);
+        if queue_it {
+            inner.enqueue(id);
+        }
     }
-    // The ids came in submission order; a stable sort on the rest of the key
-    // gives the same order as `Inner::queue_before`.
-    let Inner { queue, jobs, .. } = inner;
-    queue.make_contiguous().sort_by_key(|id| {
-        let j = &jobs[id];
-        (std::cmp::Reverse(j.spec.priority()), j.submitted_at)
-    });
 }
 
 /// What the scheduler needs to know about a job.
@@ -2533,7 +3066,7 @@ mod tests {
             inner
                 .queue
                 .iter()
-                .map(|id| inner.jobs[id].spec.command.clone())
+                .map(|k| inner.jobs[&k.id].spec.command.clone())
                 .collect()
         };
         assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
@@ -2541,7 +3074,8 @@ mod tests {
         // neighbours), not to the very front.
         {
             let mut inner = d.lock();
-            let e = inner.queue.remove(1).unwrap();
+            let e = inner.queue.iter().nth(1).unwrap().id.clone();
+            inner.dequeue(&e);
             inner.enqueue(e);
         }
         assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);

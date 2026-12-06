@@ -334,6 +334,7 @@ pub const HDR_NEXT_OFFSET: &str = "x-lb-next-offset";
 pub const HDR_DONE: &str = "x-lb-done";
 pub const HDR_STATE: &str = "x-lb-state";
 pub const HDR_HOST: &str = "x-lb-host";
+pub const HDR_BASE: &str = "x-lb-base";
 /// Longest a request may ask the daemon to wait for news.
 pub const MAX_WAIT_MS: u64 = 25_000;
 
