@@ -465,7 +465,13 @@ async fn log_requests_wait_for_output() {
     assert_eq!(chunks.len(), 2, "{chunks:?}");
     assert_eq!(chunks[0].0, "hi\n");
     assert_eq!(chunks[1].0, "bye\n");
-    assert!(chunks[0].1 < Duration::from_millis(750), "{chunks:?}");
+    // "bye" is printed 0.4 s after "hi", so "hi" streamed out well before it.
+    // Measured between the lines, not from submit: starting the job takes a
+    // while on a busy machine or WSL1.
+    assert!(
+        chunks[1].1 - chunks[0].1 > Duration::from_millis(250),
+        "{chunks:?}"
+    );
     assert!(t.elapsed() < Duration::from_secs(5));
     assert_eq!(state, "succeeded");
 }
