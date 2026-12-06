@@ -183,7 +183,12 @@ fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
     }
 }
 
-/// `lb_kill <pid>`: stop a job's whole process tree.
+/// `lb_kill <pid>`: stop a job's whole process tree. `lb_killgrp <pid>`:
+/// SIGKILL the job's process group until no member is left. Linux makes a
+/// fork that races a group kill fail, but WSL1 doesn't: a child forked just
+/// as the first kill lands escapes it, keeps the job's output pipe open and
+/// outlives the job. Repeating the kill catches it (Linux only: Git Bash
+/// keeps the single kill).
 fn kill_fn(os: Os) -> &'static str {
     match os {
         Os::Linux => {
@@ -191,7 +196,12 @@ fn kill_fn(os: Os) -> &'static str {
   kill -TERM -- "-$1" 2>/dev/null || return 0
   lb_i=0
   while [ "$lb_i" -lt 20 ] && kill -0 -- "-$1" 2>/dev/null; do sleep 0.25; lb_i=$((lb_i+1)); done
-  kill -KILL -- "-$1" 2>/dev/null
+  lb_killgrp "$1"
+}
+lb_killgrp() {
+  kill -KILL -- "-$1" 2>/dev/null || return 0
+  lb_j=0
+  while [ "$lb_j" -lt 10 ] && kill -0 -- "-$1" 2>/dev/null; do sleep 0.05; kill -KILL -- "-$1" 2>/dev/null; lb_j=$((lb_j+1)); done
   return 0
 }"#
         }
@@ -199,6 +209,9 @@ fn kill_fn(os: Os) -> &'static str {
             r#"lb_kill() {
   lb_w=$(cat "/proc/$1/winpid" 2>/dev/null) || return 0
   taskkill //F //T //PID "$lb_w" >/dev/null 2>&1
+  lb_killgrp "$1"
+}
+lb_killgrp() {
   kill -KILL -- "-$1" 2>/dev/null
   return 0
 }"#
@@ -529,7 +542,7 @@ lb_job() {
   lb_rc=$?
   [ -e "$lb_cancel" ] && lb_rc=143
   : > "$lb_pidfile"
-  kill -KILL -- "-$lb_pid" 2>/dev/null
+  lb_killgrp "$lb_pid"
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -n "$lb_repo" ] && touch "$lb_cache/lb-used" 2>/dev/null
