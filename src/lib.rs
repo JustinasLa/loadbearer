@@ -8,6 +8,7 @@ pub mod colab;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod init;
 pub mod joblog;
 pub mod outfiles;
 pub mod probe;

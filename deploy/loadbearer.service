@@ -1,5 +1,6 @@
 # systemd user unit for the loadbearer daemon.
-# Install: cp deploy/loadbearer.service ~/.config/systemd/user/ &&
+# `lb init` installs it (a copy is built into lb) with ExecStart set to the
+# lb binary's path. By hand: cp deploy/loadbearer.service ~/.config/systemd/user/ &&
 #          systemctl --user daemon-reload && systemctl --user enable --now loadbearer
 # Needs `loginctl enable-linger $USER` to keep running while you're logged out.
 [Unit]
