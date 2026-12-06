@@ -50,10 +50,7 @@ Each machine also reports which tools it has, so `--requires cargo` (or `python3
 
 ```sh
 cargo build --release && install -m 755 target/release/lb ~/.local/bin/lb
-mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/config.toml   # list your machines
-cp deploy/loadbearer.service ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now loadbearer
-lb doctor                       # checks everything, prints fixes
+lb init                         # pick your machines; starts the daemon and checks everything
 lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
 
