@@ -123,7 +123,7 @@ Each `[[host]]`:
 | `colab` | none | `{ port = 22001 }`: a Colab runtime whose tunnel lands on that loopback port. Leave `ssh` out. `lb colab setup` adds it. |
 | `respect_external_load` | true | Subtract CPU use that isn't ours. |
 | `low_cpu_priority` | true | Run jobs at low priority so the machine stays responsive: `nice` 10 and best-effort I/O 7 on Linux, below-normal priority class on Windows. false runs them at normal priority. |
-| `base_dir` | `~/.loadbearer` | Work, run and cache dirs on the host. |
+| `base_dir` | `~/.loadbearer` | Work, run and cache dirs on the host (kept at mode 700 unless it is the home dir). |
 | `cache_max_gb` | 20 | Size cap for the job caches (`LB_CACHE`) on the host; least recently used ones go first. 0 keeps none for long. |
 | `warm_sessions` | 2 | Idle worker shells kept open so a job starts without a new ssh session. 0 opens one only when a job needs it. |
 
@@ -181,11 +181,14 @@ API (JSON): `PUT /snapshots/{commit}` (a git pack, raw body; `GET` answers 200 i
 
 ## Security
 
-- The API listens on `127.0.0.1` by default and nothing is exposed publicly. If you bind elsewhere, `token` is required and every request needs `Authorization: Bearer <token>` (only `/health` is open). Prefer an SSH tunnel or Tailscale over opening the port.
-- Anyone who can reach the API can run commands on every configured machine as your user. Treat the token like an SSH key and keep the config `chmod 600`.
-- SSH runs with `BatchMode=yes` and normal host key checking. Control sockets live in `state_dir/mux` (mode 700).
-- `state_dir` is private to your user: the daemon keeps it, `logs/` and `mux/` at mode 700 and `jobs.json` (every job's spec, `--env` values included) and the log files (job output) at 600. It fixes the modes of state left by older versions when it starts, and `lb doctor` fails its `state_dir` check if anything there is open to other users.
-- `--secret NAME[=VALUE]` passes a value to the job as an environment variable, like `--env`, but the daemon keeps it only in memory: it is never written to `jobs.json` or the daemon's log, and the API, `lb status` and `--json` show `NAME: "***"`. `--secret NAME` reads the value from the caller's environment, so it stays out of shell history and `ps` (`NAME=VALUE` puts it in both). The daemon forgets the value when the job finishes. Because nothing was saved, a job that is queued or running when the daemon restarts fails with `error_kind` `secrets_lost`; submit it again. A secret is not hidden from the job or its host: the value travels to the daemon in the API request (over plain HTTP if `--url` points at another machine) and on to the host inside the ssh session, the job can read it (and print it into its log), and the host's root or same user can see it in the job's environment.
+The full model is in [SECURITY.md](SECURITY.md). In short:
+
+- Anyone who can reach the API can run any command, as you, on every configured machine. Treat the token like an SSH key and keep the config `chmod 600`.
+- The API listens on `127.0.0.1` by default. Without a token, every local user on the daemon's machine can reach it, so set one on a shared machine. A non-loopback `listen` without `token` is refused at startup; with a token every request but `/health` needs `Authorization: Bearer <token>`. Without a token, requests whose `Host` isn't an IP address or `localhost` get 403 `bad_host` (this stops DNS rebinding from a web page). Prefer an SSH tunnel or Tailscale over opening the port.
+- Jobs run as each host's ssh user; nothing listens on the hosts. Workers keep `base_dir` at mode 700. SSH runs with `BatchMode=yes` and normal host key checking.
+- `state_dir` is private to your user (700 dirs, 600 `jobs.json` and logs); `lb doctor` fails if anything there is open to others.
+- `--here` sends what `git add -A` sees: an untracked `.env` that isn't gitignored is sent.
+- `--secret` values stay in the daemon's memory only: never in `jobs.json`, the daemon's log or the API (`NAME: "***"`). A job with secrets can't survive a daemon restart (`secrets_lost`).
 
 ## Limitations
 

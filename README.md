@@ -30,7 +30,7 @@ One always-on machine runs the scheduler and reaches the others over SSH. Nothin
 - **Borrow Google Colab.** A paid Colab runtime can join as an extra GPU machine while its notebook runs. [How](docs/COLAB.md)
 - **Survives sleep and restarts.** A laptop shuts its lid, its jobs rerun elsewhere. Restart loadbearer and its jobs start again.
 - **Fast.** Jobs start in milliseconds, and a build can keep its cache between runs.
-- **Private.** Jobs run only on machines you add, and the control service stays local.
+- **Private.** Jobs run only on machines you add, and the control service stays local. Anyone who can reach it can run commands on all of them, so read the [security model](docs/SECURITY.md) before sharing a machine or opening the port.
 
 ## Day to day
 
@@ -73,7 +73,7 @@ loadbearer is version 0.1. It was built for one person's few machines: a Linux s
 
 On purpose, it is not:
 
-- **Multi-user.** Anyone who can reach its API can run commands as you on every machine. It listens only on this machine by default.
+- **Multi-user.** Anyone who can reach its API can run commands as you on every machine. It listens only on this machine by default. See the [security model](docs/SECURITY.md).
 - **A cluster scheduler.** One daemon on one machine, no accounts or quotas, and a running job is never paused for a more important one.
 - **For machines you don't trust.** Jobs run as your user with no sandbox. A host can see the job's code, environment and secrets.
 
@@ -88,4 +88,4 @@ Known limits:
 
 The full list is in the [reference](docs/REFERENCE.md#limitations).
 
-More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md) · [uninstall](docs/REFERENCE.md#uninstall)
+More: [reference](docs/REFERENCE.md) · [security](docs/SECURITY.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md) · [uninstall](docs/REFERENCE.md#uninstall)
