@@ -18,6 +18,7 @@ The first public release, to be tagged 0.1.0.
 - Google Colab runtimes can join as hosts while their notebook runs (`lb colab`).
 - Shell completions (`lb completions`) and a man page (`lb man`).
 - For AI agents: `lb guide` prints a cheat sheet, `lb setup-agents` installs a skill for Claude Code, Codex and Antigravity, and `lb doctor` checks the setup and prints exact fixes.
+- `lb drain HOST` lasts across daemon restarts until `lb enable HOST`: the drained hosts are saved in `drained.json` in `state_dir`.
 - Upgrades: `lb` warns on stderr when the daemon runs another version, and `lb doctor` fails its `version` check. A daemon that finds jobs in `jobs.json` it can't read skips them, keeps the file as `jobs.json.unreadable-<ms>` and starts anyway, instead of losing the job history.
 
 [Unreleased]: https://github.com/JustinasLa/loadbearer/commits/main

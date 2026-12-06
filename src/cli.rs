@@ -117,7 +117,8 @@ pub enum Cmd {
         #[arg(required = true, value_name = "JOB_ID")]
         ids: Vec<String>,
     },
-    /// Stop giving new jobs to a host (running jobs finish).
+    /// Stop giving new jobs to a host (running jobs finish). It stays
+    /// drained across daemon restarts until `lb enable`.
     #[command(after_help = "Examples:\n  lb drain laptop")]
     Drain { host: String },
     /// Give a drained host jobs again.

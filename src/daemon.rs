@@ -484,6 +484,9 @@ struct Inner {
     stopping: bool,
     /// Shut down: jobs.json has its final state and is not written again.
     stopped: bool,
+    /// Hosts drained with `lb drain`, saved in drained.json so they stay
+    /// drained across restarts until `lb enable`.
+    drained: BTreeSet<String>,
 }
 
 impl Inner {
@@ -620,11 +623,20 @@ impl Daemon {
                 }
             }
         }
+        // Read before anything is dispatched, so a drained host gets nothing.
+        let drained = load_drained(&state_dir, &cfg);
         let hosts = cfg
             .hosts
             .iter()
             .cloned()
-            .map(|h| HostRt::new(h, cfg.min_free_disk_mb))
+            .map(|h| {
+                let mut h = HostRt::new(h, cfg.min_free_disk_mb);
+                if drained.contains(&h.cfg.name) {
+                    info!("{0} stays drained (`lb enable {0}` to undo)", h.cfg.name);
+                    h.enabled = false;
+                }
+                h
+            })
             .collect();
         let mut inner = Inner {
             hosts,
@@ -643,6 +655,7 @@ impl Daemon {
             last_snapshots: HashMap::new(),
             stopping: false,
             stopped: false,
+            drained,
         };
         load_jobs(&state_dir, &mut inner, cfg.max_retries);
         Ok(Arc::new(Daemon {
@@ -1139,6 +1152,15 @@ impl Daemon {
             h.idle.clear();
         }
         let info = h.info();
+        if enabled {
+            inner.drained.remove(name);
+        } else {
+            inner.drained.insert(name.to_string());
+        }
+        // Written under the lock so two quick drain/enable calls land in order.
+        if let Err(e) = save_drained(&self.state_dir, &inner.drained) {
+            warn!("cannot save drained.json, {name} is not remembered across a restart: {e}");
+        }
         drop(inner);
         if enabled {
             self.refill(hi);
@@ -2633,7 +2655,12 @@ fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
     for d in ["logs", "mux", "snapshots", "out"] {
         out.push((state_dir.join(d), true));
     }
-    for f in ["jobs.json", "jobs.json.tmp"] {
+    for f in [
+        "jobs.json",
+        "jobs.json.tmp",
+        "drained.json",
+        "drained.json.tmp",
+    ] {
         out.push((state_dir.join(f), false));
     }
     if let Ok(rd) = std::fs::read_dir(state_dir.join("logs")) {
@@ -2915,6 +2942,37 @@ fn read_jobs(state_dir: &Path) -> Vec<Job> {
         }
     }
     jobs
+}
+
+/// Hosts `lb drain` drained, from drained.json: a JSON list of host names.
+/// A missing or unreadable file means none; names not in the config are
+/// dropped (and left out the next time the file is written).
+fn load_drained(state_dir: &Path, cfg: &Config) -> BTreeSet<String> {
+    let Ok(bytes) = std::fs::read(state_dir.join("drained.json")) else {
+        return BTreeSet::new();
+    };
+    let Ok(names) = serde_json::from_slice::<Vec<String>>(&bytes) else {
+        warn!("ignoring unreadable drained.json");
+        return BTreeSet::new();
+    };
+    names
+        .into_iter()
+        .filter(|n| {
+            let known = cfg.hosts.iter().any(|h| &h.name == n);
+            if !known {
+                warn!("drained.json names {n}, which is not in the config: ignored");
+            }
+            known
+        })
+        .collect()
+}
+
+/// Save the drained hosts the way jobs.json is saved: a temp file, renamed.
+fn save_drained(state_dir: &Path, drained: &BTreeSet<String>) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(drained).map_err(std::io::Error::other)?;
+    let tmp = state_dir.join("drained.json.tmp");
+    write_private(&tmp, &bytes)?;
+    std::fs::rename(&tmp, state_dir.join("drained.json"))
 }
 
 fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
@@ -3264,6 +3322,39 @@ mod tests {
             let e = validate_spec(&bad).unwrap_err();
             assert!(!e.msg.contains("hunter2"), "{}", e.msg);
         }
+    }
+
+    #[tokio::test]
+    async fn drained_hosts_are_remembered_and_bad_entries_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\n[[host]]\nname = \"a\"\nslots = 1\n\
+             [[host]]\nname = \"b\"\nslots = 1\n\
+             [[host]]\nname = \"c\"\nslots = 1\nenabled = false\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let file = dir.path().join("drained.json");
+        let enabled = |d: &Daemon| -> Vec<bool> { d.hosts().iter().map(|h| h.enabled).collect() };
+        // No file, or one that isn't a list of names: only the config counts.
+        assert_eq!(
+            enabled(&Daemon::new(cfg.clone()).unwrap()),
+            [true, true, false]
+        );
+        std::fs::write(&file, "{not json").unwrap();
+        assert_eq!(
+            enabled(&Daemon::new(cfg.clone()).unwrap()),
+            [true, true, false]
+        );
+        // A host that left the config is ignored.
+        std::fs::write(&file, r#"["gone", "b"]"#).unwrap();
+        let d = Daemon::new(cfg.clone()).unwrap();
+        assert_eq!(enabled(&d), [true, false, false]);
+        // A drain is saved at once, without the unknown name.
+        d.set_enabled("a", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"["a","b"]"#);
+        assert!(!dir.path().join("drained.json.tmp").exists());
+        assert_eq!(enabled(&Daemon::new(cfg).unwrap()), [false, false, false]);
     }
 
     #[test]
