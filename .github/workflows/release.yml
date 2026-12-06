@@ -3,14 +3,14 @@ name: Release
 # A `v*` tag push builds lb for every target, tests install.sh against the
 # fresh archives and publishes a GitHub Release with the archives and
 # SHA256SUMS. A manual run (Actions > Release > Run workflow) or a PR that
-# touches this file or install.sh does the same builds and tests but never
+# touches this file, install.sh or install.ps1 does the same builds and tests but never
 # publishes.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
   pull_request:
-    paths: [".github/workflows/release.yml", "install.sh"]
+    paths: [".github/workflows/release.yml", "install.sh", "install.ps1"]
 
 permissions:
   contents: read
@@ -30,7 +30,11 @@ jobs:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, run: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, run: true }
           - { target: aarch64-apple-darwin, os: macos-latest, run: true }
-          - { target: x86_64-apple-darwin, os: macos-latest, run: false }
+          # Built and run natively on an Intel runner, not cross-compiled.
+          - { target: x86_64-apple-darwin, os: macos-15-intel, run: true }
+          # Windows ships a .zip holding lb.exe; install.ps1 and install.sh (in
+          # Git Bash) install it.
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, run: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +60,7 @@ jobs:
         shell: bash
         run: |
           bin=target/${{ matrix.target }}/release/lb
+          [ "$RUNNER_OS" = Windows ] && bin=$bin.exe
           "$bin" --version
           "$bin" --help >/dev/null
           if [ "$RUNNER_OS" = Linux ]; then
@@ -68,15 +73,28 @@ jobs:
         run: |
           name=lb-${{ matrix.target }}
           mkdir -p "dist/$name"
-          cp target/${{ matrix.target }}/release/lb README.md "dist/$name/"
+          cp README.md "dist/$name/"
           for f in LICENSE*; do [ -f "$f" ] && cp "$f" "dist/$name/"; done
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/${{ matrix.target }}/release/lb.exe "dist/$name/"
+            archive=$name.zip
+            (cd dist && 7z a -tzip -bso0 "$archive" "$name")
+          else
+            cp target/${{ matrix.target }}/release/lb "dist/$name/"
+            archive=$name.tar.gz
+            tar -C dist -czf "dist/$archive" "$name"
+          fi
+          # "<hash>  <file>", the same on every OS (Windows sha256sum would write "*<file>")
+          cd dist
+          if command -v sha256sum >/dev/null; then hash=$(sha256sum "$archive"); else hash=$(shasum -a 256 "$archive"); fi
+          printf '%s  %s\n' "${hash%% *}" "$archive" > "$archive.sha256"
+          cat "$archive.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: lb-${{ matrix.target }}
           path: |
             dist/*.tar.gz
+            dist/*.zip
             dist/*.sha256
           if-no-files-found: error
 
@@ -87,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +117,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          cat *.tar.gz.sha256 > SHA256SUMS
+          cat *.sha256 > SHA256SUMS
           cat SHA256SUMS
           python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
           for _ in $(seq 50); do curl -fs http://127.0.0.1:8000/SHA256SUMS >/dev/null && break; sleep 0.2; done
@@ -129,8 +147,74 @@ jobs:
           test ! -e "$HOME/.local/bin/lb"
           mv dist/SHA256SUMS.bak dist/SHA256SUMS
 
+  # The same on Windows: install.ps1 from PowerShell 5.1 (what Windows ships)
+  # and PowerShell 7, and install.sh from Git Bash.
+  install-test-windows:
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: serve the archives
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          python -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
+          for _ in $(seq 50); do curl -fs http://127.0.0.1:8000/SHA256SUMS >/dev/null && break; sleep 0.2; done
+      - name: install.ps1 installs lb (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:LB_BASE_URL = 'http://127.0.0.1:8000'
+          $env:LB_INSTALL_DIR = "$env:RUNNER_TEMP\ps5\bin"
+          $env:LB_NO_MODIFY_PATH = '1'
+          & .\install.ps1
+          & "$env:LB_INSTALL_DIR\lb.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'lb.exe does not run' }
+          & .\install.ps1    # replaces it cleanly
+          $left = (Get-ChildItem -Force $env:LB_INSTALL_DIR).Name -join ','
+          if ($left -ne 'lb.exe') { throw "leftovers in the install dir: $left" }
+      - name: install.ps1 installs lb and puts it on PATH (PowerShell 7)
+        shell: pwsh
+        run: |
+          $env:LB_BASE_URL = 'http://127.0.0.1:8000'
+          $env:LB_INSTALL_DIR = "$env:RUNNER_TEMP\ps7\bin"
+          & ./install.ps1
+          & "$env:LB_INSTALL_DIR\lb.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'lb.exe does not run' }
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not ($userPath -split ';' -contains $env:LB_INSTALL_DIR)) { throw 'install dir not added to the user PATH' }
+      - name: install.ps1 refuses a bad checksum
+        shell: pwsh
+        run: |
+          Copy-Item dist/SHA256SUMS dist/SHA256SUMS.bak
+          (Get-Content dist/SHA256SUMS.bak) -replace '^[0-9a-f]{64}', ('0' * 64) | Set-Content dist/SHA256SUMS
+          $env:LB_BASE_URL = 'http://127.0.0.1:8000'
+          $env:LB_INSTALL_DIR = "$env:RUNNER_TEMP\bad\bin"
+          $env:LB_NO_MODIFY_PATH = '1'
+          $failed = $false
+          try { & ./install.ps1 } catch { $failed = $true; Write-Host "refused: $_" }
+          Move-Item -Force dist/SHA256SUMS.bak dist/SHA256SUMS
+          if (-not $failed) { throw 'install.ps1 accepted a bad checksum' }
+          if (Test-Path "$env:LB_INSTALL_DIR\lb.exe") { throw 'lb.exe was installed anyway' }
+      - name: install.sh installs lb (Git Bash)
+        run: |
+          export HOME=$RUNNER_TEMP/gitbash-home
+          mkdir -p "$HOME"
+          LB_BASE_URL=http://127.0.0.1:8000 sh install.sh
+          "$HOME/.local/bin/lb.exe" --version
+          LB_BASE_URL=http://127.0.0.1:8000 sh install.sh   # replaces it cleanly
+          test "$(ls -A "$HOME/.local/bin")" = lb.exe
+
   publish:
-    needs: [build, install-test]
+    needs: [build, install-test, install-test-windows]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -145,10 +229,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          cat *.tar.gz.sha256 > SHA256SUMS
+          cat *.sha256 > SHA256SUMS
           cat SHA256SUMS
           prerelease=
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $prerelease \
-            *.tar.gz *.sha256 SHA256SUMS
+            *.tar.gz *.zip *.sha256 SHA256SUMS

@@ -51,7 +51,7 @@ Each machine also reports which tools it has, so `--requires cargo` (or `python3
 - One always-on Linux machine with systemd runs the daemon. It can run jobs too.
 - Every other machine needs passwordless ssh key login from that machine, and bash: Linux as it comes, Windows with [Git for Windows](https://gitforwindows.org/) (WSL distros work too). Macs can't run jobs yet.
 - The `lb` command itself runs on Linux, macOS and Windows.
-- Prebuilt binaries cover Linux and macOS. Building from source needs Rust 1.88 or newer.
+- Prebuilt binaries cover Linux, macOS and Windows. Building from source needs Rust 1.88 or newer.
 
 Full detail and the support matrix: [reference](docs/REFERENCE.md#requirements).
 
@@ -63,7 +63,7 @@ lb init                         # pick your machines; starts the daemon and chec
 lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
 
-Prebuilt `lb` for Linux (x86_64, arm64) and macOS. Or from source: `cargo install --git https://github.com/JustinasLa/loadbearer`; [install details](docs/REFERENCE.md#install).
+Prebuilt `lb` for Linux (x86_64, arm64), macOS and Windows (PowerShell: `irm https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.ps1 | iex`). Or from source: `cargo install --git https://github.com/JustinasLa/loadbearer`; [install details](docs/REFERENCE.md#install).
 
 ## Why not …?
 
