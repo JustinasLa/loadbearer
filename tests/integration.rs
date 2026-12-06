@@ -694,7 +694,7 @@ async fn gpu_jobs_get_their_own_gpu() {
     for _ in 0..3 {
         let mut s =
             spec("echo \"$LB_HOST $CUDA_VISIBLE_DEVICES $LB_GPUS $CUDA_DEVICE_ORDER\"; sleep 1");
-        s.gpus = Some(1);
+        s.gpus = Some(1.0);
         ids.push(f.client.submit(&s).await.unwrap().id);
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -724,7 +724,7 @@ async fn gpu_jobs_get_their_own_gpu() {
     wait_done(&f.client, &j.id, 30).await;
     assert_eq!(log(&f.client, &j.id).await, "[unset]\n");
     let mut s = spec("true");
-    s.gpus = Some(3);
+    s.gpus = Some(3.0);
     assert!(f.client.submit(&s).await.is_err());
 }
 
@@ -781,7 +781,7 @@ async fn amd_gpus_are_found_tagged_and_handed_out_with_rocr() {
     let env = "echo \"${CUDA_VISIBLE_DEVICES-none} ${ROCR_VISIBLE_DEVICES-none} $LB_GPUS $LB_GPU_VENDOR\"";
     // Two AMD GPUs: one job gets both, through ROCR_VISIBLE_DEVICES only.
     let mut s = spec(env);
-    s.gpus = Some(2);
+    s.gpus = Some(2.0);
     s.requires = vec!["amd".into()];
     let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
@@ -792,22 +792,22 @@ async fn amd_gpus_are_found_tagged_and_handed_out_with_rocr() {
     assert_eq!(log(&f.client, &j.id).await, "none 0,1 0,1 amd\n");
     // An NVIDIA job gets the NVIDIA card, CUDA variables only.
     let mut s = spec(env);
-    s.gpus = Some(1);
+    s.gpus = Some(1.0);
     s.requires = vec!["nvidia".into()];
     let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
     assert_eq!(log(&f.client, &j.id).await, "0 none 0 nvidia\n");
     // Three GPUs on the box, but not three of one vendor; no two NVIDIA ones.
     let mut s = spec("true");
-    s.gpus = Some(3);
+    s.gpus = Some(3.0);
     assert!(f.client.submit(&s).await.is_err());
-    s.gpus = Some(2);
+    s.gpus = Some(2.0);
     s.requires = vec!["nvidia".into()];
     assert!(f.client.submit(&s).await.is_err());
 
     // While an NVIDIA job holds its card, AMD jobs still run, and the
     // NVIDIA GPU 0 is not mistaken for AMD GPU 0.
     let mut hold = spec("sleep 2");
-    hold.gpus = Some(1);
+    hold.gpus = Some(1.0);
     hold.requires = vec!["nvidia".into()];
     let hold = f.client.submit(&hold).await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -815,11 +815,137 @@ async fn amd_gpus_are_found_tagged_and_handed_out_with_rocr() {
     let states: Vec<&str> = h.gpus.iter().map(|g| g.state.as_str()).collect();
     assert_eq!(states, ["lb", "free", "free"], "{h:?}");
     let mut s = spec(env);
-    s.gpus = Some(1);
+    s.gpus = Some(1.0);
     s.requires = vec!["amd".into()];
     let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
     assert_eq!(log(&f.client, &j.id).await, "none 0 0 amd\n");
     wait_done(&f.client, &hold.id, 30).await;
+}
+
+/// A host whose `nvidia-smi` reports one idle 8 GB GPU with 100 MB in use.
+fn one_gpu_shell(dir: &Path) -> String {
+    smi_shell(
+        dir,
+        "onegpubin",
+        "echo '0, NVIDIA GeForce RTX 2070 SUPER, 8192, 100, 0'",
+    )
+}
+
+async fn wait_gpus(c: &Client, n: usize) {
+    let t = Instant::now();
+    while c.hosts().await.unwrap()[0].gpus.len() != n {
+        assert!(t.elapsed() < Duration::from_secs(10), "GPUs not found");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A command that waits for the file `gate` to exist.
+fn gated(gate: &Path, then: &str) -> String {
+    format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done; {then}",
+        gate.display()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_jobs_split_a_gpu_and_whole_gpu_jobs_still_get_theirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = one_gpu_shell(dir.path());
+    let p = dir.path().to_path_buf();
+    let order = p.join("order");
+    let f = start(dir, &[("pc", 8, shell)], "").await;
+    wait_gpus(&f.client, 1).await;
+
+    // Two half-GPU jobs run at once on the one GPU.
+    let env = "echo \"$CUDA_VISIBLE_DEVICES $LB_GPU_SHARE $XLA_PYTHON_CLIENT_PREALLOCATE $TF_FORCE_GPU_ALLOW_GROWTH\"";
+    let mut ids = Vec::new();
+    for gate in ["goa", "gob"] {
+        let mut s = spec(&gated(&p.join(gate), env));
+        s.gpus = Some(0.5);
+        let id = f.client.submit(&s).await.unwrap().id;
+        wait_running(&f.client, &id).await;
+        ids.push(id);
+    }
+    let h = f.client.hosts().await.unwrap().remove(0);
+    let g = &h.gpus[0];
+    assert_eq!(
+        (g.state.as_str(), g.shared_jobs, g.share_used),
+        ("shared", 2, 1.0),
+        "{g:?}"
+    );
+    assert_eq!(h.gpus_free, 0);
+
+    // One ends; a whole-GPU job waits for the other. A small shared job
+    // that would fit next to it waits too: the GPU drains for the whole one.
+    std::fs::write(p.join("goa"), "").unwrap();
+    let a = wait_done(&f.client, &ids[0], 30).await;
+    assert_eq!(a.spec.gpus, Some(0.5));
+    assert_eq!(log(&f.client, &a.id).await, "0 0.5 false true\n");
+    let mut x = spec(&format!("echo whole >> '{}'", order.display()));
+    x.gpus = Some(1.0);
+    let x = f.client.submit(&x).await.unwrap();
+    let mut c = spec(&format!("echo shared >> '{}'", order.display()));
+    c.gpus = Some(0.25);
+    let c = f.client.submit(&c).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(f.client.job(&x.id).await.unwrap().state, JobState::Queued);
+    assert_eq!(f.client.job(&c.id).await.unwrap().state, JobState::Queued);
+    std::fs::write(p.join("gob"), "").unwrap();
+    for id in [&ids[1], &x.id, &c.id] {
+        let j = wait_done(&f.client, id, 30).await;
+        assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&order).unwrap(), "whole\nshared\n");
+
+    // Shares must be below 1, or whole numbers.
+    let mut bad = spec("true");
+    bad.gpus = Some(1.5);
+    assert!(f.client.submit(&bad).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpu_mem_only_jobs_pack_by_free_gpu_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell = one_gpu_shell(dir.path());
+    let p = dir.path().to_path_buf();
+    let f = start(dir, &[("pc", 8, shell)], "").await;
+    wait_gpus(&f.client, 1).await;
+    // 8192 MB with 100 in use: two 3G jobs fit, a third waits.
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let mut s = spec(&gated(&p.join(format!("go{i}")), "echo $LB_GPU_MEM_MB"));
+        s.gpu_mem_mb = Some(3072);
+        ids.push(f.client.submit(&s).await.unwrap().id);
+    }
+    wait_running(&f.client, &ids[0]).await;
+    wait_running(&f.client, &ids[1]).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(f.client.job(&ids[2]).await.unwrap().state, JobState::Queued);
+    let g = f.client.hosts().await.unwrap().remove(0).gpus.remove(0);
+    assert_eq!((g.shared_jobs, g.share_used), (2, 0.0), "{g:?}");
+    assert_eq!(g.mem_room_mb, Some(8192 - 100 - 2 * 3072));
+    // One ends: the third gets its memory.
+    std::fs::write(p.join("go0"), "").unwrap();
+    wait_running(&f.client, &ids[2]).await;
+    for i in 1..3 {
+        std::fs::write(p.join(format!("go{i}")), "").unwrap();
+    }
+    for id in &ids {
+        assert_eq!(
+            wait_done(&f.client, id, 30).await.state,
+            JobState::Succeeded
+        );
+        assert_eq!(log(&f.client, id).await, "3072\n");
+    }
+    // More than the GPU has: refused at once.
+    let mut s = spec("true");
+    s.gpu_mem_mb = Some(16 * 1024);
+    match f.client.submit(&s).await {
+        Err(ClientError::Api { msg, .. }) => {
+            assert!(msg.contains("has a GPU with 16G of memory"), "{msg}")
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1584,7 +1710,7 @@ async fn memory_is_reserved_and_checked() {
         "{err}"
     );
     let mut s = spec("true");
-    s.gpus = Some(1);
+    s.gpus = Some(1.0);
     s.gpu_mem_mb = Some(16 * 1024);
     let err = f.client.submit(&s).await.unwrap_err();
     assert!(
@@ -1592,13 +1718,15 @@ async fn memory_is_reserved_and_checked() {
             if code == "no_eligible_host" && msg.contains("the biggest GPU is 8G on box")),
         "{err}"
     );
+    // Without --gpus it asks to share a GPU with 16G free: refused too.
     s.gpus = None;
     let err = f.client.submit(&s).await.unwrap_err();
     assert!(
-        matches!(&err, ClientError::Api { status: 400, .. }),
+        matches!(&err, ClientError::Api { code, msg, .. }
+            if code == "no_eligible_host" && msg.contains("has a GPU with 16G")),
         "{err}"
     );
-    s.gpus = Some(1);
+    s.gpus = Some(1.0);
     s.gpu_mem_mb = Some(8 * 1024);
     let j = f.client.submit(&s).await.unwrap();
     assert_eq!(
