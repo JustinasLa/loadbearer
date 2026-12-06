@@ -68,9 +68,46 @@ fn token_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Whether a request's Host names the daemon without DNS: `localhost` or an
+/// IP address, with or without a port. A missing Host passes (browsers
+/// always send one).
+///
+/// Without a token, this is what keeps web pages out: a page can't send the
+/// token, but through DNS rebinding it can make its own domain point at
+/// 127.0.0.1 and then post jobs as a same-origin request. The Host of such a
+/// request is still that domain.
+fn local_host_header(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return true;
+    };
+    let name = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, port)) if port.is_empty() || port.starts_with(':') => ip,
+            _ => return false,
+        },
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
+}
+
 async fn auth(State(d): D, req: Request, next: Next) -> Response {
     let Some(token) = d.cfg.token.as_deref().filter(|t| !t.is_empty()) else {
-        return next.run(req).await;
+        let host = match req.headers().get(header::HOST) {
+            Some(v) => Some(v.to_str().unwrap_or("?")),
+            None => req.uri().authority().map(|a| a.as_str()),
+        };
+        if local_host_header(host) {
+            return next.run(req).await;
+        }
+        return ApiErr {
+            status: 403,
+            code: "bad_host",
+            msg: format!(
+                "this daemon has no token, so it only answers requests addressed to 127.0.0.1, [::1] or localhost, not {:?} (this keeps web pages out). Use --url http://127.0.0.1:PORT, or set `token` in the config",
+                host.unwrap_or("")
+            ),
+        }
+        .into_response();
     };
     if req.uri().path() == "/health" {
         return next.run(req).await;
@@ -436,7 +473,35 @@ pub async fn serve(cfg: Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::token_eq;
+    use super::{local_host_header, token_eq};
+
+    #[test]
+    fn host_header_must_be_local_without_dns() {
+        for ok in [
+            None,
+            Some("127.0.0.1:7878"),
+            Some("127.0.0.1"),
+            Some("localhost:7878"),
+            Some("LocalHost"),
+            Some("[::1]:7878"),
+            Some("[::1]"),
+            Some("100.64.1.2:7878"),
+        ] {
+            assert!(local_host_header(ok), "{ok:?}");
+        }
+        for bad in [
+            Some("evil.example:7878"),
+            Some("evil.example"),
+            Some("localhost.evil.example:7878"),
+            Some("127.0.0.1.nip.io:7878"),
+            Some("[::1]x"),
+            Some("[::1"),
+            Some(""),
+            Some("?"),
+        ] {
+            assert!(!local_host_header(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn token_compare() {

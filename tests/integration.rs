@@ -256,6 +256,35 @@ async fn token_is_enforced() {
     assert!(wrong.hosts().await.is_err());
 }
 
+/// Without a token, a request whose Host is a domain name (a web page that
+/// used DNS rebinding to reach 127.0.0.1) is refused; by IP it works.
+#[tokio::test(flavor = "multi_thread")]
+async fn tokenless_daemon_refuses_foreign_host_names() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
+    assert!(f.client.jobs().await.is_ok());
+    let http = reqwest::Client::new();
+    let url = format!("{}/jobs", f.client.base());
+    let rebound = http
+        .post(&url)
+        .header("host", "evil.example:7878")
+        .json(&spec("touch pwned"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebound.status(), 403);
+    assert!(
+        f.client.jobs().await.unwrap().is_empty(),
+        "no job was queued"
+    );
+    let local = http
+        .get(&url)
+        .header("host", "localhost:7878")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local.status(), 200);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn drain_stops_new_work() {
     let f = start(
