@@ -17,8 +17,9 @@ pub const COLAB_TAG: &str = "colab";
 pub const COLAB_HOST_KEY_ALIAS: &str = "lb-colab";
 /// Commands the probe looks for when the config has no `tools` key.
 pub const DEFAULT_TOOLS: &[&str] = &["cargo", "go", "python3", "node", "docker", "blender"];
-/// Tags lb sets itself, so a tool can't be called this.
-const RESERVED_TAGS: &[&str] = &["linux", "windows", GPU_TAG, COLAB_TAG];
+/// Tags lb sets itself, so a tool can't be called this. `nvidia` and `amd`
+/// mark hosts with that vendor's GPUs (see `GpuVendor::TAGGED`).
+const RESERVED_TAGS: &[&str] = &["linux", "windows", GPU_TAG, COLAB_TAG, "nvidia", "amd"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,8 +54,8 @@ pub struct HostConfig {
     pub slots: Option<u32>,
     #[serde(default)]
     pub reserve_cores: u32,
-    /// GPUs jobs may use. Defaults to the NVIDIA GPUs the probe finds; 0
-    /// keeps jobs off this host's GPUs.
+    /// GPUs jobs may use. Defaults to the GPUs the probe finds (NVIDIA,
+    /// then AMD); N keeps the first N; 0 keeps jobs off this host's GPUs.
     #[serde(default)]
     pub gpus: Option<u32>,
     #[serde(default)]
@@ -419,7 +420,7 @@ impl Config {
             }
             if self.reserved_tag(t) {
                 bail!(
-                    "tool {t:?} clashes with a tag lb sets itself (an OS, gpu, colab or a host name); remove it from `tools`"
+                    "tool {t:?} clashes with a tag lb sets itself (an OS, gpu, nvidia, amd, colab or a host name); remove it from `tools`"
                 );
             }
         }
@@ -604,6 +605,7 @@ mod tests {
             "tools = ['docker']\n[[host]]\nname='docker'\n",
             "tools = ['linux']\n",
             "tools = ['gpu']\n",
+            "tools = ['amd']\n",
             "tools = ['colab']\n",
             "tools = ['a;b']\n",
             "tools = ['']\n",

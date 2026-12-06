@@ -7,7 +7,9 @@
 //!
 //! GPUs are whole units: a job that asks for N GPUs only goes to a host with
 //! N GPUs that are neither held by our jobs nor busy with other work, and
-//! with `gpu_mem_mb` only GPUs with at least that much memory count.
+//! with `gpu_mem_mb` only GPUs with at least that much memory count. A job's
+//! GPUs all come from one vendor, and a vendor tag in `requires` (`nvidia`,
+//! `amd`) limits it to that vendor's GPUs (see [`take_gpus`]).
 //!
 //! Memory: a job with `mem_mb` only goes to a host whose `mem_free_mb` (the
 //! daemon's estimate, see [`HostView::mem_free_mb`]) is at least that. Jobs
@@ -24,6 +26,8 @@
 //!
 //! A fallback host (by default the daemon's own machine) only gets a job
 //! when no other eligible host has room for it.
+
+use crate::api::GpuVendor;
 
 #[derive(Debug, Clone)]
 pub struct HostView<'a> {
@@ -57,6 +61,7 @@ pub struct HostView<'a> {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GpuView {
+    pub vendor: GpuVendor,
     /// Total memory; 0 if unknown (then any `gpu_mem_mb` could fit).
     pub mem_mb: u64,
     /// Neither held by our jobs nor busy with other work.
@@ -72,6 +77,74 @@ impl GpuView {
     fn has_mem(&self, mb: u64) -> bool {
         Self::fits(self.mem_mb, mb)
     }
+
+    /// Could this GPU serve the job, ignoring whether it is free? A GPU of
+    /// unknown vendor (from `gpus = N`) matches any vendor tag.
+    fn suits(&self, d: &Demand) -> bool {
+        self.has_mem(d.gpu_mem_mb)
+            && d.gpu_vendor()
+                .is_none_or(|v| self.vendor == v || self.vendor == GpuVendor::Unknown)
+    }
+}
+
+/// The most GPUs of one vendor that suit the job (free ones only if
+/// `free_only`): a job's GPUs never mix vendors.
+fn gpus_suiting(gpus: &[GpuView], d: &Demand, free_only: bool) -> u32 {
+    let count = |v: GpuVendor| {
+        gpus.iter()
+            .filter(|g| g.vendor == v && g.suits(d) && (g.free || !free_only))
+            .count() as u32
+    };
+    let mut vendors: Vec<GpuVendor> = gpus.iter().map(|g| g.vendor).collect();
+    vendors.sort();
+    vendors.dedup();
+    vendors.into_iter().map(count).max().unwrap_or(0)
+}
+
+/// Pick the GPUs for a job that [`pick`] placed on this host: `d.gpus` free
+/// ones that suit it, all of one vendor (the first vendor in `gpus` order
+/// that has enough), in index order. Marks them taken and returns their
+/// positions, or None if they don't fit (then nothing changes).
+pub fn take_gpus(gpus: &mut [GpuView], d: &Demand) -> Option<Vec<usize>> {
+    if d.gpus == 0 {
+        return Some(Vec::new());
+    }
+    let mut vendors: Vec<GpuVendor> = Vec::new();
+    for g in gpus.iter() {
+        if !vendors.contains(&g.vendor) {
+            vendors.push(g.vendor);
+        }
+    }
+    for v in vendors {
+        let picked: Vec<usize> = gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.vendor == v && g.free && g.suits(d))
+            .map(|(i, _)| i)
+            .take(d.gpus as usize)
+            .collect();
+        if picked.len() == d.gpus as usize {
+            for &i in &picked {
+                gpus[i].free = false;
+            }
+            return Some(picked);
+        }
+    }
+    None
+}
+
+/// How many jobs like `d` the free GPUs in `gpus` could take at once.
+/// `u32::MAX` for a job without GPUs.
+pub fn gpu_jobs_fit(gpus: &[GpuView], d: &Demand) -> u32 {
+    if d.gpus == 0 {
+        return u32::MAX;
+    }
+    let mut left = gpus.to_vec();
+    let mut n = 0;
+    while take_gpus(&mut left, d).is_some() {
+        n += 1;
+    }
+    n
 }
 
 #[derive(Debug, Clone, Default)]
@@ -85,6 +158,13 @@ pub struct Demand<'a> {
     pub requires: &'a [String],
     /// Hosts this job already failed on; avoided while another host could run it.
     pub avoid: &'a [String],
+}
+
+impl Demand<'_> {
+    /// The GPU vendor a tag in `requires` asks for (`nvidia`, `amd`).
+    pub fn gpu_vendor(&self) -> Option<GpuVendor> {
+        self.requires.iter().find_map(|t| GpuVendor::from_tag(t))
+    }
 }
 
 impl HostView<'_> {
@@ -102,17 +182,9 @@ impl HostView<'_> {
             .saturating_sub(self.external)
     }
 
-    /// GPUs with at least `mem_mb` of memory.
-    pub fn gpus_with(&self, mem_mb: u64) -> u32 {
-        self.gpus.iter().filter(|g| g.has_mem(mem_mb)).count() as u32
-    }
-
-    /// Free GPUs with at least `mem_mb` of memory.
-    pub fn gpus_free(&self, mem_mb: u64) -> u32 {
-        self.gpus
-            .iter()
-            .filter(|g| g.free && g.has_mem(mem_mb))
-            .count() as u32
+    /// Free GPUs, of any vendor or size.
+    pub fn gpus_free(&self) -> u32 {
+        self.gpus.iter().filter(|g| g.free).count() as u32
     }
 
     /// Leave room for jobs that are waiting for this host: `cpus` more in
@@ -142,7 +214,7 @@ impl HostView<'_> {
     }
 
     fn gpus_could_fit(&self, d: &Demand) -> bool {
-        !self.probed || self.gpus_with(d.gpu_mem_mb) >= d.gpus
+        !self.probed || gpus_suiting(&self.gpus, d, false) >= d.gpus
     }
 
     /// Could this host ever run the job (ignoring current load and state)?
@@ -159,7 +231,7 @@ impl HostView<'_> {
             && self.matches(d)
             && self.free() >= d.cpus.max(1)
             && self.mem_free_mb >= d.mem_mb
-            && self.gpus_free(d.gpu_mem_mb) >= d.gpus
+            && gpus_suiting(&self.gpus, d, true) >= d.gpus
     }
 
     fn score(&self, cpus: u32) -> f64 {
@@ -256,10 +328,23 @@ pub fn unplaceable_reason(hosts: &[HostView], d: &Demand) -> String {
     }
     let before = left.clone();
     left.retain(|h| h.gpus_could_fit(d));
+    let kind = match d.gpu_vendor() {
+        Some(v) => format!("{} GPU", v.as_str()),
+        None => "GPU".to_string(),
+    };
     if left.is_empty() {
-        if d.gpu_mem_mb > 0 {
+        let any_size = Demand {
+            gpu_mem_mb: 0,
+            ..d.clone()
+        };
+        if d.gpu_mem_mb > 0 && before.iter().any(|h| h.gpus_could_fit(&any_size)) {
             let (mb, host) = best(&before, &|h| {
-                h.gpus.iter().map(|g| g.mem_mb).max().unwrap_or(0)
+                h.gpus
+                    .iter()
+                    .filter(|g| g.suits(&any_size))
+                    .map(|g| g.mem_mb)
+                    .max()
+                    .unwrap_or(0)
             });
             let biggest = if mb == 0 {
                 "none has a GPU".to_string()
@@ -267,13 +352,16 @@ pub fn unplaceable_reason(hosts: &[HostView], d: &Demand) -> String {
                 format!("the biggest GPU is {} on {host}", fmt_mb(mb))
             };
             return format!(
-                "{what} has {} GPU(s) with {} of memory each ({biggest})",
+                "{what} has {} {kind}(s) with {} of memory each ({biggest})",
                 d.gpus,
                 fmt_mb(d.gpu_mem_mb)
             );
         }
-        let (n, host) = best(&before, &|h| h.gpus.len() as u64);
-        return format!("{what} has {} GPU(s) (the most is {n} on {host})", d.gpus);
+        let (n, host) = best(&before, &|h| gpus_suiting(&h.gpus, &any_size, false) as u64);
+        return format!(
+            "{what} has {} {kind}(s) (the most is {n} on {host})",
+            d.gpus
+        );
     }
     "a host could run it".to_string()
 }
@@ -361,6 +449,7 @@ mod tests {
     fn gpus(n: usize, mb: u64) -> Vec<GpuView> {
         vec![
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: mb,
                 free: true
             };
@@ -396,10 +485,7 @@ mod tests {
             let i = pick(&views(hs), d).expect("a host has room");
             hs[i].used += d.cpus.max(1);
             hs[i].mem_free -= d.mem_mb;
-            let fits = |g: &&mut GpuView| g.free && GpuView::fits(g.mem_mb, d.gpu_mem_mb);
-            for g in hs[i].gpus.iter_mut().filter(fits).take(d.gpus as usize) {
-                g.free = false;
-            }
+            take_gpus(&mut hs[i].gpus, d).expect("GPUs fit");
             counts[i] += 1;
         }
         counts
@@ -528,6 +614,85 @@ mod tests {
             ..Default::default()
         };
         assert!(!placeable(&views(&hs), &two), "no host has 2 GPUs");
+    }
+
+    fn gpu(vendor: GpuVendor, mem_mb: u64) -> GpuView {
+        GpuView {
+            vendor,
+            mem_mb,
+            free: true,
+        }
+    }
+
+    #[test]
+    fn vendor_tags_pick_that_vendors_gpus_and_jobs_never_mix_them() {
+        use GpuVendor::{Amd, Nvidia};
+        // A mixed box: one NVIDIA and two AMD GPUs; tags as the daemon sets them.
+        let mut hs = vec![h("mixed", 16), h("green", 16)];
+        hs[0].tags = vec!["linux".into(), "gpu".into(), "nvidia".into(), "amd".into()];
+        hs[0].gpus = vec![gpu(Nvidia, 8 * G), gpu(Amd, 16 * G), gpu(Amd, 16 * G)];
+        hs[1].tags = vec!["linux".into(), "gpu".into(), "nvidia".into()];
+        hs[1].gpus = vec![gpu(Nvidia, 24 * G)];
+        let amd = vec!["amd".to_string()];
+        let d = |n, requires| Demand {
+            cpus: 1,
+            gpus: n,
+            requires,
+            ..Default::default()
+        };
+        // Two AMD GPUs for one job: only the mixed box, and its AMD pair.
+        let mut v = views(&hs);
+        assert_eq!(pick(&v, &d(2, &amd)), Some(0));
+        assert_eq!(take_gpus(&mut v[0].gpus, &d(2, &amd)), Some(vec![1, 2]));
+        assert!(pick(&v, &d(1, &amd)).is_none(), "both AMD GPUs taken");
+        // Three GPUs exist there, but not three of one vendor.
+        assert!(!placeable(&views(&hs), &d(3, &[])));
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &d(3, &[])),
+            "no host has 3 GPU(s) (the most is 2 on mixed)"
+        );
+        // Without a vendor tag the first vendor with enough free GPUs serves it.
+        let mut g = hs[0].gpus.clone();
+        assert_eq!(take_gpus(&mut g, &d(1, &[])), Some(vec![0]));
+        assert_eq!(take_gpus(&mut g, &d(2, &[])), Some(vec![1, 2]));
+        assert_eq!(take_gpus(&mut g, &d(1, &[])), None);
+        // How many jobs fit, as `shard --auto` counts them.
+        assert_eq!(gpu_jobs_fit(&hs[0].gpus, &d(1, &[])), 3);
+        assert_eq!(gpu_jobs_fit(&hs[0].gpus, &d(2, &[])), 1);
+        assert_eq!(gpu_jobs_fit(&hs[0].gpus, &d(1, &amd)), 2);
+        assert_eq!(gpu_jobs_fit(&hs[0].gpus, &d(0, &amd)), u32::MAX);
+        // A vendor no host has.
+        hs[0].tags.retain(|t| t != "amd");
+        hs[0].gpus.truncate(1);
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &d(1, &amd)),
+            "no configured host has tags [\"amd\"]"
+        );
+        // A host tagged amd by hand whose GPUs no probe identified: they count.
+        hs[1].tags.push("amd".into());
+        hs[1].gpus = vec![gpu(GpuVendor::Unknown, 0)];
+        assert_eq!(pick(&views(&hs), &d(1, &amd)), Some(1));
+    }
+
+    #[test]
+    fn vendor_and_gpu_mem_together_name_the_biggest_of_that_vendor() {
+        use GpuVendor::{Amd, Nvidia};
+        let mut hs = vec![h("box", 8)];
+        hs[0].tags = vec!["linux".into(), "nvidia".into(), "amd".into()];
+        hs[0].gpus = vec![gpu(Nvidia, 24 * G), gpu(Amd, 16 * G)];
+        let amd = vec!["amd".to_string()];
+        let d = Demand {
+            cpus: 1,
+            gpus: 1,
+            gpu_mem_mb: 20 * G,
+            requires: &amd,
+            ..Default::default()
+        };
+        assert!(!placeable(&views(&hs), &d), "the 24G GPU is NVIDIA");
+        assert_eq!(
+            unplaceable_reason(&views(&hs), &d),
+            "no host with tags [\"amd\"] has 1 amd GPU(s) with 20G of memory each (the biggest GPU is 16G on box)"
+        );
     }
 
     #[test]
@@ -669,10 +834,12 @@ mod tests {
         let mut hs = vec![h("mixed", 8)];
         hs[0].gpus = vec![
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: 6 * G,
                 free: true,
             },
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: 16 * G,
                 free: true,
             },
@@ -738,14 +905,17 @@ mod tests {
         hs[0].mem_free = 8 * G;
         hs[0].gpus = vec![
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: 6 * G,
                 free: true,
             },
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: 16 * G,
                 free: true,
             },
             GpuView {
+                vendor: GpuVendor::Nvidia,
                 mem_mb: 8 * G,
                 free: true,
             },
@@ -766,7 +936,7 @@ mod tests {
         );
         assert_eq!(pick(&v, &mem(2 * G)), Some(0));
         v[0].hold_back(0, 5, 99 * G);
-        assert_eq!((v[0].gpus_free(0), v[0].mem_free_mb), (0, 0));
+        assert_eq!((v[0].gpus_free(), v[0].mem_free_mb), (0, 0));
     }
 
     #[test]
