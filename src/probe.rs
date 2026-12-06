@@ -68,7 +68,9 @@ const LINUX_PROBE: &str = r#"main() {
 echo "cores $(nproc)"
 echo "uname $(uname -sr)"
 read -r l1 _ < /proc/loadavg && echo "load1 $l1"
-while read -r k v _; do case $k in MemAvailable:) echo "memfree_kb $v";; MemTotal:) echo "memtotal_kb $v";; esac; done < /proc/meminfo
+ma=; mf=0
+while read -r k v _; do case $k in MemAvailable:) ma=$v;; MemFree:|Buffers:|Cached:) mf=$((mf+v));; MemTotal:) echo "memtotal_kb $v";; esac; done < /proc/meminfo
+echo "memfree_kb ${ma:-$mf}"
 read -r _ a b c d e f g h _ < /proc/stat
 t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e))
 sleep 0.2
