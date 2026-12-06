@@ -318,6 +318,42 @@ async fn drain_stops_new_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_drain_survives_a_daemon_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("a", 1, bash()), ("b", 1, bash())], "");
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 2).await;
+    c1.set_host("a", false).await.unwrap();
+    first.shutdown(Duration::from_secs(15)).await;
+
+    // The next daemon on the same state dir starts with `a` still drained.
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c, 2).await;
+    let a = |hs: Vec<loadbearer::api::HostInfo>| hs.into_iter().find(|h| h.name == "a").unwrap();
+    assert!(!a(c.hosts().await.unwrap()).enabled);
+    for _ in 0..3 {
+        let j = c.submit(&spec("true")).await.unwrap();
+        let done = wait_done(&c, &j.id, 20).await;
+        assert_eq!(done.host.as_deref(), Some("b"));
+    }
+
+    // `lb enable` undoes it: with `b` drained, `a` gets the job.
+    assert!(c.set_host("a", true).await.unwrap().enabled);
+    c.set_host("b", false).await.unwrap();
+    let j = c.submit(&spec("true")).await.unwrap();
+    let done = wait_done(&c, &j.id, 20).await;
+    assert_eq!(done.host.as_deref(), Some("a"));
+    let saved = std::fs::read_to_string(dir.path().join("state/drained.json")).unwrap();
+    assert_eq!(saved, r#"["b"]"#);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn workers_are_reused_and_replaced_when_they_die() {
     let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
     // `$$` in a job is its worker's shell; the cwd is `work/<worker>.<n>`.
