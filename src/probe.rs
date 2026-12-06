@@ -71,7 +71,7 @@ read -r l1 _ < /proc/loadavg && echo "load1 $l1"
 while read -r k v _; do case $k in MemAvailable:) echo "memfree_kb $v";; MemTotal:) echo "memtotal_kb $v";; esac; done < /proc/meminfo
 read -r _ a b c d e f g h _ < /proc/stat
 t1=$((a+b+c+d+e+f+g+h)); i1=$((d+e))
-sleep 1
+sleep 0.2
 read -r _ a b c d e f g h _ < /proc/stat
 t2=$((a+b+c+d+e+f+g+h)); i2=$((d+e))
 echo "cpustat $((t2-t1)) $((i2-i1))"

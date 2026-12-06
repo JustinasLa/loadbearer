@@ -1272,6 +1272,7 @@ async fn submit_and_wait(
                 continue;
             }
         };
+        let mut to_fetch: Vec<(usize, PathBuf)> = Vec::new();
         for u in news.updates {
             let Some(&i) = index.get(&u.id) else {
                 continue;
@@ -1298,12 +1299,45 @@ async fn submit_and_wait(
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
                 }
                 if let Some(dir) = &out_dir {
-                    match fetch_out(ctx, c, &jobs[i], &dir(i, &jobs[i])).await {
-                        Ok(f) => out_files[i] = f,
-                        Err(f) => {
-                            eprintln!("lb: {}", f.msg);
-                            out_failed = true;
-                        }
+                    to_fetch.push((i, dir(i, &jobs[i])));
+                }
+            }
+        }
+        if to_fetch.len() == 1 {
+            let (i, dir) = to_fetch.pop().unwrap();
+            match fetch_out(ctx, c, &jobs[i], &dir).await {
+                Ok(f) => out_files[i] = f,
+                Err(f) => {
+                    eprintln!("lb: {}", f.msg);
+                    out_failed = true;
+                }
+            }
+        } else if to_fetch.len() > 1 {
+            let mut set = tokio::task::JoinSet::new();
+            let json = ctx.json;
+            for (i, dir) in to_fetch {
+                let c = c.clone();
+                let job = jobs[i].clone();
+                set.spawn(async move {
+                    let tmp_ctx = Ctx {
+                        json,
+                        config_path: PathBuf::new(),
+                        url: None,
+                        token: None,
+                    };
+                    (i, fetch_out(&tmp_ctx, &c, &job, &dir).await)
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok((i, Ok(f))) => out_files[i] = f,
+                    Ok((_, Err(f))) => {
+                        eprintln!("lb: {}", f.msg);
+                        out_failed = true;
+                    }
+                    Err(e) => {
+                        eprintln!("lb: fetching --out failed: {e}");
+                        out_failed = true;
                     }
                 }
             }

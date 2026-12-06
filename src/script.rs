@@ -147,25 +147,38 @@ pub fn repo_key(url: &str) -> String {
 /// below-normal priority class.
 pub const NICE: u32 = 10;
 
+/// Sets low priority once at worker startup so every job inherits it without
+/// per-job forks. On Linux, `renice`/`ionice` lower the worker shell in place.
+/// On Windows, if the transport already lowered the worker's priority class
+/// (PowerShell pump sets BelowNormal -> Git Bash `nice` >= 6), jobs skip
+/// spawning `nice` + `bash`; otherwise they fall back to `exec nice`.
+fn startup_prio(os: Os, low_cpu_priority: bool) -> String {
+    if !low_cpu_priority {
+        return String::new();
+    }
+    match os {
+        Os::Linux => format!(
+            "renice -n {NICE} -p \"$$\" >/dev/null 2>&1\n\
+             ionice -c 2 -n 7 -p \"$$\" >/dev/null 2>&1\n"
+        ),
+        Os::Windows => {
+            "lb_need_nice=0\n\
+             [ \"$(nice 2>/dev/null || echo 0)\" -lt 6 ] && command -v nice >/dev/null 2>&1 && lb_need_nice=1\n"
+                .to_string()
+        }
+    }
+}
+
 /// Runs `$lb_cmd` inside the job's subshell (the process in the pidfile).
-///
-/// Linux lowers the subshell's own priority in place, so its pid, process
-/// group and `eval` stay as they are. Git Bash has no `renice`, so on Windows
-/// the subshell execs `nice bash -c`: the Cygwin pid stays the same and
-/// `/proc/<pid>/winpid` follows the exec, so cancel still finds the tree.
-/// Children inherit the priority either way (on Windows native ones too).
 fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
     let eval = "eval \"$lb_cmd\"";
     if !low_cpu_priority {
         return eval.to_string();
     }
     match os {
-        Os::Linux => format!(
-            "renice -n {NICE} -p \"$BASHPID\" >/dev/null 2>&1\n    \
-             ionice -c 2 -n 7 -p \"$BASHPID\" >/dev/null 2>&1\n    {eval}"
-        ),
+        Os::Linux => eval.to_string(),
         Os::Windows => format!(
-            "command -v nice >/dev/null 2>&1 && exec nice -n {NICE} \"$BASH\" -c \"$lb_cmd\"\n    {eval}"
+            "[ \"$lb_need_nice\" = 1 ] && exec nice -n {NICE} \"$BASH\" -c \"$lb_cmd\"\n    {eval}"
         ),
     }
 }
@@ -223,6 +236,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
             "lb_alt=$(cygpath -m \"$lb_store/objects\" 2>/dev/null || echo \"$lb_store/objects\")\n"
         }
     };
+    s += &startup_prio(p.os, p.low_cpu_priority);
     s += kill_fn(p.os);
     s += "\n";
     s += LOCK_FN;
@@ -467,9 +481,15 @@ lb_collect() (
     exit 0
   fi
   lb_err="$lb_run/$lb_id.tarerr"
-  printf '\036LB-OUT-BEGIN\n'
-  tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | base64 -w @OUT_LINE@ | sed $'s/^/\036LB-D /'
-  printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+  if command -v gzip >/dev/null 2>&1; then
+    printf '\036LB-OUT-BEGIN gz\n'
+    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | gzip -1 | base64 -w @OUT_LINE@ | awk '{print "\036LB-D " $0}'
+    printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+  else
+    printf '\036LB-OUT-BEGIN\n'
+    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | base64 -w @OUT_LINE@ | awk '{print "\036LB-D " $0}'
+    printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+  fi
   cat "$lb_err" 2>/dev/null; rm -f "$lb_err"
 )
 lb_job() {
@@ -678,6 +698,8 @@ pub enum Marker {
     NeedDelta(String, String),
     /// `--out` files follow as `Data` lines (a tar archive).
     OutBegin,
+    /// `--out` files follow as `Data` lines (a gzip-compressed tar archive).
+    OutBeginGz,
     /// One line of base64 data.
     Data(String),
     /// The end of the `--out` files, with tar's exit code.
@@ -702,6 +724,8 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
         Some(Marker::Data(d.to_string()))
     } else if rest == "LB-OUT-BEGIN" {
         Some(Marker::OutBegin)
+    } else if rest == "LB-OUT-BEGIN gz" {
+        Some(Marker::OutBeginGz)
     } else if let Some(code) = rest.strip_prefix("LB-OUT-END ") {
         code.trim().parse().ok().map(Marker::OutEnd)
     } else if let Some(id) = rest.strip_prefix("LB-NEED ") {
@@ -1261,18 +1285,32 @@ mod tests {
         assert_eq!(entries(&dir.path().join("cache/here")), 0);
     }
 
-    /// The `--out` archive a worker printed, decoded.
+    /// The `--out` archive a worker printed, decoded (decompressed if gzipped).
     fn out_tar(out: &str) -> Option<(Vec<u8>, i32)> {
         use base64::Engine;
-        let mut tar = None;
+        use std::io::Read;
+        let mut raw: Option<(Vec<u8>, bool)> = None;
         for m in markers(out) {
             match m {
-                Marker::OutBegin => tar = Some(Vec::new()),
-                Marker::Data(d) => tar
+                Marker::OutBegin => raw = Some((Vec::new(), false)),
+                Marker::OutBeginGz => raw = Some((Vec::new(), true)),
+                Marker::Data(d) => raw
                     .as_mut()
                     .unwrap()
+                    .0
                     .extend(base64::engine::general_purpose::STANDARD.decode(d).unwrap()),
-                Marker::OutEnd(rc) => return Some((tar.unwrap(), rc)),
+                Marker::OutEnd(rc) => {
+                    let (bytes, gz) = raw.unwrap();
+                    let tar = if gz {
+                        let mut dec = flate2::read::GzDecoder::new(&bytes[..]);
+                        let mut out = Vec::new();
+                        dec.read_to_end(&mut out).unwrap();
+                        out
+                    } else {
+                        bytes
+                    };
+                    return Some((tar, rc));
+                }
                 _ => {}
             }
         }
@@ -1323,7 +1361,7 @@ mod tests {
         assert_eq!(
             markers(&out)
                 .iter()
-                .filter(|m| **m == Marker::OutBegin)
+                .filter(|m| matches!(m, Marker::OutBegin | Marker::OutBeginGz))
                 .count(),
             1
         );

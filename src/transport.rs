@@ -62,14 +62,26 @@ pub enum Launch {
 /// PowerShell that starts `shell` and forwards its own stdin to it, or None
 /// if `shell` can't be split into a program and arguments safely.
 pub fn pump_command(shell: &str) -> Option<String> {
+    pump_command_prio(shell, false)
+}
+
+/// Like [`pump_command`], optionally lowering the worker shell's Windows
+/// priority class once at startup so individual jobs inherit it without
+/// spawning `nice` + `bash` per job.
+pub fn pump_command_prio(shell: &str, low_cpu_priority: bool) -> Option<String> {
     let (exe, args) = shell.trim().split_once(' ').unwrap_or((shell.trim(), ""));
     if exe.is_empty() || shell.contains(['"', '\'', '`', '$']) {
         return None;
     }
+    let prio = if low_cpu_priority {
+        "try{$p.PriorityClass='BelowNormal'}catch{};"
+    } else {
+        ""
+    };
     Some(format!(
         "$s=New-Object Diagnostics.ProcessStartInfo '{exe}','{args}';\
          $s.UseShellExecute=$false;$s.RedirectStandardInput=$true;\
-         $p=[Diagnostics.Process]::Start($s);$w=$p.StandardInput;\
+         $p=[Diagnostics.Process]::Start($s);{prio}$w=$p.StandardInput;\
          foreach($l in $input){{$w.Write($l+[char]10);$w.Flush()}};\
          $w.Close();$p.WaitForExit();exit $p.ExitCode",
         args = args.trim()
@@ -147,7 +159,8 @@ pub fn command(host: &HostConfig, mux_dir: &Path, mux: Mux, launch: Launch) -> C
         Some(to) => {
             let shell = match launch {
                 Launch::Plain => host.shell(),
-                Launch::Pump => pump_command(&host.shell()).unwrap_or_else(|| host.shell()),
+                Launch::Pump => pump_command_prio(&host.shell(), host.low_cpu_priority)
+                    .unwrap_or_else(|| host.shell()),
             };
             let mut c = Command::new("ssh");
             c.args(ssh_args(&to, &shell, mux_dir, mux));

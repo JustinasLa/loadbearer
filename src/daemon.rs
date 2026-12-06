@@ -169,7 +169,11 @@ struct HostRt {
     mux: Vec<u32>,
     /// One lock per ssh pool so only one connection sets up its master.
     mux_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
+    /// When each job ssh pool's control master was last confirmed alive.
+    mux_warmed: Vec<Option<Instant>>,
     ctl_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When the control ssh master was last confirmed alive.
+    ctl_warmed: Option<Instant>,
     /// Caps concurrent probe/cancel sessions (sshd MaxSessions is 10).
     ctl_sem: Arc<tokio::sync::Semaphore>,
     probing: bool,
@@ -205,7 +209,9 @@ impl HostRt {
             probe_began: None,
             mux: Vec::new(),
             mux_locks: Vec::new(),
+            mux_warmed: Vec::new(),
             ctl_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ctl_warmed: None,
             ctl_sem: Arc::new(tokio::sync::Semaphore::new(CTL_SESSIONS)),
             probing: false,
             mode: None,
@@ -349,8 +355,14 @@ impl HostRt {
         } else {
             self.mux.push(1);
             self.mux_locks.push(Arc::new(tokio::sync::Mutex::new(())));
+            self.mux_warmed.push(None);
             self.mux.len() - 1
         }
+    }
+
+    fn clear_warmed(&mut self) {
+        self.ctl_warmed = None;
+        self.mux_warmed.fill(None);
     }
 
     fn release_mux(&mut self, i: usize) {
@@ -1341,6 +1353,7 @@ impl Daemon {
                 h.failures += 1;
                 // Idle workers there may be dead too; new ones start when it answers.
                 h.idle.clear();
+                h.clear_warmed();
                 h.last_error = Some(format!("probe failed: {e:#}"));
                 if h.status == HostStatus::Unknown
                     || (h.status == HostStatus::Online && h.failures >= offline_after)
@@ -2051,7 +2064,10 @@ impl Daemon {
                         break;
                     }
                     Ev::Marker(Marker::OutBegin) => {
-                        out = Some(OutRecv::new(self.out_path(&id)));
+                        out = Some(OutRecv::new(self.out_path(&id), false));
+                    }
+                    Ev::Marker(Marker::OutBeginGz) => {
+                        out = Some(OutRecv::new(self.out_path(&id), true));
                     }
                     Ev::Marker(Marker::Data(line)) => {
                         if let Some(o) = out.as_mut() {
@@ -2175,21 +2191,50 @@ impl Daemon {
     }
 
     /// Bring up the ssh control master for a pool, one connection at a time.
+    /// Skips spawning `ssh -O check` if this pool was confirmed alive within
+    /// the last 10 seconds, avoiding serialized subprocess storms during bursts.
     async fn warm(&self, hi: usize, mux: Mux) -> Result<()> {
-        let (cfg, lock) = {
+        const WARM_TTL: Duration = Duration::from_secs(10);
+        let (cfg, lock, fresh) = {
             let inner = self.lock();
             let h = &inner.hosts[hi];
-            let lock = match mux {
-                Mux::Control => h.ctl_lock.clone(),
-                Mux::Job(n) => h.mux_locks[n].clone(),
+            let (lock, warmed) = match mux {
+                Mux::Control => (h.ctl_lock.clone(), h.ctl_warmed),
+                Mux::Job(n) => (h.mux_locks[n].clone(), h.mux_warmed[n]),
             };
-            (h.cfg.clone(), lock)
+            let fresh = !h.suspect && warmed.is_some_and(|t| t.elapsed() < WARM_TTL);
+            (h.cfg.clone(), lock, fresh)
         };
-        if cfg.is_local() {
+        if cfg.is_local() || fresh {
             return Ok(());
         }
         let _guard = lock.lock().await;
-        transport::ensure_master(&cfg, &self.mux_dir(), mux).await
+        // Re-check after acquiring the lock: another worker in the same burst
+        // may have just verified or started this control master.
+        {
+            let inner = self.lock();
+            let h = &inner.hosts[hi];
+            let warmed = match mux {
+                Mux::Control => h.ctl_warmed,
+                Mux::Job(n) => h.mux_warmed[n],
+            };
+            if !h.suspect && warmed.is_some_and(|t| t.elapsed() < WARM_TTL) {
+                return Ok(());
+            }
+        }
+        let res = transport::ensure_master(&cfg, &self.mux_dir(), mux).await;
+        let mut inner = self.lock();
+        let h = &mut inner.hosts[hi];
+        let now = res.is_ok().then(Instant::now);
+        match mux {
+            Mux::Control => h.ctl_warmed = now,
+            Mux::Job(n) => {
+                if let Some(slot) = h.mux_warmed.get_mut(n) {
+                    *slot = now;
+                }
+            }
+        }
+        res
     }
 
     /// Run a short script (probe, cancel) over the host's control connection.
@@ -2290,6 +2335,7 @@ impl Daemon {
                     notes += &format!("[lb] {msg}\n");
                     host.suspect = true;
                     host.idle.clear();
+                    host.clear_warmed();
                     host.last_error = Some(msg.clone());
                     reprobe = true;
                     if may_retry(job, retries_default) {
@@ -2663,12 +2709,41 @@ fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, Str
     None
 }
 
-/// `--out` files arriving as base64 lines; written to `<path>.part` and
-/// moved to `path` when complete.
+struct LimitedBufFile {
+    file: std::io::BufWriter<std::fs::File>,
+    bytes: u64,
+    limit_hit: bool,
+}
+
+impl Write for LimitedBufFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len() as u64);
+        if self.bytes > crate::outfiles::MAX_OUT {
+            self.limit_hit = true;
+            return Err(std::io::Error::other(format!(
+                "over the limit of {} bytes; nothing kept",
+                crate::outfiles::MAX_OUT
+            )));
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+enum OutSink {
+    Raw(LimitedBufFile),
+    Gzip(Box<flate2::write::GzDecoder<LimitedBufFile>>),
+}
+
+/// `--out` files arriving as base64 lines (raw or gzipped tar); written to
+/// `<path>.part` and moved to `path` when complete.
 struct OutRecv {
     path: PathBuf,
-    file: Option<std::fs::File>,
-    bytes: u64,
+    sink: Option<OutSink>,
+    decode_buf: Vec<u8>,
     error: Option<String>,
 }
 
@@ -2677,15 +2752,27 @@ impl OutRecv {
         path.with_extension("tar.part")
     }
 
-    fn new(path: PathBuf) -> OutRecv {
-        let (file, error) = match std::fs::File::create(Self::part(&path)) {
-            Ok(f) => (Some(f), None),
+    fn new(path: PathBuf, gzip: bool) -> OutRecv {
+        let (sink, error) = match std::fs::File::create(Self::part(&path)) {
+            Ok(f) => {
+                let lim = LimitedBufFile {
+                    file: std::io::BufWriter::with_capacity(256 * 1024, f),
+                    bytes: 0,
+                    limit_hit: false,
+                };
+                let s = if gzip {
+                    OutSink::Gzip(Box::new(flate2::write::GzDecoder::new(lim)))
+                } else {
+                    OutSink::Raw(lim)
+                };
+                (Some(s), None)
+            }
             Err(e) => (None, Some(format!("cannot store files: {e}"))),
         };
         OutRecv {
             path,
-            file,
-            bytes: 0,
+            sink,
+            decode_buf: Vec::with_capacity(crate::script::OUT_LINE),
             error,
         }
     }
@@ -2695,43 +2782,58 @@ impl OutRecv {
         if self.error.is_some() {
             return;
         }
+        self.decode_buf.clear();
         let res = base64::engine::general_purpose::STANDARD
-            .decode(line.trim())
+            .decode_vec(line.trim(), &mut self.decode_buf)
             .map_err(|e| format!("damaged data: {e}"))
-            .and_then(|raw| {
-                self.bytes += raw.len() as u64;
-                if self.bytes > crate::outfiles::MAX_OUT {
-                    return Err(format!(
-                        "over the limit of {} bytes; nothing kept",
-                        crate::outfiles::MAX_OUT
-                    ));
-                }
-                match self.file.as_mut() {
-                    Some(f) => f
-                        .write_all(&raw)
-                        .map_err(|e| format!("cannot store files: {e}")),
-                    None => Ok(()),
-                }
+            .and_then(|()| match self.sink.as_mut() {
+                Some(OutSink::Raw(w)) => w.write_all(&self.decode_buf).map_err(|e| {
+                    if w.limit_hit {
+                        e.to_string()
+                    } else {
+                        format!("cannot store files: {e}")
+                    }
+                }),
+                Some(OutSink::Gzip(gz)) => gz.write_all(&self.decode_buf).map_err(|e| {
+                    if gz.get_ref().limit_hit {
+                        e.to_string()
+                    } else {
+                        format!("damaged gzip data: {e}")
+                    }
+                }),
+                None => Ok(()),
             });
         if let Err(e) = res {
             self.error = Some(e);
-            self.file = None;
+            self.sink = None;
         }
     }
 
     /// Keep the archive if tar exited 0 and every line arrived intact.
     fn finish(mut self, tar_rc: i32) -> Result<u64, String> {
         let part = Self::part(&self.path);
-        let kept = match (self.error.take(), self.file.take()) {
+        let kept = match (self.error.take(), self.sink.take()) {
             (Some(e), _) => Err(e),
             (None, _) if tar_rc != 0 => {
                 Err(format!("tar failed (exit {tar_rc}); see the lines above"))
             }
-            (None, Some(f)) => f
-                .sync_all()
-                .and_then(|()| std::fs::rename(&part, &self.path))
-                .map(|()| self.bytes)
-                .map_err(|e| format!("cannot store files: {e}")),
+            (None, Some(sink)) => {
+                let flushed = match sink {
+                    OutSink::Raw(mut w) => w
+                        .flush()
+                        .map(|()| w.bytes)
+                        .map_err(|e| format!("cannot store files: {e}")),
+                    OutSink::Gzip(gz) => gz
+                        .finish()
+                        .and_then(|mut w| w.flush().map(|()| w.bytes))
+                        .map_err(|e| format!("damaged gzip data: {e}")),
+                };
+                flushed.and_then(|bytes| {
+                    std::fs::rename(&part, &self.path)
+                        .map(|()| bytes)
+                        .map_err(|e| format!("cannot store files: {e}"))
+                })
+            }
             (None, None) => Err("cannot store files".into()),
         };
         if kept.is_err() {
