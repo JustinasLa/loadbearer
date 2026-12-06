@@ -188,6 +188,10 @@ impl JobState {
     }
 }
 
+/// A job as the API returns it and as the daemon saves it in `jobs.json`.
+/// A daemon must start on the `jobs.json` an older version wrote, so a field
+/// added later needs `#[serde(default)]` (an `Option` is fine without it);
+/// `daemon::tests::loads_jobs_json_from_0_1` checks a saved file still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -335,6 +339,9 @@ pub const HDR_DONE: &str = "x-lb-done";
 pub const HDR_STATE: &str = "x-lb-state";
 pub const HDR_HOST: &str = "x-lb-host";
 pub const HDR_BASE: &str = "x-lb-base";
+/// On every daemon answer: the daemon's version, so `lb` can warn when it
+/// talks to a daemon from another release.
+pub const HDR_VERSION: &str = "x-lb-version";
 /// Longest a request may ask the daemon to wait for news.
 pub const MAX_WAIT_MS: u64 = 25_000;
 

@@ -1,8 +1,8 @@
 //! HTTP JSON API served by `lb serve`.
 
 use crate::api::{
-    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HostInfo, Job, JobSpec,
-    MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
+    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION, HostInfo, Job,
+    JobSpec, MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon};
@@ -60,7 +60,17 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/hosts/{name}/drain", post(drain))
         .route("/hosts/{name}/enable", post(enable))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
+        // Outside `auth`, so a 401 carries the version too.
+        .layer(middleware::map_response(version_header))
         .with_state(d)
+}
+
+async fn version_header(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        HDR_VERSION,
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    resp
 }
 
 /// Constant-time comparison so the token can't be guessed byte by byte.

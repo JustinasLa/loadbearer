@@ -254,6 +254,20 @@ async fn token_is_enforced() {
     assert!(matches!(err, ClientError::Api { status: 401, .. }), "{err}");
     let wrong = Client::new(f.client.base(), Some("nope".into()));
     assert!(wrong.hosts().await.is_err());
+    // Every answer, a refused one too, says which version the daemon runs,
+    // so `lb` can warn when it differs from its own.
+    for path in ["/health", "/jobs"] {
+        let r = reqwest::get(format!("{}{path}", f.client.base()))
+            .await
+            .unwrap();
+        let v = r.headers().get(loadbearer::api::HDR_VERSION);
+        assert_eq!(
+            v.and_then(|v| v.to_str().ok()),
+            Some(env!("CARGO_PKG_VERSION")),
+            "{path} {}",
+            r.status()
+        );
+    }
 }
 
 /// Without a token, a request whose Host is a domain name (a web page that
