@@ -27,6 +27,11 @@ pub const OUT_LINE: usize = 32 * 1024;
 pub const DATA_LINE: usize = 24 * 1024;
 /// Seconds between job cache size checks on a host.
 const CACHE_GC_EVERY: u64 = 300;
+/// Whole seconds a worker waits (1 to 2 in practice) for a job's output to
+/// drain once the job has ended. A process the job left running (one that
+/// escaped the kill, as on Windows) can hold the output open; after that the
+/// worker stops waiting for it.
+const TEE_WAIT_SECS: u32 = 2;
 /// Job cache scope for jobs with neither `--cache-key` nor `--repo`.
 pub const DEFAULT_CACHE_SCOPE: &str = "default";
 
@@ -72,6 +77,9 @@ pub struct JobLine<'a> {
     pub out: &'a [String],
     /// Most bytes of `--out` files the worker sends.
     pub out_max: u64,
+    /// Most bytes of the job's output kept in its file on the host (what a
+    /// daemon that restarted reads back); 0 for no cap.
+    pub out_cap: u64,
 }
 
 impl JobLine<'_> {
@@ -183,6 +191,19 @@ fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
     }
 }
 
+/// `lb_nap SECONDS`: sleep without starting a process where bash can (a
+/// `read` with a timeout on a pipe nothing writes to). Git Bash returns from
+/// that read at once, so it runs `sleep`.
+fn nap_fn(os: Os) -> &'static str {
+    match os {
+        Os::Linux => {
+            r#"exec {lb_napfd}<> <(:)
+lb_nap() { read -r -t "$1" -u "$lb_napfd"; return 0; }"#
+        }
+        Os::Windows => r#"lb_nap() { sleep "$1"; }"#,
+    }
+}
+
 /// `lb_kill <pid>`: stop a job's whole process tree. `lb_killgrp <pid>`:
 /// SIGKILL the job's process group until no member is left. Linux makes a
 /// fork that races a group kill fail, but WSL1 doesn't: a child forked just
@@ -242,12 +263,14 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.wid)
     );
     s += &format!("lb_cache_max={}\n", p.cache_max_kb);
-    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_lockdir=\nlb_used=\n";
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lockdir=\nlb_used=\nlb_held=\n";
     s += match p.os {
         Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
         Os::Windows => "lb_alt=\n",
     };
     s += &startup_prio(p.os, p.low_cpu_priority);
+    s += nap_fn(p.os);
+    s += "\n";
     s += kill_fn(p.os);
     s += "\n";
     s += LOCK_FN;
@@ -256,6 +279,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(3 * POOL).to_string())
+        .replace("@TEE_WAIT@", &TEE_WAIT_SECS.to_string())
         .replace("@OUT_LINE@", &OUT_LINE.to_string())
         .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
@@ -507,11 +531,13 @@ lb_collect() (
 lb_job() {
   lb_pidfile="$lb_run/$lb_id.pid"
   lb_cancel="$lb_run/$lb_id.cancel"
+  lb_out="$lb_run/$lb_id.out"
+  lb_rcf="$lb_run/$lb_id.rc"
   printf '\036LB-START\n'
   [ "${#lb_pool[@]}" -gt 0 ] || lb_mkpool
   lb_work=${lb_pool[0]}
   lb_pool=("${lb_pool[@]:1}")
-  lb_trash+=("$lb_work" "$lb_pidfile" "$lb_cancel")
+  lb_last=("$lb_work" "$lb_pidfile" "$lb_cancel" "$lb_out" "$lb_rcf" "$lb_out.pid")
   [ -d "$lb_work" ] || mkdir -p "$lb_work" "$lb_run" || { lb_fail "cannot create $lb_work"; return; }
   [ -e "$lb_cancel" ] && return 143
   lb_cd=$lb_work
@@ -527,26 +553,119 @@ lb_job() {
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "$lb_scope $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -d "$lb_cdir" ] || mkdir -p "$lb_cdir" "$lb_jc/.busy" "$lb_jc/.used" || { lb_fail "cannot create $lb_cdir"; return; }
+  rm -f "$lb_rcf" "$lb_out.pid"
+  : > "$lb_out" || { lb_fail "cannot create $lb_out"; return; }
+  printf '\036LB-RUN\n'
+  exec {lb_tfd}> >(trap '' INT HUP; exec tee -p /dev/null >(echo "$BASHPID" > "$lb_out.pid"; exec head -c "$lb_cap" >> "$lb_out" 2>/dev/null) 2>/dev/null)
+  lb_tee=$!
   set -m
   (
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
     export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus" LB_CACHE="$lb_cdir"
     eval "$lb_env"
+    (
     @EXEC@
-  ) </dev/null &
+    )
+    lb_r=$?
+    printf '%d\n' "$lb_r" 2>/dev/null > "$lb_rcf"
+    exit "$lb_r"
+  ) </dev/null >&"$lb_tfd" 2>&1 {lb_tfd}>&- &
   lb_pid=$!
   set +m
-  echo "$lb_pid" > "$lb_pidfile"
+  exec {lb_tfd}>&-
+  printf '%s\n%s\n%s\n%s\n' "$lb_pid" "$lb_tee" "$lb_work" "$lb_cd" > "$lb_pidfile"
   [ -e "$lb_cancel" ] && lb_kill "$lb_pid"
   wait "$lb_pid"
   lb_rc=$?
   [ -e "$lb_cancel" ] && lb_rc=143
-  : > "$lb_pidfile"
+  [ -e "$lb_rcf" ] || printf '%d\n' "$lb_rc" 2>/dev/null > "$lb_rcf"
   lb_killgrp "$lb_pid"
+  lb_held=
+  lb_teewait "$lb_tee"
+  printf '\036LB-RAN\n'
+  lb_held_note
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -n "$lb_repo" ] && touch "$lb_cache/lb-used" 2>/dev/null
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && lb_collect </dev/null
+  return "$lb_rc"
+}
+lb_teewait() {
+  local lb_i=0 lb_t0=$SECONDS
+  while kill -0 "$1" 2>/dev/null; do
+    if [ $((SECONDS - lb_t0)) -ge @TEE_WAIT@ ]; then
+      kill "$1" 2>/dev/null
+      lb_held=1
+      break
+    fi
+    if [ "$lb_i" -lt 4 ]; then lb_nap 0.002; else lb_nap 0.05; fi
+    lb_i=$((lb_i+1))
+  done
+  wait "$1" 2>/dev/null
+  return 0
+}
+lb_held_note() {
+  [ -n "$lb_held" ] && echo "loadbearer: a process the job left running still holds its output; stopped waiting for it"
+  lb_held=
+}
+lb_attach() {
+  lb_pidfile="$lb_run/$lb_id.pid"
+  lb_cancel="$lb_run/$lb_id.cancel"
+  lb_out="$lb_run/$lb_id.out"
+  lb_rcf="$lb_run/$lb_id.rc"
+  printf '\036LB-START\n'
+  local lb_pid= lb_tee= lb_wp= lb_tp lb_fp lb_sz lb_boot lb_rc=
+  lb_work= lb_cd=
+  [ -r "$lb_pidfile" ] && { read -r lb_pid; read -r lb_tee; read -r lb_work; read -r lb_cd; } < "$lb_pidfile"
+  if [ -z "$lb_pid" ] || [ ! -f "$lb_out" ]; then
+    printf '\036LB-GONE\n'
+    return 0
+  fi
+  lb_last=("$lb_pidfile" "$lb_cancel" "$lb_out" "$lb_rcf" "$lb_out.pid")
+  [ -n "$lb_work" ] && lb_last+=("$lb_work")
+  lb_boot=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)
+  if [ "$(stat -c %Y "$lb_pidfile" 2>/dev/null || echo 0)" -lt "${lb_boot:-0}" ]; then
+    # The host restarted since: nothing of the job runs any more.
+    lb_pid= lb_tee=
+  fi
+  [ -r "$lb_out.pid" ] && read -r lb_wp < "$lb_out.pid"
+  [ -n "$lb_pid" ] || lb_wp=
+  # Follow the output file while something can still add to it: the
+  # process writing it, or (once that stopped at the size cap) the job.
+  lb_fp=
+  if [ -n "$lb_wp" ] && kill -0 "$lb_wp" 2>/dev/null; then
+    lb_fp=$lb_wp
+  elif [ -n "$lb_pid" ] && [ ! -e "$lb_rcf" ] && kill -0 "$lb_pid" 2>/dev/null; then
+    lb_fp=$lb_pid
+  fi
+  lb_held=
+  printf '\036LB-RUN\n'
+  if [ -n "$lb_fp" ]; then
+    # The file can lag behind what the daemon got: `tail -c +N` of a
+    # shorter file would start at its end.
+    lb_sz=$(stat -c %s -- "$lb_out" 2>/dev/null || echo 0)
+    while [ "$lb_sz" -lt "$lb_off" ] && kill -0 "$lb_fp" 2>/dev/null; do
+      lb_nap 0.05
+      lb_sz=$(stat -c %s -- "$lb_out" 2>/dev/null || echo 0)
+    done
+    tail -c +$((lb_off + 1)) -s 0.1 -f --pid="$lb_fp" -- "$lb_out" 2>/dev/null &
+    lb_tp=$!
+    while [ ! -e "$lb_rcf" ] && kill -0 "$lb_pid" 2>/dev/null; do lb_nap 0.2; done
+    lb_killgrp "$lb_pid"
+    [ -n "$lb_tee" ] && lb_teewait "$lb_tee"
+    wait "$lb_tp"
+  else
+    [ -n "$lb_pid" ] && [ -e "$lb_rcf" ] && lb_killgrp "$lb_pid"
+    tail -c +$((lb_off + 1)) -- "$lb_out" 2>/dev/null
+  fi
+  printf '\036LB-RAN\n'
+  lb_held_note
+  [ -r "$lb_rcf" ] && read -r lb_rc < "$lb_rcf"
+  [ -e "$lb_cancel" ] && lb_rc=143
+  case "$lb_rc" in
+    ''|*[!0-9]*) printf '\036LB-GONE\n'; return 0 ;;
+  esac
+  [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && [ -n "$lb_cd" ] && lb_collect </dev/null
   return "$lb_rc"
 }
 lb_startup_clean() {
@@ -559,6 +678,13 @@ lb_startup_clean() {
   [ "$lb_base" -ef "$HOME" ] || chmod 700 "$lb_base" 2>/dev/null
   (
     find "$lb_run" "$lb_base/work" "$lb_base/cache/here" -mindepth 1 -maxdepth 1 \( \( -name '*.cancel' -o -type d -empty \) -mmin +1440 -delete \) -o \( -name '*.git' ! -name 'store.git' -mmin +2880 -exec rm -rf {} + \) 2>/dev/null
+    # Jobs that ended a day ago whose files no daemon came back for.
+    find "$lb_run" -mindepth 1 -maxdepth 1 -name '*.rc' -mmin +1440 2>/dev/null | while IFS= read -r lb_f; do
+      lb_j=${lb_f%.rc} lb_w=
+      { read -r lb_w; read -r lb_w; read -r lb_w; } < "$lb_j.pid"
+      rm -f "$lb_j.pid" "$lb_j.out" "$lb_j.out.pid" "$lb_j.cancel" "$lb_f"
+      case "$lb_w" in "$lb_base/work/"?*) rm -rf "$lb_w" ;; esac
+    done
     if [ -d "$lb_store/refs/lb" ]; then
       lb_old=$(find "$lb_store/refs/lb" -type f -mmin +2880 -print -delete 2>/dev/null)
       [ -n "$lb_old" ] && git -C "$lb_store" gc --prune=now -q 2>/dev/null
@@ -573,11 +699,13 @@ while IFS= read -r lb_line; do
     "LB1 "*" #LB1") ;;
     *) printf '\036LB-BADLINE\n'; break ;;
   esac
+  lb_trash+=("${lb_last[@]}")
+  lb_last=()
   lb_op=
   eval "${lb_line#LB1 }"
   case "$lb_op" in
-    run)
-      lb_job
+    run|attach)
+      if [ "$lb_op" = run ]; then lb_job; else lb_attach; fi
       printf '\036LB-EXIT %d\n' "$?"
       [ "${#lb_trash[@]}" -ge @GC_AT@ ] && lb_gc
       printf '\036LB-READY\n'
@@ -604,7 +732,7 @@ pub fn job_line(p: &JobLine) -> String {
     }
     let key = p.repo.map(repo_key).unwrap_or_default(); // path-safe by construction
     line(&format!(
-        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_snap={} lb_push={} lb_sub={} lb_outs={} lb_outmax={} lb_cmd={}",
+        "lb_op=run lb_id={} lb_shard={} lb_shards={} lb_cpus={} lb_env={} lb_repo={} lb_rev={} lb_key={} lb_scope={} lb_snap={} lb_push={} lb_sub={} lb_outs={} lb_outmax={} lb_cap={} lb_cmd={}",
         ansi_quote(p.job_id),
         p.shard,
         p.shards.max(1),
@@ -619,7 +747,23 @@ pub fn job_line(p: &JobLine) -> String {
         ansi_quote(p.cwd.unwrap_or("")),
         ansi_quote(&p.out.join("\n")),
         p.out_max,
+        if p.out_cap == 0 { NO_CAP } else { p.out_cap },
         ansi_quote(p.command),
+    ))
+}
+
+/// `lb_cap` for jobs whose output file has no cap (a petabyte).
+const NO_CAP: u64 = 1 << 50;
+
+/// The line that makes a worker pick up a job an earlier daemon started on
+/// the host: it sends the job's output from byte `offset` of its output
+/// file, following it while the job runs, then its `--out` files and exit
+/// code. `LB-GONE` instead means nothing of the job is left to pick up.
+pub fn attach_line(job_id: &str, offset: u64, out: &[String], out_max: u64) -> String {
+    line(&format!(
+        "lb_op=attach lb_id={} lb_off={offset} lb_outs={} lb_outmax={out_max}",
+        ansi_quote(job_id),
+        ansi_quote(&out.join("\n")),
     ))
 }
 /// Length in bytes of `n` raw bytes sent by `data_lines`.
@@ -679,8 +823,10 @@ mkdir -p "$lb_run"
 {flag}
 {kill}
 lb_boot=$(awk '/^btime/ {{print $2}}' /proc/stat 2>/dev/null)
-if [ -s "$lb_run/{id}.pid" ] && [ "$(stat -c %Y "$lb_run/{id}.pid" 2>/dev/null || echo 0)" -ge "${{lb_boot:-0}}" ]; then
-  lb_kill "$(cat "$lb_run/{id}.pid")"
+lb_p=
+[ -s "$lb_run/{id}.pid" ] && [ ! -e "$lb_run/{id}.rc" ] && read -r lb_p < "$lb_run/{id}.pid"
+if [ -n "$lb_p" ] && [ "$(stat -c %Y "$lb_run/{id}.pid" 2>/dev/null || echo 0)" -ge "${{lb_boot:-0}}" ]; then
+  lb_kill "$lb_p"
   echo "lb-cancel signalled"
 else
   echo "lb-cancel nothing running"
@@ -701,6 +847,13 @@ pub enum Marker {
     Ready,
     /// The worker took a job line.
     Start,
+    /// The job's command starts: until `Ran`, all output is the command's,
+    /// and the same bytes go to its output file on the host.
+    Run,
+    /// The command and everything it left writing to its output are done.
+    Ran,
+    /// There is no job to attach to (it never started, or the host lost it).
+    Gone,
     Exit(i32),
     Pong(String),
     /// The worker read something that isn't one of our lines and gave up.
@@ -729,6 +882,12 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
     let rest = rest.trim();
     let marker = if rest == "LB-START" {
         Some(Marker::Start)
+    } else if rest == "LB-RUN" {
+        Some(Marker::Run)
+    } else if rest == "LB-RAN" {
+        Some(Marker::Ran)
+    } else if rest == "LB-GONE" {
+        Some(Marker::Gone)
     } else if rest == "LB-READY" {
         Some(Marker::Ready)
     } else if rest == "LB-BADLINE" {
@@ -765,6 +924,7 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
     fn run_bash(script: &str) -> String {
@@ -823,6 +983,9 @@ mod tests {
             assert!(!l.starts_with("LB1 ") || l.matches('\n').count() == 1);
             script += l;
         }
+        // As the daemon does before it closes a worker: the last job's
+        // files can go.
+        script += &gc_line();
         run_bash(&script)
     }
 
@@ -953,7 +1116,15 @@ mod tests {
         );
         assert_eq!(
             markers(&out),
-            vec![Marker::Ready, Marker::Start, Marker::Exit(7), Marker::Ready]
+            vec![
+                Marker::Ready,
+                Marker::Start,
+                Marker::Run,
+                Marker::Ran,
+                Marker::Exit(7),
+                Marker::Ready,
+                Marker::Ready
+            ]
         );
         assert_eq!(entries(&dir.path().join("work")), 0, "work dirs removed");
         assert_eq!(entries(&dir.path().join("run")), 0, "pidfile removed");
@@ -1043,6 +1214,178 @@ mod tests {
         assert!(!out.contains("pwned"), "{out}");
     }
 
+    /// A worker as the daemon runs it, without the closing `gc` line: what
+    /// a worker whose daemon went away leaves behind.
+    fn run_worker_no_gc(base: &str, lines: &[String]) -> String {
+        let mut script = worker_script(&WorkerScript {
+            host: "h1",
+            os: Os::Linux,
+            base_dir: base,
+            wid: "w1",
+            low_cpu_priority: false,
+            cache_max_kb: 1 << 30,
+            prune_mirrors_days: 14,
+        });
+        for l in lines {
+            script += l;
+        }
+        run_bash(&script)
+    }
+
+    fn text_of(out: &str) -> String {
+        out.lines()
+            .filter(|l| !l.starts_with('\x1e'))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn a_jobs_files_stay_until_the_daemon_says_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let out = run_worker_no_gc(
+            &b,
+            &[job_line(&job("f1", "echo one; echo two >&2; exit 3"))],
+        );
+        assert_eq!(exit_codes(&out), vec![3], "{out}");
+        let run = dir.path().join("run");
+        let read = |n: &str| std::fs::read_to_string(run.join(n)).unwrap();
+        assert_eq!(read("f1.out"), "one\ntwo\n");
+        assert_eq!(read("f1.rc"), "3\n");
+        let pidfile = read("f1.pid");
+        let work = pidfile.lines().nth(2).unwrap();
+        assert!(work.starts_with(&format!("{b}/work/w1.")), "{pidfile}");
+        assert!(Path::new(work).is_dir());
+        // A cancel after the job ended kills nothing (the pid may be reused).
+        let c = run_bash(&cancel_script(Os::Linux, &b, "f1", false));
+        assert!(c.contains("lb-cancel nothing running"), "{c}");
+        // The worker's next line (any line) lets them go.
+        std::fs::remove_dir_all(&run).unwrap();
+        let out = run_worker_no_gc(
+            &b,
+            &[job_line(&job("f2", "true")), job_line(&job("f3", "true"))],
+        );
+        assert_eq!(exit_codes(&out), vec![0, 0]);
+        assert!(!run.join("f2.out").exists() && run.join("f3.out").exists());
+    }
+
+    #[test]
+    fn output_kept_on_the_host_has_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let line = job_line(&JobLine {
+            out_cap: 10,
+            ..job(
+                "c1",
+                "printf '%s' 0123456789abcdefghij; sleep 0.2; echo more",
+            )
+        });
+        let out = run_worker_no_gc(&b, &[line]);
+        assert_eq!(text_of(&out), "0123456789abcdefghijmore\n", "{out}");
+        assert_eq!(exit_codes(&out), vec![0]);
+        let kept = std::fs::read_to_string(dir.path().join("run/c1.out")).unwrap();
+        assert_eq!(kept, "0123456789");
+    }
+
+    #[test]
+    fn attach_picks_up_a_job_whose_worker_died() {
+        use std::io::{BufRead, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let go = dir.path().join("go");
+        let cmd = format!(
+            "echo one; while [ ! -e '{g}' ]; do sleep 0.05; done; echo two; exit 5",
+            g = go.display()
+        );
+        // The first worker starts the job and dies, as when its daemon goes.
+        let mut first = Command::new("bash")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = first.stdin.take().unwrap();
+        stdin
+            .write_all(
+                (worker_script(&WorkerScript {
+                    host: "h1",
+                    os: Os::Linux,
+                    base_dir: &b,
+                    wid: "w1",
+                    low_cpu_priority: false,
+                    cache_max_kb: 1 << 30,
+                    prune_mirrors_days: 14,
+                }) + &job_line(&job("a1", &cmd)))
+                    .as_bytes(),
+            )
+            .unwrap();
+        let mut lines = std::io::BufReader::new(first.stdout.take().unwrap()).lines();
+        for l in lines.by_ref() {
+            if l.unwrap() == "one" {
+                break;
+            }
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        drop(lines);
+        drop(stdin);
+        // Another worker follows it from where the daemon got to.
+        let g = go.clone();
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::fs::write(g, "").unwrap();
+        });
+        let out = run_worker(&b, &[attach_line("a1", 4, &[], 0)]);
+        opener.join().unwrap();
+        assert_eq!(text_of(&out), "two\n", "{out}");
+        assert_eq!(
+            markers(&out)[..5],
+            [
+                Marker::Ready,
+                Marker::Start,
+                Marker::Run,
+                Marker::Ran,
+                Marker::Exit(5)
+            ],
+            "{out}"
+        );
+        assert_eq!(entries(&dir.path().join("run")), 0);
+        assert_eq!(entries(&dir.path().join("work")), 0);
+    }
+
+    #[test]
+    fn attach_to_a_job_that_ended_sends_the_rest_and_its_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        run_worker_no_gc(&b, &[job_line(&job("e1", "echo a; echo b; exit 4"))]);
+        let out = run_worker(&b, &[attach_line("e1", 2, &[], 0)]);
+        assert_eq!(text_of(&out), "b\n", "{out}");
+        assert_eq!(exit_codes(&out), vec![4], "{out}");
+        // A cancelled job reports the cancel.
+        let c = run_bash(&cancel_script(Os::Linux, &b, "x1", true));
+        assert!(c.contains("nothing running"), "{c}");
+        run_worker_no_gc(&b, &[job_line(&job("x1", "echo never"))]);
+        let out = run_worker(&b, &[attach_line("x1", 0, &[], 0)]);
+        assert!(markers(&out).contains(&Marker::Gone), "{out}");
+    }
+
+    #[test]
+    fn attach_says_gone_when_nothing_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let out = run_worker(&b, &[attach_line("n0", 0, &[], 0)]);
+        assert_eq!(
+            markers(&out)[..4],
+            [Marker::Ready, Marker::Start, Marker::Gone, Marker::Exit(0)],
+            "{out}"
+        );
+        // A job an older worker started (a pidfile, no output file) is gone too.
+        std::fs::create_dir_all(dir.path().join("run")).unwrap();
+        std::fs::write(dir.path().join("run/o1.pid"), "1\n").unwrap();
+        let out = run_worker(&b, &[attach_line("o1", 0, &[], 0)]);
+        assert!(markers(&out).contains(&Marker::Gone), "{out}");
+    }
+
     #[test]
     fn background_processes_die_with_the_job() {
         let dir = tempfile::tempdir().unwrap();
@@ -1102,9 +1445,10 @@ mod tests {
     }
 
     /// Prints the job's niceness, a child's, and whether the job process is
-    /// still the one in the pidfile (cancel kills that process group).
+    /// in the process group of the pid in the pidfile (cancel kills that
+    /// process group).
     const PRIO_CMD: &str = "echo \"nice=$(nice) child=$(sh -c nice) io=$(ionice -p $BASHPID 2>&1)\"; \
-        p=$(cat \"$PIDFILE\"); [ \"$p\" = \"$BASHPID\" ] && echo same-pid; \
+        read -r p < \"$PIDFILE\"; \
         [ \"$(ps -o pgid= -p $BASHPID | tr -d ' ')\" = \"$p\" ] && echo own-group; exit 7";
 
     fn prio_job(base: &str, id: &str, os: Os, low_cpu_priority: bool) -> String {
@@ -1140,10 +1484,7 @@ mod tests {
             let out = prio_job(&b, "p1", os, true);
             assert!(nice_of(&out, "nice") >= want, "{os:?} {out}");
             assert!(nice_of(&out, "child") >= want, "{os:?} {out}");
-            assert!(
-                out.contains("same-pid") && out.contains("own-group"),
-                "{os:?} {out}"
-            );
+            assert!(out.contains("own-group"), "{os:?} {out}");
             assert_eq!(exit_codes(&out), vec![7], "{os:?} {out}");
         }
         let out = prio_job(&b, "p2", Os::Linux, true);
@@ -1154,10 +1495,7 @@ mod tests {
         for os in [Os::Linux, Os::Windows] {
             let out = prio_job(&b, "p3", os, false);
             assert_eq!(nice_of(&out, "nice"), base_nice, "{os:?} {out}");
-            assert!(
-                out.contains("same-pid") && out.contains("own-group"),
-                "{out}"
-            );
+            assert!(out.contains("own-group"), "{out}");
             assert_eq!(exit_codes(&out), vec![7]);
         }
     }
@@ -1475,7 +1813,15 @@ mod tests {
         assert_eq!(text[..3], ["one", "two", "one"], "{out}");
         assert!(out.contains("loadbearer: revision nope not found"), "{out}");
         assert_eq!(exit_codes(&out), vec![0, 0, 0, SETUP_FAILED], "{out}");
-        assert!(dir.path().join("lb/cache").read_dir().unwrap().count() == 1);
+        let mirrors = dir.path().join("lb/cache").read_dir().unwrap();
+        let mirrors = mirrors.filter(|e| {
+            !e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        });
+        assert_eq!(mirrors.count(), 1);
         assert_eq!(entries(&dir.path().join("lb/work")), 0);
         // Repo jobs share one LB_CACHE per repo.
         let out = run_worker(
