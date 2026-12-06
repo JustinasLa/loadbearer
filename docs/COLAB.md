@@ -29,7 +29,7 @@ lb shard -n 20 --requires colab --gpus 1 -- './render --frame $LB_SHARD'
 
 - The Colab host takes **only** jobs that ask for it (`--requires colab`), so ordinary jobs never spend compute units. Jobs that ask for it while no runtime runs wait in the queue.
 - The cell releases the runtime after `IDLE_RELEASE_MINUTES` (default 30) without a running lb job. Stop the cell to disconnect earlier. 0 means never.
-- Jobs run as root in the notebook's environment (same `PATH`, CUDA libraries and Python packages). As everywhere, the job's working dir is deleted afterwards: push results somewhere (a git remote, cloud storage) or print them.
+- Jobs run as root in the notebook's environment (same `PATH`, CUDA libraries and Python packages). As everywhere, the job's working dir is deleted afterwards: bring results back with `--out GLOB` (up to 256 MB per job), print them, or push them somewhere (a git remote, cloud storage).
 - More runtimes at once: `lb colab setup --name colab2` (gets port 22002), restart the daemon, run `lb colab secret` again, and set `HOST = "colab2"` in the second notebook.
 
 ## How it works

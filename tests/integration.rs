@@ -1367,3 +1367,160 @@ async fn memory_is_reserved_and_checked() {
     );
     assert_eq!(host().await.mem_reserved_mb, 0, "given back when it ends");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn out_files_come_back_through_the_daemon_once() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 2, bash())], "").await;
+    let mut s = spec("mkdir -p r; echo one > r/a.txt; echo two > b.txt; exit 4");
+    s.out = vec!["r".into(), "*.txt".into()];
+    let j = f.client.submit(&s).await.unwrap();
+    let done = wait_done(&f.client, &j.id, 30).await;
+    assert_eq!(done.exit_code, Some(4));
+    let n = done.out_bytes.expect("out_bytes");
+    assert!(
+        log(&f.client, &j.id)
+            .await
+            .contains(&format!("[lb] --out: {n} bytes ready to fetch"))
+    );
+    let tar = f.client.out(&j.id).await.unwrap().expect("archive");
+    assert_eq!(tar.len() as u64, n);
+    let dst = tempfile::tempdir().unwrap();
+    let x = loadbearer::outfiles::extract(&tar, dst.path()).unwrap();
+    assert_eq!(x.files, ["r/a.txt", "b.txt"]);
+    f.client.delete_out(&j.id).await.unwrap();
+    assert!(f.client.out(&j.id).await.unwrap().is_none());
+    // Bad globs are refused.
+    for bad in ["../x", "/etc/*"] {
+        let mut s = spec("true");
+        s.out = vec![bad.into()];
+        assert!(f.client.submit(&s).await.is_err(), "{bad}");
+    }
+    // Nothing matched: no archive, the log says so.
+    let mut s = spec("true");
+    s.out = vec!["nope*".into()];
+    let j = f.client.submit(&s).await.unwrap();
+    let done = wait_done(&f.client, &j.id, 30).await;
+    assert_eq!(done.out_bytes, None);
+    assert!(
+        log(&f.client, &j.id)
+            .await
+            .contains("--out nope* matched nothing")
+    );
+    // A cancelled job sends nothing back, and isn't held up trying.
+    let mut s = spec("echo x > a.txt; sleep 30");
+    s.out = vec!["*.txt".into()];
+    let j = f.client.submit(&s).await.unwrap();
+    while f.client.job(&j.id).await.unwrap().state != JobState::Running {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.client.cancel(&j.id).await.unwrap();
+    let done = wait_done(&f.client, &j.id, 20).await;
+    assert_eq!(done.state, JobState::Cancelled);
+    assert_eq!(done.out_bytes, None);
+}
+
+/// Run the real `lb` command line against the fixture's daemon.
+async fn lb(f: &Fixture, args: &[&str]) -> i32 {
+    use clap::Parser;
+    let mut argv = vec![
+        "lb",
+        "--config",
+        "/nonexistent/lb.toml",
+        "--url",
+        f.client.base(),
+    ];
+    argv.extend_from_slice(args);
+    loadbearer::cli::run_cli(loadbearer::cli::Cli::try_parse_from(argv).unwrap()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_puts_each_jobs_out_files_in_its_own_dir() {
+    let f = start(
+        tempfile::tempdir().unwrap(),
+        &[("h1", 2, bash()), ("h2", 2, bash())],
+        "",
+    )
+    .await;
+    let out = tempfile::tempdir().unwrap();
+    let d = out.path().to_str().unwrap();
+    let read = |p: &str| std::fs::read_to_string(out.path().join(p)).unwrap();
+    // run: straight into --out-dir; the job's exit code passes through.
+    let code = lb(
+        &f,
+        &[
+            "run",
+            "--out",
+            "res.txt",
+            "--out-dir",
+            d,
+            "--",
+            "echo run > res.txt; exit 3",
+        ],
+    )
+    .await;
+    assert_eq!(code, 3);
+    assert_eq!(read("res.txt"), "run\n");
+    // shard: same file name from every shard, one dir each.
+    let code = lb(
+        &f,
+        &[
+            "shard",
+            "-n",
+            "3",
+            "-q",
+            "--out",
+            "res.txt",
+            "--out-dir",
+            d,
+            "--",
+            "echo $LB_SHARD > res.txt",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0);
+    for i in 0..3 {
+        assert_eq!(read(&format!("shard-{i}/res.txt")), format!("{i}\n"));
+    }
+    // each: one dir per host.
+    let code = lb(
+        &f,
+        &[
+            "each",
+            "-q",
+            "--out",
+            "res.txt",
+            "--out-dir",
+            d,
+            "--",
+            "echo $LB_HOST > res.txt",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert_eq!(read("h1/res.txt"), "h1\n");
+    assert_eq!(read("h2/res.txt"), "h2\n");
+    // run --detach, then fetch.
+    let j = f
+        .client
+        .submit(&{
+            let mut s = spec("echo later > late.txt");
+            s.out = vec!["late.txt".into()];
+            s
+        })
+        .await
+        .unwrap();
+    wait_done(&f.client, &j.id, 30).await;
+    let fetched = out.path().join("fetched");
+    assert_eq!(
+        lb(
+            &f,
+            &["fetch", &j.id, "--out-dir", fetched.to_str().unwrap()]
+        )
+        .await,
+        0
+    );
+    assert_eq!(read("fetched/late.txt"), "later\n");
+    // A second fetch finds nothing.
+    assert_ne!(lb(&f, &["fetch", &j.id, "--out-dir", d]).await, 0);
+}

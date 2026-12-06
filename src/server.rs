@@ -49,6 +49,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/log", get(get_log))
         .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/out", get(get_out).delete(delete_out))
         .route(
             "/snapshots/{id}",
             put(put_snapshot)
@@ -237,6 +238,44 @@ async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Res<Json<WatchResp
 
 async fn cancel(State(d): D, Path(id): Path<String>) -> Res<Json<Job>> {
     Ok(Json(d.cancel(&id)?))
+}
+
+/// The job's `--out` files: a tar archive, streamed.
+async fn get_out(State(d): D, Path(id): Path<String>) -> Res<Response> {
+    use tokio::io::AsyncReadExt;
+    let path = d.out_file(&id)?;
+    let io = |e: std::io::Error| ApiErr {
+        status: 500,
+        code: "io",
+        msg: format!("cannot read --out files: {e}"),
+    };
+    let f = tokio::fs::File::open(&path).await.map_err(io)?;
+    let len = f.metadata().await.map_err(io)?.len();
+    let chunks = futures_util::stream::unfold(Some(f), |f| async move {
+        let mut f = f?;
+        let mut buf = vec![0u8; 256 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(axum::body::Bytes::from(buf)), Some(f)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    let mut resp = Body::from_stream(chunks).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-tar"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    Ok(resp)
+}
+
+async fn delete_out(State(d): D, Path(id): Path<String>) -> Res<StatusCode> {
+    d.delete_out(&id)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 200 if the daemon has the snapshot (and keeps it a while longer), 404 if not.

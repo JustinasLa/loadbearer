@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 
 /// Most of the transport's stderr we keep (the tail explains a lost connection).
 const STDERR_KEEP: usize = 16 * 1024;
-/// Longest partial line held back in case it turns out to be a marker.
-const MARKER_HOLD: usize = 4096;
+/// Longest partial line held back in case it turns out to be a marker (a
+/// marker line of `--out` data is about `script::OUT_LINE` long).
+const MARKER_HOLD: usize = 64 * 1024;
 
 /// What a worker sent, in order.
 #[derive(Debug, PartialEq, Eq)]

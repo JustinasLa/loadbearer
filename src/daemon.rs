@@ -46,6 +46,8 @@ const PING_SETTLE: Duration = Duration::from_millis(300);
 const GC_AFTER_IDLE: Duration = Duration::from_millis(200);
 /// Uploaded snapshots no queued or running job needs are deleted after this long.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// `--out` files nobody fetched are deleted after this long.
+const OUT_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Idle workers beyond a host's `warm_sessions` close after this long.
 const IDLE_TTL: Duration = Duration::from_secs(60);
 /// How long a retiring worker gets to delete its dirs before it is killed.
@@ -527,6 +529,8 @@ struct Outcome {
     stderr: String,
     /// The worker confirmed it took the job.
     started: bool,
+    /// Size of the `--out` archive the attempt sent back.
+    out_bytes: Option<u64>,
 }
 
 impl Outcome {
@@ -560,7 +564,7 @@ impl Daemon {
     pub fn new(cfg: Config) -> Result<Arc<Daemon>> {
         cfg.validate()?;
         let state_dir = cfg.state_dir();
-        for d in ["logs", "mux", "snapshots"] {
+        for d in ["logs", "mux", "snapshots", "out"] {
             std::fs::create_dir_all(state_dir.join(d))
                 .with_context(|| format!("cannot create {}", state_dir.join(d).display()))?;
         }
@@ -645,6 +649,7 @@ impl Daemon {
                 if swept.elapsed() > Duration::from_secs(600) {
                     swept = Instant::now();
                     d.sweep_snapshots(SNAPSHOT_TTL);
+                    d.sweep_out(OUT_TTL);
                 }
             }
         });
@@ -736,6 +741,7 @@ impl Daemon {
                 hosts_tried: Vec::new(),
                 gpu_ids: Vec::new(),
                 exit_code: None,
+                out_bytes: None,
                 error: None,
                 error_kind: None,
                 submitted_at: now,
@@ -770,6 +776,53 @@ impl Daemon {
                 Ok(true)
             }
             Err(_) => Ok(false),
+        }
+    }
+
+    /// Where a job's `--out` files are kept until the CLI fetches them.
+    fn out_path(&self, id: &str) -> PathBuf {
+        self.state_dir.join("out").join(format!("{id}.tar"))
+    }
+
+    /// The job's `--out` archive, if it has one that wasn't fetched yet.
+    pub fn out_file(&self, id: &str) -> Result<PathBuf, ApiErr> {
+        self.lock().job(id)?;
+        let p = self.out_path(id);
+        if p.exists() {
+            Ok(p)
+        } else {
+            Err(ApiErr::new(
+                404,
+                "not_found",
+                format!(
+                    "job {id} has no --out files here (none matched, already fetched, or older than a day)"
+                ),
+            ))
+        }
+    }
+
+    /// Forget a job's `--out` archive (the CLI has it now).
+    pub fn delete_out(&self, id: &str) -> Result<(), ApiErr> {
+        let p = self.out_file(id)?;
+        let _ = std::fs::remove_file(p);
+        Ok(())
+    }
+
+    /// Delete `--out` archives older than `ttl`.
+    pub fn sweep_out(&self, ttl: Duration) {
+        let Ok(entries) = std::fs::read_dir(self.state_dir.join("out")) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ttl);
+            if old {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
 
@@ -1222,6 +1275,8 @@ impl Daemon {
             snapshot: job.spec.snapshot.as_deref(),
             push: false,
             cwd: job.spec.cwd.as_deref(),
+            out: &job.spec.out,
+            out_max: crate::outfiles::MAX_OUT,
         };
         let line = script::job_line(&jl);
         jl.push = jl.snapshot.is_some();
@@ -1231,6 +1286,8 @@ impl Daemon {
             .snapshot
             .as_deref()
             .and_then(|s| self.snapshot_path(s).ok());
+        // A file from an earlier attempt is stale.
+        let _ = std::fs::remove_file(self.out_path(&id));
         let outcome = loop {
             let log = match JobLog::open(&self.log_path(&id), self.cfg.max_log_mb * 1024 * 1024) {
                 Ok(f) => f,
@@ -1594,6 +1651,8 @@ impl Daemon {
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
         let mut watching = true;
+        let mut out: Option<OutRecv> = None;
+        let mut out_bytes = None;
         loop {
             if !sent {
                 break; // without its line the worker has nothing to run
@@ -1626,6 +1685,25 @@ impl Daemon {
                     Ev::Marker(Marker::Exit(code)) => {
                         exit = Some(code);
                         break;
+                    }
+                    Ev::Marker(Marker::OutBegin) => {
+                        out = Some(OutRecv::new(self.out_path(&id)));
+                    }
+                    Ev::Marker(Marker::Data(line)) => {
+                        if let Some(o) = out.as_mut() {
+                            o.add(&line);
+                        }
+                    }
+                    Ev::Marker(Marker::OutEnd(rc)) => {
+                        if let Some(o) = out.take() {
+                            match o.finish(rc) {
+                                Ok(n) => {
+                                    out_bytes = Some(n);
+                                    self.note(&id, &format!("[lb] --out: {n} bytes ready to fetch\n"));
+                                }
+                                Err(e) => self.note(&id, &format!("[lb] --out: {e}\n")),
+                            }
+                        }
                     }
                     Ev::Marker(Marker::BadLine) | Ev::Eof => break,
                     Ev::Marker(_) => {}
@@ -1672,6 +1750,10 @@ impl Daemon {
             Some(_) => (None, String::new()),
             None => (sess.exit_code().await, sess.stderr()),
         };
+        if let Some(o) = out {
+            // The attempt ended in the middle of sending them.
+            let _ = o.finish(-1);
+        }
         let reusable = exit.is_some() && stop.is_none();
         let outcome = Outcome {
             exit,
@@ -1679,6 +1761,7 @@ impl Daemon {
             transport_code,
             stderr,
             started,
+            out_bytes,
         };
         (outcome, reply, reusable)
     }
@@ -1764,6 +1847,7 @@ impl Daemon {
                 return;
             }
             job.exit_code = o.exit;
+            job.out_bytes = o.out_bytes;
             let mut notes = String::new();
             let mut requeue = false;
             let state = match (o.stop, o.exit) {
@@ -1878,6 +1962,7 @@ impl Daemon {
         };
         for id in dropped {
             let _ = std::fs::remove_file(self.log_path(&id));
+            let _ = std::fs::remove_file(self.out_path(&id));
         }
         let tmp = self.state_dir.join("jobs.json.tmp");
         match serde_json::to_vec(&jobs) {
@@ -2081,7 +2166,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// The state dir's own entries: (path, is_dir). Log files included.
 fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = vec![(state_dir.to_path_buf(), true)];
-    for d in ["logs", "mux", "snapshots"] {
+    for d in ["logs", "mux", "snapshots", "out"] {
         out.push((state_dir.join(d), true));
     }
     for f in ["jobs.json", "jobs.json.tmp"] {
@@ -2158,6 +2243,84 @@ fn restart_blocker(job: &Job, default_retries: u32) -> Option<(&'static str, Str
         ));
     }
     None
+}
+
+/// `--out` files arriving as base64 lines; written to `<path>.part` and
+/// moved to `path` when complete.
+struct OutRecv {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes: u64,
+    error: Option<String>,
+}
+
+impl OutRecv {
+    fn part(path: &Path) -> PathBuf {
+        path.with_extension("tar.part")
+    }
+
+    fn new(path: PathBuf) -> OutRecv {
+        let (file, error) = match std::fs::File::create(Self::part(&path)) {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, Some(format!("cannot store files: {e}"))),
+        };
+        OutRecv {
+            path,
+            file,
+            bytes: 0,
+            error,
+        }
+    }
+
+    fn add(&mut self, line: &str) {
+        use base64::Engine;
+        if self.error.is_some() {
+            return;
+        }
+        let res = base64::engine::general_purpose::STANDARD
+            .decode(line.trim())
+            .map_err(|e| format!("damaged data: {e}"))
+            .and_then(|raw| {
+                self.bytes += raw.len() as u64;
+                if self.bytes > crate::outfiles::MAX_OUT {
+                    return Err(format!(
+                        "over the limit of {} bytes; nothing kept",
+                        crate::outfiles::MAX_OUT
+                    ));
+                }
+                match self.file.as_mut() {
+                    Some(f) => f
+                        .write_all(&raw)
+                        .map_err(|e| format!("cannot store files: {e}")),
+                    None => Ok(()),
+                }
+            });
+        if let Err(e) = res {
+            self.error = Some(e);
+            self.file = None;
+        }
+    }
+
+    /// Keep the archive if tar exited 0 and every line arrived intact.
+    fn finish(mut self, tar_rc: i32) -> Result<u64, String> {
+        let part = Self::part(&self.path);
+        let kept = match (self.error.take(), self.file.take()) {
+            (Some(e), _) => Err(e),
+            (None, _) if tar_rc != 0 => {
+                Err(format!("tar failed (exit {tar_rc}); see the lines above"))
+            }
+            (None, Some(f)) => f
+                .sync_all()
+                .and_then(|()| std::fs::rename(&part, &self.path))
+                .map(|()| self.bytes)
+                .map_err(|e| format!("cannot store files: {e}")),
+            (None, None) => Err("cannot store files".into()),
+        };
+        if kept.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        kept
+    }
 }
 
 /// Send a file to a worker that reads it with `head -c`: its length line,
@@ -2284,6 +2447,16 @@ fn validate_spec(spec: &JobSpec) -> Result<(), ApiErr> {
     }
     if spec.shards == Some(0) {
         return Err(ApiErr::bad("shards must be at least 1"));
+    }
+    if spec.out.len() > 64 {
+        return Err(ApiErr::bad("at most 64 --out globs"));
+    }
+    for g in &spec.out {
+        if !is_relative_path(g) {
+            return Err(ApiErr::bad(format!(
+                "--out {g:?} must be a relative path or glob without '..'"
+            )));
+        }
     }
     if spec.snapshot.is_some() && spec.repo.is_some() {
         return Err(ApiErr::bad("a job takes a repo or a snapshot, not both"));

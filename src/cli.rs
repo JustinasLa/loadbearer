@@ -13,7 +13,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const GUIDE: &str = include_str!("../docs/AGENT_GUIDE.md");
 
@@ -100,6 +100,9 @@ pub enum Cmd {
     /// Show machines: status, cores, free slots, load.
     #[command(after_help = "Examples:\n  lb hosts\n  lb hosts --json")]
     Hosts,
+    /// Copy a job's --out files here (for jobs started with --detach); waits for the job.
+    #[command(after_help = "Examples:\n  lb fetch 1a2b3c4d\n  lb fetch 1a2b3c4d --out-dir results")]
+    Fetch(FetchArgs),
     /// Print a job's output; -f follows it until the job ends.
     #[command(after_help = "Examples:\n  lb logs 1a2b3c4d\n  lb logs 1a2b3c4d -f")]
     Logs(LogsArgs),
@@ -210,6 +213,12 @@ pub struct JobOpts {
     /// Send this git working tree (with uncommitted and untracked files) and run in it.
     #[arg(long, conflicts_with = "repo")]
     pub here: bool,
+    /// Copy files matching GLOB (from where the job started) back when it ends (repeatable).
+    #[arg(long, value_name = "GLOB")]
+    pub out: Vec<String>,
+    /// Where --out files go [default: .]. batch/shard/each use a subdir per job.
+    #[arg(long, value_name = "DIR", requires = "out")]
+    pub out_dir: Option<PathBuf>,
     /// Branch, tag or commit to check out (with --repo).
     #[arg(long, requires = "repo", value_name = "REV")]
     pub rev: Option<String>,
@@ -254,6 +263,7 @@ impl JobOpts {
             repo: self.repo.clone(),
             rev: self.rev.clone(),
             cache_key: self.cache_key.clone(),
+            out: self.out.clone(),
             timeout_secs: self.timeout,
             queue_timeout_secs: self.queue_timeout,
             retries: self.retries,
@@ -341,6 +351,14 @@ pub struct StatusArgs {
     pub all: bool,
     /// Show one job in detail.
     pub id: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct FetchArgs {
+    pub id: String,
+    /// Where the files go.
+    #[arg(long, value_name = "DIR", default_value = ".")]
+    pub out_dir: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -567,6 +585,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
         Cmd::Status(a) => status(&ctx, a).await,
         Cmd::Hosts => hosts(&ctx).await,
         Cmd::Logs(a) => logs(&ctx, a).await,
+        Cmd::Fetch(a) => fetch(&ctx, a).await,
         Cmd::Cancel { ids } => cancel(&ctx, ids).await,
         Cmd::Drain { host } => set_host(&ctx, &host, false).await,
         Cmd::Enable { host } => set_host(&ctx, &host, true).await,
@@ -722,6 +741,9 @@ struct JobOut<'a> {
     duration_secs: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<String>,
+    /// `--out` files copied back, as local paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    out_files: Vec<String>,
 }
 
 impl<'a> JobOut<'a> {
@@ -731,8 +753,70 @@ impl<'a> JobOut<'a> {
             priority: job.spec.priority(),
             duration_secs: job.duration_secs(),
             output,
+            out_files: Vec::new(),
         }
     }
+}
+
+/// Copy a finished job's `--out` files into `dir`; returns the local paths.
+async fn fetch_out(ctx: &Ctx, c: &Client, job: &Job, dir: &Path) -> R<Vec<String>> {
+    if job.out_bytes.is_none() {
+        if !ctx.json && !job.spec.out.is_empty() && job.exit_code.is_some() {
+            eprintln!(
+                "lb: job {} sent no --out files back (see `lb logs {}`)",
+                job.id, job.id
+            );
+        }
+        return Ok(Vec::new());
+    }
+    let tar = c.out(&job.id).await?.ok_or_else(|| {
+        Fail::new(
+            exit::FAILED,
+            format!(
+                "the --out files of job {} are gone from the daemon (already fetched, or older than a day)",
+                job.id
+            ),
+        )
+    })?;
+    let x = crate::outfiles::extract(&tar, dir).map_err(|e| {
+        Fail::new(
+            exit::FAILED,
+            format!("cannot unpack the --out files of job {}: {e}", job.id),
+        )
+    })?;
+    let _ = c.delete_out(&job.id).await;
+    for s in &x.skipped {
+        eprintln!("lb: skipped {s}");
+    }
+    if !ctx.json {
+        eprintln!(
+            "lb: copied {} file(s) ({}) from job {} to {}",
+            x.files.len(),
+            fmt_bytes(x.bytes),
+            job.id,
+            dir.display()
+        );
+    }
+    Ok(x.files
+        .iter()
+        .map(|f| dir.join(f).display().to_string())
+        .collect())
+}
+
+async fn fetch(ctx: &Ctx, a: FetchArgs) -> R<i32> {
+    let c = ctx.client()?;
+    let job = c.wait(&a.id).await?;
+    let files = fetch_out(ctx, &c, &job, &a.out_dir).await?;
+    if ctx.json {
+        print_json(&serde_json::json!({ "id": job.id, "out_files": files }));
+    }
+    if files.is_empty() {
+        return Err(Fail::new(
+            exit::FAILED,
+            format!("job {} has no --out files to fetch", job.id),
+        ));
+    }
+    Ok(exit::OK)
 }
 
 /// Job output goes to stdout, or to stderr when stdout carries the JSON.
@@ -877,10 +961,25 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
         }
     }
     let job = c.wait(&job.id).await?;
-    let code = job_exit_code(&job);
+    let mut code = job_exit_code(&job);
+    let mut out_files = Vec::new();
+    if !a.job.out.is_empty() {
+        let dir = a.job.out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        match fetch_out(ctx, &c, &job, &dir).await {
+            Ok(f) => out_files = f,
+            Err(f) => {
+                eprintln!("lb: {}", f.msg);
+                if code == exit::OK {
+                    code = f.code;
+                }
+            }
+        }
+    }
     if ctx.json {
         let output = tail(&read_all_log(&c, &job.id).await?);
-        print_json(&JobOut::new(&job, Some(output)));
+        let mut out = JobOut::new(&job, Some(output));
+        out.out_files = out_files;
+        print_json(&out);
     } else {
         eprintln!("lb: {}", job_summary(&job));
     }
@@ -924,7 +1023,8 @@ async fn batch(ctx: &Ctx, a: BatchArgs) -> R<i32> {
     }
     let mut specs: Vec<JobSpec> = lines.into_iter().map(|l| a.job.spec(l)).collect();
     send_here(ctx, &ctx.client()?, &a.job, &mut specs).await?;
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("{i}")).await
+    let out = out_dirs(&a.job, |i, _| format!("job-{i}"));
+    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("{i}"), out).await
 }
 
 async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
@@ -978,7 +1078,8 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
         eprintln!("lb: {n} shards");
     }
     send_here(ctx, &c, &a.job, &mut specs).await?;
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}")).await
+    let out = out_dirs(&a.job, |i, _| format!("shard-{i}"));
+    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}"), out).await
 }
 
 /// RAM a `--mem` job can count on there now (what the scheduler checks).
@@ -1027,9 +1128,16 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
         })
         .collect();
     send_here(ctx, &c, &a.job, &mut specs).await?;
-    submit_and_wait(ctx, specs, a.quiet, |_, j| {
-        j.host.clone().unwrap_or_default()
-    })
+    let out = out_dirs(&a.job, |_, j| {
+        j.spec.requires.last().cloned().unwrap_or_default()
+    });
+    submit_and_wait(
+        ctx,
+        specs,
+        a.quiet,
+        |_, j| j.host.clone().unwrap_or_default(),
+        out,
+    )
     .await
 }
 
@@ -1055,6 +1163,21 @@ struct SummaryJob {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     output: String,
+    /// `--out` files copied back, as local paths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    out_files: Vec<String>,
+}
+
+/// Where each job of a batch/shard/each puts its `--out` files: its own
+/// subdir of `--out-dir`, so jobs never overwrite each other's files.
+type OutDirs = Option<Box<dyn Fn(usize, &Job) -> PathBuf>>;
+
+fn out_dirs(opts: &JobOpts, sub: impl Fn(usize, &Job) -> String + 'static) -> OutDirs {
+    if opts.out.is_empty() {
+        return None;
+    }
+    let base = opts.out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    Some(Box::new(move |i, j| base.join(sub(i, j))))
 }
 
 /// Submit jobs, stream their output with a `[label@host]` prefix, wait for all
@@ -1064,6 +1187,7 @@ async fn submit_and_wait(
     specs: Vec<JobSpec>,
     quiet: bool,
     label: impl Fn(usize, &Job) -> String,
+    out_dir: OutDirs,
 ) -> R<i32> {
     let c = ctx.client()?;
     // One request: either every job is queued or none is.
@@ -1078,6 +1202,8 @@ async fn submit_and_wait(
     let mut partial: Vec<Vec<u8>> = vec![Vec::new(); n];
     let mut outputs: Vec<Vec<u8>> = vec![Vec::new(); n];
     let mut done = vec![false; n];
+    let mut out_files: Vec<Vec<String>> = vec![Vec::new(); n];
+    let mut out_failed = false;
     let mut cancelled = false;
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     while done.iter().any(|d| !d) {
@@ -1125,6 +1251,15 @@ async fn submit_and_wait(
                     let prefix = line_prefix(&label(i, &jobs[i]), jobs[i].host.as_deref());
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
                 }
+                if let Some(dir) = &out_dir {
+                    match fetch_out(ctx, &c, &jobs[i], &dir(i, &jobs[i])).await {
+                        Ok(f) => out_files[i] = f,
+                        Err(f) => {
+                            eprintln!("lb: {}", f.msg);
+                            out_failed = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1132,7 +1267,7 @@ async fn submit_and_wait(
         .iter()
         .filter(|j| j.state == JobState::Succeeded)
         .count();
-    let ok = succeeded == n;
+    let ok = succeeded == n && !out_failed;
     if ctx.json {
         let summary = Summary {
             ok,
@@ -1152,6 +1287,7 @@ async fn submit_and_wait(
                     command: j.spec.command.clone(),
                     error: j.error.clone(),
                     output: tail(&outputs[i]),
+                    out_files: std::mem::take(&mut out_files[i]),
                 })
                 .collect(),
         };
