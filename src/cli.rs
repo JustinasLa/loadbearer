@@ -1021,10 +1021,11 @@ async fn batch(ctx: &Ctx, a: BatchArgs) -> R<i32> {
     if lines.is_empty() {
         return Err(Fail::new(exit::USAGE, "the batch file has no commands"));
     }
+    let c = ctx.client()?;
     let mut specs: Vec<JobSpec> = lines.into_iter().map(|l| a.job.spec(l)).collect();
-    send_here(ctx, &ctx.client()?, &a.job, &mut specs).await?;
+    send_here(ctx, &c, &a.job, &mut specs).await?;
     let out = out_dirs(&a.job, |i, _| format!("job-{i}"));
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("{i}"), out).await
+    submit_and_wait(ctx, &c, specs, a.quiet, |i, _| format!("{i}"), out).await
 }
 
 async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
@@ -1079,7 +1080,7 @@ async fn shard(ctx: &Ctx, a: ShardArgs) -> R<i32> {
     }
     send_here(ctx, &c, &a.job, &mut specs).await?;
     let out = out_dirs(&a.job, |i, _| format!("shard-{i}"));
-    submit_and_wait(ctx, specs, a.quiet, |i, _| format!("shard {i}"), out).await
+    submit_and_wait(ctx, &c, specs, a.quiet, |i, _| format!("shard {i}"), out).await
 }
 
 /// RAM a `--mem` job can count on there now (what the scheduler checks).
@@ -1133,6 +1134,7 @@ async fn each(ctx: &Ctx, a: EachArgs) -> R<i32> {
     });
     submit_and_wait(
         ctx,
+        &c,
         specs,
         a.quiet,
         |_, j| j.host.clone().unwrap_or_default(),
@@ -1184,12 +1186,12 @@ fn out_dirs(opts: &JobOpts, sub: impl Fn(usize, &Job) -> String + 'static) -> Ou
 /// of them and print a summary.
 async fn submit_and_wait(
     ctx: &Ctx,
+    c: &Client,
     specs: Vec<JobSpec>,
     quiet: bool,
     label: impl Fn(usize, &Job) -> String,
     out_dir: OutDirs,
 ) -> R<i32> {
-    let c = ctx.client()?;
     // One request: either every job is queued or none is.
     let mut jobs: Vec<Job> = c.submit_many(&specs).await?;
     let n = jobs.len();
@@ -1252,7 +1254,7 @@ async fn submit_and_wait(
                     emit_lines(ctx.json, &prefix, &mut partial[i], true);
                 }
                 if let Some(dir) = &out_dir {
-                    match fetch_out(ctx, &c, &jobs[i], &dir(i, &jobs[i])).await {
+                    match fetch_out(ctx, c, &jobs[i], &dir(i, &jobs[i])).await {
                         Ok(f) => out_files[i] = f,
                         Err(f) => {
                             eprintln!("lb: {}", f.msg);
@@ -1332,14 +1334,22 @@ fn line_prefix(label: &str, host: Option<&str>) -> String {
 }
 
 fn emit_lines(json: bool, prefix: &str, buf: &mut Vec<u8>, flush_all: bool) {
-    let mut out = Vec::new();
-    while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
-        out.extend_from_slice(prefix.as_bytes());
-        out.extend(buf.drain(..=nl));
+    let p = prefix.as_bytes();
+    let mut out = Vec::with_capacity(buf.len() + p.len() * 8);
+    let mut start = 0;
+    while let Some(rel) = buf[start..].iter().position(|b| *b == b'\n') {
+        let end = start + rel + 1;
+        out.extend_from_slice(p);
+        out.extend_from_slice(&buf[start..end]);
+        start = end;
+    }
+    if start > 0 {
+        buf.drain(..start);
     }
     if flush_all && !buf.is_empty() {
-        out.extend_from_slice(prefix.as_bytes());
-        out.append(buf);
+        out.extend_from_slice(p);
+        out.extend_from_slice(buf);
+        buf.clear();
         out.push(b'\n');
     }
     if !out.is_empty() {
@@ -1459,7 +1469,12 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
 
 async fn hosts(ctx: &Ctx) -> R<i32> {
     let c = ctx.client()?;
-    let hs = c.hosts().await?;
+    let (hs, health) = if ctx.json {
+        (c.hosts().await?, None)
+    } else {
+        let (hs, h) = tokio::join!(c.hosts(), c.health());
+        (hs?, h.ok())
+    };
     if ctx.json {
         print_json(&hs);
         return Ok(exit::OK);
@@ -1523,7 +1538,7 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
     }
     let header = "HOST STATUS OS CORES SLOTS USED FREE BUSY MEM_FREE DISK_FREE GPU TOOLS NOTE";
     print_table(&header.split(' ').collect::<Vec<_>>(), rows);
-    if let Ok(h) = c.health().await
+    if let Some(h) = health
         && let (Some(dir), Some(free)) = (h["state_dir"].as_str(), h["state_dir_free_mb"].as_u64())
     {
         println!("daemon state dir {dir}: {} free", gb(Some(free)));

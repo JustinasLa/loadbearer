@@ -11,7 +11,7 @@ use crate::script::{self, JobLine, Marker, WorkerScript};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -266,14 +266,6 @@ impl HostRt {
         !self.gpus_held.contains(&idx) && !self.gpu_busy_elsewhere(idx)
     }
 
-    /// Free GPUs with at least `min_mb` of memory (unknown sizes count).
-    fn free_gpus(&self, min_mb: u64) -> Vec<u32> {
-        self.gpu_ids()
-            .into_iter()
-            .filter(|&i| self.gpu_free(i) && GpuView::fits(self.gpu_mem(i), min_mb))
-            .collect()
-    }
-
     /// Memory promised to `--mem` jobs that the last probe can't be trusted
     /// to show yet (see [`scheduler::mem_free_for_jobs`]).
     fn mem_unsettled(&self) -> u64 {
@@ -439,13 +431,29 @@ impl HostRt {
     }
 }
 
+/// Queue ordering key: higher priority first, then older first, then in
+/// submission order (which breaks ties within a batch).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct QueueKey {
+    priority: std::cmp::Reverse<Priority>,
+    submitted_at: u64,
+    seq: u64,
+    id: String,
+}
+
 struct Inner {
     hosts: Vec<HostRt>,
     jobs: HashMap<String, Job>,
     order: Vec<String>,
-    /// Queued job ids in the order they are tried: see [`Inner::queue_before`].
-    queue: VecDeque<String>,
+    /// Monotonic submission sequence per job id (for O(log N) queue ordering).
+    submit_seq: HashMap<String, u64>,
+    next_seq: u64,
+    /// Queued jobs in the order they are tried: O(log N) insert/remove.
+    queue: BTreeSet<QueueKey>,
     stops: HashMap<String, watch::Sender<Option<Stop>>>,
+    /// Per-job notification channels for active jobs so waiting clients only
+    /// wake for their own job instead of every log write across the daemon.
+    job_events: HashMap<String, watch::Sender<u64>>,
     dirty: bool,
     /// Log sizes of jobs this daemon has written to, so waiting readers
     /// don't have to stat files.
@@ -471,33 +479,41 @@ impl Inner {
             .ok_or_else(|| ApiErr::not_found("job", id))
     }
 
-    /// Does queued job `a` go before queued job `b`? Higher priority first,
-    /// then older first, then in submission order (which breaks ties within a
-    /// batch). The key only uses persisted fields, so a restart rebuilds the
-    /// same order.
-    fn queue_before(&self, a: &str, b: &str) -> bool {
-        let key = |id: &str| {
-            self.jobs
-                .get(id)
-                .map(|j| (std::cmp::Reverse(j.spec.priority()), j.submitted_at))
-        };
-        match key(a).cmp(&key(b)) {
-            std::cmp::Ordering::Equal => {
-                let pos = |id: &str| self.order.iter().position(|o| o == id);
-                pos(a) < pos(b)
-            }
-            o => o.is_lt(),
+    fn queue_key(&self, id: &str) -> Option<QueueKey> {
+        let j = self.jobs.get(id)?;
+        let seq = self.submit_seq.get(id).copied().unwrap_or(u64::MAX);
+        Some(QueueKey {
+            priority: std::cmp::Reverse(j.spec.priority()),
+            submitted_at: j.submitted_at,
+            seq,
+            id: id.to_string(),
+        })
+    }
+
+    /// Put a job into the queue at its place in O(log N).
+    fn enqueue(&mut self, id: String) {
+        if let Some(key) = self.queue_key(&id) {
+            self.queue.insert(key);
         }
     }
 
-    /// Put a job into the queue at its place (searching from the back, since
-    /// new jobs usually go last).
-    fn enqueue(&mut self, id: String) {
-        let mut at = self.queue.len();
-        while at > 0 && self.queue_before(&id, &self.queue[at - 1]) {
-            at -= 1;
+    /// Remove a job from the queue in O(log N).
+    fn dequeue(&mut self, id: &str) {
+        if let Some(key) = self.queue_key(id) {
+            self.queue.remove(&key);
         }
-        self.queue.insert(at, id);
+    }
+
+    /// Notify clients waiting on a specific job. Drops the channel once done.
+    fn notify_job(&mut self, id: &str) {
+        let done = self.jobs.get(id).is_some_and(|j| j.state.is_done());
+        if done {
+            if let Some(tx) = self.job_events.remove(id) {
+                tx.send_modify(|v| *v = v.wrapping_add(1));
+            }
+        } else if let Some(tx) = self.job_events.get(id) {
+            tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 
     /// Every job, oldest first.
@@ -509,6 +525,15 @@ impl Inner {
     }
 }
 
+type DiskCache = Option<(Instant, Option<(u64, u64)>)>;
+
+struct SpawnAttempt {
+    id: String,
+    hi: usize,
+    worker: Option<IdleWorker>,
+    stop_rx: watch::Receiver<Option<Stop>>,
+}
+
 pub struct Daemon {
     pub cfg: Config,
     pub state_dir: PathBuf,
@@ -517,8 +542,10 @@ pub struct Daemon {
     inner: Mutex<Inner>,
     wake: Notify,
     seq: AtomicU64,
-    /// Bumped whenever a job's state or log changes; long-polls wait on it.
+    /// Bumped whenever any job's state or log changes; `/watch` and `shutdown` wait on it.
     events: watch::Sender<u64>,
+    /// Cached `df` result for `state_dir` so `/health` doesn't fork on every call.
+    disk_cache: Mutex<DiskCache>,
 }
 
 #[derive(Default)]
@@ -587,8 +614,11 @@ impl Daemon {
             hosts,
             jobs: HashMap::new(),
             order: Vec::new(),
-            queue: VecDeque::new(),
+            submit_seq: HashMap::new(),
+            next_seq: 0,
+            queue: BTreeSet::new(),
             stops: HashMap::new(),
+            job_events: HashMap::new(),
             dirty: false,
             log_len: HashMap::new(),
             expiry_checked: 0,
@@ -606,6 +636,7 @@ impl Daemon {
             wake: Notify::new(),
             seq: AtomicU64::new(0),
             events: watch::channel(0).0,
+            disk_cache: Mutex::new(None),
         }))
     }
 
@@ -748,6 +779,9 @@ impl Daemon {
                 started_at: None,
                 finished_at: None,
             };
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            inner.submit_seq.insert(id.clone(), seq);
             inner.jobs.insert(id.clone(), job.clone());
             inner.order.push(id.clone());
             inner.enqueue(id);
@@ -879,13 +913,14 @@ impl Daemon {
         let job = inner.job(id)?.clone();
         match job.state {
             JobState::Queued => {
-                inner.queue.retain(|q| q != id);
+                inner.dequeue(id);
                 self.note_locked(&mut inner, id, "[lb] cancelled while queued\n");
                 let j = inner.jobs.get_mut(id).expect("present");
                 j.state = JobState::Cancelled;
                 j.finished_at = Some(now_ms());
                 let j = j.clone();
                 inner.dirty = true;
+                inner.notify_job(id);
                 drop(inner);
                 self.bump();
                 Ok(j)
@@ -925,6 +960,44 @@ impl Daemon {
         Ok(info)
     }
 
+    /// Free and total MB on `state_dir`'s filesystem, cached for 5 seconds so
+    /// `/health` doesn't fork `df` on every call.
+    pub async fn state_disk(&self) -> Option<(u64, u64)> {
+        {
+            let cache = self.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, val)) = *cache
+                && at.elapsed() < Duration::from_secs(5)
+            {
+                return val;
+            }
+        }
+        let val = probe::local_disk(&self.state_dir).await;
+        *self.disk_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), val));
+        val
+    }
+
+    /// Does `id` have new log bytes past `offset`, has it finished, or has its
+    /// state moved away from `state`? Single lock, no file read.
+    pub fn log_ready(&self, id: &str, offset: u64, state: Option<&str>) -> Result<bool, ApiErr> {
+        let mut inner = self.lock();
+        let j = inner.job(id)?;
+        let j_state = j.state;
+        if j_state.is_done() || state.is_some_and(|s| s != j_state.as_str()) {
+            return Ok(true);
+        }
+        let len = match inner.log_len.get(id).copied() {
+            Some(l) => l,
+            None => {
+                let l = std::fs::metadata(self.log_path(id))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                inner.log_len.insert(id.to_string(), l);
+                l
+            }
+        };
+        Ok(len > offset)
+    }
+
     /// Up to `MAX_LOG_CHUNK` log bytes from `offset`.
     pub fn read_log(&self, id: &str, offset: u64) -> Result<LogRead, ApiErr> {
         let (state, host, known) = {
@@ -932,6 +1005,29 @@ impl Daemon {
             let j = inner.job(id)?;
             (j.state, j.host.clone(), inner.log_len.get(id).copied())
         };
+        self.read_log_file(id, offset, state, host, known)
+    }
+
+    /// Read a job's log chunk and its current `Job` snapshot under one lock.
+    pub fn read_log_and_job(&self, id: &str, offset: u64) -> Result<(LogRead, Job), ApiErr> {
+        let (job, known) = {
+            let inner = self.lock();
+            let j = inner.job(id)?.clone();
+            let known = inner.log_len.get(id).copied();
+            (j, known)
+        };
+        let read = self.read_log_file(id, offset, job.state, job.host.clone(), known)?;
+        Ok((read, job))
+    }
+
+    fn read_log_file(
+        &self,
+        id: &str,
+        offset: u64,
+        state: JobState,
+        host: Option<String>,
+        known: Option<u64>,
+    ) -> Result<LogRead, ApiErr> {
         let path = self.log_path(id);
         let len = known.unwrap_or_else(|| std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
         let mut data = Vec::new();
@@ -954,16 +1050,21 @@ impl Daemon {
     /// Which of these (job, offset) pairs have something new: more log, or
     /// a finished job. Cheap, so many waiting readers can ask after every change.
     pub fn changed(&self, items: &[(&str, u64)]) -> Result<Vec<usize>, ApiErr> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         let mut out = Vec::new();
         for (i, (id, offset)) in items.iter().enumerate() {
-            let j = inner.job(id)?;
-            let len = inner.log_len.get(*id).copied().unwrap_or_else(|| {
-                std::fs::metadata(self.log_path(id))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            });
-            if len > *offset || j.state.is_done() {
+            let done = inner.job(id)?.state.is_done();
+            let len = match inner.log_len.get(*id).copied() {
+                Some(l) => l,
+                None => {
+                    let l = std::fs::metadata(self.log_path(id))
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    inner.log_len.insert((*id).to_string(), l);
+                    l
+                }
+            };
+            if len > *offset || done {
                 out.push(i);
             }
         }
@@ -973,6 +1074,19 @@ impl Daemon {
     /// A receiver that changes whenever any job's state or log does.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.events.subscribe()
+    }
+
+    /// A receiver that only changes for this one job.
+    pub fn subscribe_job(&self, id: &str) -> Result<watch::Receiver<u64>, ApiErr> {
+        let mut inner = self.lock();
+        if inner.job(id)?.state.is_done() {
+            return Ok(watch::channel(0).1);
+        }
+        Ok(inner
+            .job_events
+            .entry(id.to_string())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe())
     }
 
     fn bump(&self) {
@@ -1079,119 +1193,183 @@ impl Daemon {
     }
 
     fn dispatch_once(self: &Arc<Self>) {
-        let mut guard = self.lock();
-        let inner = &mut *guard;
-        if inner.queue.is_empty() || inner.stopping {
-            return;
-        }
-        let now = now_ms();
-        // Queue timeouts only need a look about once a second.
-        let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000;
-        if check_expiry {
-            inner.expiry_checked = now;
-        }
-        let has_room = |hosts: &[HostRt]| {
-            hosts.iter().any(|h| {
-                let v = h.view();
-                v.schedulable && v.free() > 0
-            })
-        };
-        let mut room = has_room(&inner.hosts);
+        let mut to_spawn: Vec<SpawnAttempt> = Vec::new();
         let mut changed = false;
-        // The queue is in priority order (see `Inner::queue_before`) and a job
-        // that doesn't fit yet doesn't stop the jobs behind it. Without a guard
-        // that lets a wide job (say --cpus 8) wait forever: each slot that frees
-        // goes to a small job further back. So a job that has to wait claims
-        // its cpus, GPUs and memory on every host it could ever run on, and jobs of
-        // *lower* priority only start in the room left after those claims.
-        // Jobs of the same priority still fill gaps around it, as before, and
-        // nothing running is ever stopped.
-        // claims[host][priority] = what waiting jobs hold back there.
-        let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
-        let mut waiting = VecDeque::with_capacity(inner.queue.len());
-        while let Some(id) = inner.queue.pop_front() {
-            if !room && !check_expiry {
-                // Every host is full: the rest of the queue waits too.
-                waiting.push_back(id);
-                waiting.append(&mut inner.queue);
-                break;
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if inner.queue.is_empty() || inner.stopping {
+                return;
             }
-            let Some(job) = inner.jobs.get_mut(&id) else {
-                continue;
-            };
-            let prio = job.spec.priority() as usize;
-            let demand = demand(&job.spec, &job.hosts_tried);
-            let picked = if room {
-                let mut views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
-                for (v, c) in views.iter_mut().zip(&claims) {
-                    for c in &c[prio + 1..] {
-                        v.hold_back(c.cpus, c.gpus, c.mem_mb);
+            let now = now_ms();
+            // Queue timeouts only need a look about once a second.
+            let check_expiry = now.saturating_sub(inner.expiry_checked) >= 1000;
+            if check_expiry {
+                inner.expiry_checked = now;
+            }
+            let gpu_ids_per_host: Vec<Vec<u32>> = inner.hosts.iter().map(|h| h.gpu_ids()).collect();
+            let mut base_views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
+            let mut room = base_views.iter().any(|v| v.schedulable && v.free() > 0);
+            if !room && !check_expiry {
+                return;
+            }
+            // The queue is in priority order (see `QueueKey`) and a job that
+            // doesn't fit yet doesn't stop the jobs behind it. Without a guard
+            // that lets a wide job (say --cpus 8) wait forever: each slot that
+            // frees goes to a small job further back. So a job that has to wait
+            // claims its cpus, GPUs and memory on every host it could ever run
+            // on, and jobs of *lower* priority only start in the room left after
+            // those claims. Jobs of the same priority still fill gaps around it,
+            // as before, and nothing running is ever stopped.
+            // claims[host][priority] = what waiting jobs hold back there.
+            let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
+            let mut prio_claimed = [false; Priority::ALL.len()];
+            let mut scratch_views: Vec<HostView> = Vec::new();
+            let mut picks: Vec<(usize, String, Vec<u32>)> = Vec::new();
+            let mut changed_ids: Vec<String> = Vec::new();
+            let mut queue = std::mem::take(&mut inner.queue);
+            let mut waiting = BTreeSet::new();
+            while let Some(key) = queue.pop_first() {
+                if !room && !check_expiry {
+                    // Every host is full: the rest of the queue waits too.
+                    waiting.insert(key);
+                    if waiting.len() < queue.len() {
+                        queue.extend(waiting);
+                        waiting = queue;
+                    } else {
+                        waiting.extend(queue);
                     }
+                    break;
                 }
-                scheduler::pick(&views, &demand)
-            } else {
-                None
-            };
-            let Some(hi) = picked else {
-                if check_expiry
-                    && let Some(t) = job.spec.queue_timeout_secs
-                    && now.saturating_sub(job.submitted_at) > t * 1000
-                {
-                    job.state = JobState::Error;
-                    job.error_kind = Some("no_eligible_host".into());
-                    job.error = Some("no eligible host had room before the queue timeout".into());
-                    job.finished_at = Some(now);
-                    changed = true;
+                let Some(job) = inner.jobs.get_mut(&key.id) else {
+                    continue;
+                };
+                let prio = job.spec.priority() as usize;
+                let demand = demand(&job.spec, &job.hosts_tried);
+                let picked = if room {
+                    let has_higher = prio_claimed[prio + 1..].iter().any(|&b| b);
+                    if has_higher {
+                        scratch_views.clear();
+                        scratch_views.extend(base_views.iter().cloned());
+                        for (v, c) in scratch_views.iter_mut().zip(&claims) {
+                            for c in &c[prio + 1..] {
+                                if c.cpus > 0 || c.gpus > 0 || c.mem_mb > 0 {
+                                    v.hold_back(c.cpus, c.gpus, c.mem_mb);
+                                }
+                            }
+                        }
+                        scheduler::pick(&scratch_views, &demand)
+                    } else {
+                        scheduler::pick(&base_views, &demand)
+                    }
                 } else {
-                    for (h, c) in inner.hosts.iter().zip(claims.iter_mut()) {
-                        if h.view().could_fit(&demand) {
-                            let c = &mut c[prio];
-                            c.cpus = c.cpus.saturating_add(demand.cpus);
-                            c.gpus = c.gpus.saturating_add(demand.gpus);
-                            c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
+                    None
+                };
+                let Some(hi) = picked else {
+                    if check_expiry
+                        && let Some(t) = job.spec.queue_timeout_secs
+                        && now.saturating_sub(job.submitted_at) > t * 1000
+                    {
+                        job.state = JobState::Error;
+                        job.error_kind = Some("no_eligible_host".into());
+                        job.error =
+                            Some("no eligible host had room before the queue timeout".into());
+                        job.finished_at = Some(now);
+                        changed_ids.push(key.id);
+                    } else {
+                        let mut any_claim = false;
+                        for (v, c) in base_views.iter().zip(claims.iter_mut()) {
+                            if v.could_fit(&demand) {
+                                let c = &mut c[prio];
+                                c.cpus = c.cpus.saturating_add(demand.cpus);
+                                c.gpus = c.gpus.saturating_add(demand.gpus);
+                                c.mem_mb = c.mem_mb.saturating_add(demand.mem_mb);
+                                any_claim = true;
+                            }
+                        }
+                        if any_claim {
+                            prio_claimed[prio] = true;
+                        }
+                        waiting.insert(key);
+                    }
+                    continue;
+                };
+                let cpus = job.spec.cpus();
+                let need_gpus = job.spec.gpus() as usize;
+                let gpu_mem = job.spec.gpu_mem_mb();
+                let mem_mb = job.spec.mem_mb();
+                let v = &mut base_views[hi];
+                v.used += cpus;
+                v.mem_free_mb = v.mem_free_mb.saturating_sub(mem_mb);
+                let mut gpus = Vec::with_capacity(need_gpus);
+                if need_gpus > 0 {
+                    for (gv, &idx) in v.gpus.iter_mut().zip(&gpu_ids_per_host[hi]) {
+                        if gv.free && GpuView::fits(gv.mem_mb, gpu_mem) {
+                            gv.free = false;
+                            gpus.push(idx);
+                            if gpus.len() == need_gpus {
+                                break;
+                            }
                         }
                     }
-                    waiting.push_back(id);
                 }
-                continue;
-            };
-            let host = &mut inner.hosts[hi];
-            host.used += job.spec.cpus();
-            host.running += 1;
-            let gpus: Vec<u32> = host
-                .free_gpus(job.spec.gpu_mem_mb())
-                .into_iter()
-                .take(job.spec.gpus() as usize)
-                .collect();
-            host.gpus_held.extend(&gpus);
-            job.gpu_ids = gpus;
-            if job.spec.mem_mb() > 0 {
-                host.mem_holds.push(MemHold {
-                    job: id.clone(),
-                    mb: job.spec.mem_mb(),
-                    since: Instant::now(),
+                let host_name = v.name.to_string();
+                job.gpu_ids = gpus.clone();
+                job.state = JobState::Running;
+                job.host = Some(host_name.clone());
+                job.attempts += 1;
+                job.hosts_tried.push(host_name);
+                if job.started_at.is_none() {
+                    job.started_at = Some(now);
+                }
+                changed_ids.push(key.id.clone());
+                picks.push((hi, key.id, gpus));
+                room = base_views.iter().any(|v| v.schedulable && v.free() > 0);
+            }
+            drop(scratch_views);
+            drop(base_views);
+            inner.queue = waiting;
+            let now_inst = Instant::now();
+            for (hi, id, gpus) in picks {
+                let (cpus, mem_mb) = {
+                    let j = &inner.jobs[&id];
+                    (j.spec.cpus(), j.spec.mem_mb())
+                };
+                let host = &mut inner.hosts[hi];
+                host.used += cpus;
+                host.running += 1;
+                host.gpus_held.extend(&gpus);
+                if mem_mb > 0 {
+                    host.mem_holds.push(MemHold {
+                        job: id.clone(),
+                        mb: mem_mb,
+                        since: now_inst,
+                    });
+                }
+                let worker = host.idle.pop();
+                let (tx, rx) = watch::channel(None);
+                inner.stops.insert(id.clone(), tx);
+                to_spawn.push(SpawnAttempt {
+                    id,
+                    hi,
+                    worker,
+                    stop_rx: rx,
                 });
             }
-            let worker = host.idle.pop();
-            let (tx, rx) = watch::channel(None);
-            inner.stops.insert(id.clone(), tx);
-            job.state = JobState::Running;
-            job.host = Some(host.cfg.name.clone());
-            job.attempts += 1;
-            job.hosts_tried.push(host.cfg.name.clone());
-            if job.started_at.is_none() {
-                job.started_at = Some(now);
+            if !changed_ids.is_empty() {
+                changed = true;
+                inner.dirty = true;
+                for id in &changed_ids {
+                    inner.notify_job(id);
+                }
             }
-            changed = true;
-            room = has_room(&inner.hosts);
-            let d = self.clone();
-            tokio::spawn(async move { d.run_attempt(id, hi, worker, rx).await });
         }
-        inner.queue = waiting;
         if changed {
-            inner.dirty = true;
-            drop(guard);
             self.bump();
+        }
+        for s in to_spawn {
+            let d = self.clone();
+            tokio::spawn(async move { d.run_attempt(s.id, s.hi, s.worker, s.stop_rx).await });
         }
     }
 
@@ -1209,7 +1387,11 @@ impl Daemon {
     }
 
     fn note(&self, id: &str, text: &str) {
-        self.note_locked(&mut self.lock(), id, text);
+        {
+            let mut inner = self.lock();
+            self.note_locked(&mut inner, id, text);
+            inner.notify_job(id);
+        }
         self.bump();
     }
 
@@ -1226,7 +1408,11 @@ impl Daemon {
 
     /// A worker wrote `n` bytes to the job's log.
     fn log_grew(&self, id: &str, n: usize) {
-        Self::grow(&mut self.lock(), &self.log_path(id), id, n);
+        {
+            let mut inner = self.lock();
+            Self::grow(&mut inner, &self.log_path(id), id, n);
+            inner.notify_job(id);
+        }
         self.bump();
     }
 
@@ -1842,6 +2028,7 @@ impl Daemon {
                     host.cfg.name
                 );
                 self.note_locked(inner, id, &note);
+                inner.notify_job(id);
                 drop(guard);
                 self.bump();
                 return;
@@ -1907,6 +2094,7 @@ impl Daemon {
                 inner.enqueue(id.to_string());
             }
             inner.dirty = true;
+            inner.notify_job(id);
         }
         self.bump();
         if o.exit.is_none() {
@@ -1941,6 +2129,8 @@ impl Daemon {
             for id in &dropped {
                 inner.jobs.remove(id);
                 inner.log_len.remove(id);
+                inner.submit_seq.remove(id);
+                inner.job_events.remove(id);
             }
             let Inner {
                 jobs,
@@ -2053,6 +2243,7 @@ impl Daemon {
                 ),
             };
             self.note_locked(&mut inner, &id, &note);
+            inner.notify_job(&id);
             (hi, host_name, rerun)
         };
         self.bump();
@@ -2114,12 +2305,17 @@ impl Daemon {
             .jobs
             .get(id)
             .is_some_and(|j| j.state == JobState::Queued);
-        if !queued || inner.queue.iter().any(|q| q == id) {
+        if !queued
+            || inner
+                .queue_key(id)
+                .is_some_and(|k| inner.queue.contains(&k))
+        {
             return;
         }
         self.note_locked(&mut inner, id, "[lb] requeued after the daemon restart\n");
         inner.enqueue(id.to_string());
         inner.dirty = true;
+        inner.notify_job(id);
         drop(inner);
         self.bump();
         self.wake.notify_one();
@@ -2353,6 +2549,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
         return;
     };
     for mut job in jobs {
+        let mut queue_it = false;
         match job.state {
             JobState::Queued if !job.spec.secrets.is_empty() => {
                 // Its --secret values were never written down, so it can't run.
@@ -2361,7 +2558,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
                 job.error = Some(SECRETS_LOST.into());
                 job.finished_at = Some(now_ms());
             }
-            JobState::Queued => inner.queue.push_back(job.id.clone()),
+            JobState::Queued => queue_it = true,
             JobState::Running => {
                 // Its old attempt may still be running: `recover` kills it,
                 // then queues the job again if it may run again.
@@ -2379,16 +2576,16 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
             }
             _ => {}
         }
-        inner.order.push(job.id.clone());
-        inner.jobs.insert(job.id.clone(), job);
+        let id = job.id.clone();
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.submit_seq.insert(id.clone(), seq);
+        inner.order.push(id.clone());
+        inner.jobs.insert(id.clone(), job);
+        if queue_it {
+            inner.enqueue(id);
+        }
     }
-    // The ids came in submission order; a stable sort on the rest of the key
-    // gives the same order as `Inner::queue_before`.
-    let Inner { queue, jobs, .. } = inner;
-    queue.make_contiguous().sort_by_key(|id| {
-        let j = &jobs[id];
-        (std::cmp::Reverse(j.spec.priority()), j.submitted_at)
-    });
 }
 
 /// What the scheduler needs to know about a job.
@@ -2533,7 +2730,7 @@ mod tests {
             inner
                 .queue
                 .iter()
-                .map(|id| inner.jobs[id].spec.command.clone())
+                .map(|k| inner.jobs[&k.id].spec.command.clone())
                 .collect()
         };
         assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);
@@ -2541,7 +2738,8 @@ mod tests {
         // neighbours), not to the very front.
         {
             let mut inner = d.lock();
-            let e = inner.queue.remove(1).unwrap();
+            let e = inner.queue.iter().nth(1).unwrap().id.clone();
+            inner.dequeue(&e);
             inner.enqueue(e);
         }
         assert_eq!(names(&d), ["c", "e", "g", "b", "d", "a", "f"]);

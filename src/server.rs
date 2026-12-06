@@ -94,7 +94,7 @@ async fn auth(State(d): D, req: Request, next: Next) -> Response {
 }
 
 async fn health(State(d): D) -> Json<serde_json::Value> {
-    let disk = crate::probe::local_disk(&d.state_dir).await;
+    let disk = d.state_disk().await;
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -136,6 +136,14 @@ impl News {
         }
     }
 
+    fn for_job(d: &Daemon, id: &str, wait_ms: u64) -> Res<News> {
+        Ok(News {
+            rx: d.subscribe_job(id)?,
+            until: Instant::now() + Duration::from_millis(wait_ms.min(MAX_WAIT_MS)),
+            wait: wait_ms > 0,
+        })
+    }
+
     /// Call before looking at the daemon, so a change during the look counts.
     fn seen(&mut self) {
         self.rx.borrow_and_update();
@@ -144,9 +152,10 @@ impl News {
     /// Wait for the next change. False when the caller should answer now.
     async fn more(&mut self) -> bool {
         self.wait
-            && tokio::time::timeout_at(self.until, self.rx.changed())
-                .await
-                .is_ok()
+            && matches!(
+                tokio::time::timeout_at(self.until, self.rx.changed()).await,
+                Ok(Ok(()))
+            )
     }
 }
 
@@ -158,7 +167,7 @@ struct JobQuery {
 }
 
 async fn get_job(State(d): D, Path(id): Path<String>, Query(q): Query<JobQuery>) -> Res<Json<Job>> {
-    let mut news = News::new(&d, q.wait_ms);
+    let mut news = News::for_job(&d, &id, q.wait_ms)?;
     loop {
         news.seen();
         let j = d.job(&id)?;
@@ -180,16 +189,14 @@ struct LogQuery {
 }
 
 async fn get_log(State(d): D, Path(id): Path<String>, Query(q): Query<LogQuery>) -> Res<Response> {
-    let mut news = News::new(&d, q.wait_ms);
-    let read = loop {
+    let mut news = News::for_job(&d, &id, q.wait_ms)?;
+    loop {
         news.seen();
-        let fresh = !d.changed(&[(&id, q.offset)])?.is_empty();
-        let read = d.read_log(&id, q.offset)?;
-        let moved = q.state.as_deref().is_some_and(|s| s != read.state.as_str());
-        if fresh || moved || !news.more().await {
-            break read;
+        if d.log_ready(&id, q.offset, q.state.as_deref())? || !news.more().await {
+            break;
         }
-    };
+    }
+    let read = d.read_log(&id, q.offset)?;
     let mut resp = read.data.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -217,14 +224,14 @@ async fn watch(State(d): D, Json(req): Json<WatchRequest>) -> Res<Json<WatchResp
         news.seen();
         for i in d.changed(&items)? {
             let (id, offset) = items[i];
-            let read = d.read_log(id, offset)?;
+            let (read, job) = d.read_log_and_job(id, offset)?;
             bytes += read.data.len();
             updates.push(WatchUpdate {
                 id: id.to_string(),
                 data: B64.encode(&read.data),
                 next_offset: read.next,
                 done: read.done,
-                job: d.job(id)?,
+                job,
             });
             if bytes > WATCH_BYTES {
                 break; // the caller asks again for the rest
