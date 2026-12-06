@@ -29,8 +29,8 @@ jobs:
           # Linux builds link musl statically, so one binary runs on any distro.
           - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, run: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, run: true }
-          - { target: aarch64-apple-darwin, os: macos-14, run: true }
-          - { target: x86_64-apple-darwin, os: macos-14, run: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, run: true }
+          - { target: x86_64-apple-darwin, os: macos-latest, run: false }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +88,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
