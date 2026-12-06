@@ -299,6 +299,7 @@ systemctl --user daemon-reload
 rm -rf ~/.local/state/loadbearer                  # state_dir: logs, jobs.json, ssh sockets (mux/), snapshots, --out files
 rm -rf ~/.config/loadbearer                       # config.toml and colab/
 rm -f ~/.local/bin/lb                             # the binary
+cargo uninstall loadbearer                        # only if you used cargo install
 sudo rm -f /usr/local/bin/lb                      # only if you made that link (see Install)
 command -v lb                                     # prints nothing once every copy is gone
 ```
