@@ -279,6 +279,22 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
         ));
     }
 
+    // A unit installed by an older lb kills the jobs on this machine at every
+    // restart instead of leaving them for the next daemon.
+    if let Ok(unit) = std::fs::read_to_string(unit_path()) {
+        let kills = unit.lines().any(|l| l.trim() == "KillMode=mixed");
+        checks.push(check(
+            "service",
+            !kills,
+            if kills {
+                "the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)"
+            } else {
+                "the systemd unit leaves running jobs alone on a restart"
+            },
+            Some("lb init --keep-config  # installs the current unit".into()),
+        ));
+    }
+
     // Hosts
     if let Some(hs) = &hosts {
         for h in hs {
