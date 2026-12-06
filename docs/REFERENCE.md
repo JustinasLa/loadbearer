@@ -346,9 +346,10 @@ If you ran `loginctl enable-linger` only for lb, `loginctl disable-linger` turns
 
 loadbearer follows [semantic versioning](https://semver.org/). While it is 0.x, a minor release (0.1 to 0.2) may change the config, the HTTP API, the `--json` output or the files in `state_dir`; patch releases (0.1.0 to 0.1.1) don't. Every such change is listed in [CHANGELOG.md](../CHANGELOG.md) with what to do about it. From 1.0, only a major release breaks them.
 
-To upgrade, read the changelog entries since your version, install the new `lb` binary the way you installed the old one, then restart the daemon:
+To upgrade, read the changelog entries since your version, replace the `lb` binary, then restart the daemon:
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/JustinasLa/loadbearer/main/install.sh | sh   # the latest release; LB_VERSION=v0.2.0 picks one
 systemctl --user restart loadbearer   # the daemon keeps running the old binary until restarted
 lb doctor                             # its version check passes once both match
 ```
@@ -363,7 +364,7 @@ lb doctor                             # its version check passes once both match
 
 Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
 
-**Releases** (`.github/workflows/release.yml`): set `version` in `Cargo.toml`, merge, then tag that commit and push the tag:
+**Releases** (`.github/workflows/release.yml`): set `version` in `Cargo.toml` and move the `Unreleased` entries in [CHANGELOG.md](../CHANGELOG.md) under a heading for that version and date, merge, then tag that commit and push the tag:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0

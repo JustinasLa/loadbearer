@@ -8,6 +8,7 @@ The first public release, to be tagged 0.1.0.
 
 ### Added
 
+- Install with one line: `install.sh` downloads a prebuilt, checksum-verified `lb` for Linux or macOS from the GitHub release, and `lb init` writes the config and the systemd unit.
 - `lb` and its daemon (`lb serve`, a systemd user service): run shell commands over SSH on your Linux and Windows (Git Bash) machines, placed by free CPU after probing each machine's load, memory, disk, GPUs and tools. Nothing to install on the machines beyond `ssh` and `bash`.
 - Ways to run work: `lb run` (exits with the job's exit code), `lb batch`, `lb shard` (`LB_SHARD`/`LB_SHARDS`), `lb each` (once per machine), with `--json` output and fixed exit codes for scripts and CI.
 - Sending code and getting results back: `--here` runs a snapshot of your git working tree (uncommitted files too), `--repo`/`--rev` checks out a revision, `--out GLOB` copies result files back, and `LB_CACHE` keeps a directory between jobs for incremental builds.
@@ -15,6 +16,7 @@ The first public release, to be tagged 0.1.0.
 - Reliability: workers that stay open cut per-job overhead, a job whose connection drops is retried elsewhere, and a daemon restart reruns the jobs it interrupted. Clients following a job ride out a restart.
 - Safety: the API listens on loopback (a token is required otherwise), `state_dir` is kept private, `--secret` values are never saved or shown, job logs are capped (`max_log_mb`), and hosts low on disk get no new jobs.
 - Google Colab runtimes can join as hosts while their notebook runs (`lb colab`).
+- Shell completions (`lb completions`) and a man page (`lb man`).
 - For AI agents: `lb guide` prints a cheat sheet, `lb setup-agents` installs a skill for Claude Code, Codex and Antigravity, and `lb doctor` checks the setup and prints exact fixes.
 - Upgrades: `lb` warns on stderr when the daemon runs another version, and `lb doctor` fails its `version` check. A daemon that finds jobs in `jobs.json` it can't read skips them, keeps the file as `jobs.json.unreadable-<ms>` and starts anyway, instead of losing the job history.
 
