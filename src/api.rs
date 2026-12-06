@@ -202,9 +202,13 @@ pub struct Job {
     pub attempts: u32,
     #[serde(default)]
     pub hosts_tried: Vec<String>,
-    /// GPU indices the current or last attempt held.
+    /// GPU indices the current or last attempt held, numbered as the
+    /// vendor's tool (`nvidia-smi`, `rocm-smi`) numbers them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_ids: Vec<u32>,
+    /// Vendor of the GPUs in `gpu_ids` (a job's GPUs are all one vendor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vendor: Option<GpuVendor>,
     pub exit_code: Option<i32>,
     /// Size of the `--out` files the job sent back (fetch them with
     /// `GET /jobs/{id}/out`).
@@ -329,12 +333,50 @@ pub struct HostInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuInfo {
     pub index: u32,
+    /// Older daemons only found NVIDIA GPUs.
+    #[serde(default)]
+    pub vendor: GpuVendor,
     pub name: String,
     pub mem_mb: u64,
     pub mem_used_mb: u64,
     pub util: u32,
     /// "free", "lb" (held by one of our jobs) or "busy" (used by other work).
     pub state: String,
+}
+
+/// Who made a GPU, which decides how the probe finds it and which variable
+/// hands it to a job.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuVendor {
+    /// Found with `nvidia-smi`; jobs get `CUDA_VISIBLE_DEVICES`.
+    #[default]
+    Nvidia,
+    /// Found with `rocm-smi` or `amd-smi`; jobs get `ROCR_VISIBLE_DEVICES`.
+    Amd,
+    /// Set with `gpus = N` in the config but not seen by a probe; jobs get
+    /// `CUDA_VISIBLE_DEVICES`.
+    Unknown,
+}
+
+impl GpuVendor {
+    /// Vendors that are also host tags (`--requires nvidia`).
+    pub const TAGGED: [GpuVendor; 2] = [GpuVendor::Nvidia, GpuVendor::Amd];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuVendor::Nvidia => "nvidia",
+            GpuVendor::Amd => "amd",
+            GpuVendor::Unknown => "unknown",
+        }
+    }
+
+    /// The vendor a `--requires` tag names, if any.
+    pub fn from_tag(tag: &str) -> Option<GpuVendor> {
+        GpuVendor::TAGGED.into_iter().find(|v| v.as_str() == tag)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

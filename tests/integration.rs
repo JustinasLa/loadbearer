@@ -728,6 +728,100 @@ async fn gpu_jobs_get_their_own_gpu() {
     assert!(f.client.submit(&s).await.is_err());
 }
 
+/// A host with one NVIDIA GPU (fake `nvidia-smi`) and two AMD GPUs (fake
+/// `rocm-smi`, printing JSON in the shape AMD documents).
+fn mixed_gpu_shell(dir: &Path) -> String {
+    let shell = smi_shell(dir, "mixedbin", "echo '0, NVIDIA RTX A2000, 6138, 100, 0'");
+    let rocm = dir.join("mixedbin").join("rocm-smi");
+    std::fs::write(
+        &rocm,
+        "#!/bin/sh\necho '{\"card0\": {\"GPU use (%)\": \"0\", \"VRAM Total Memory (B)\": \"17163091968\", \"VRAM Total Used Memory (B)\": \"15024128\", \"Card Series\": \"Radeon RX 6800 XT\"},'\necho '\"card1\": {\"GPU use (%)\": \"0\", \"VRAM Total Memory (B)\": \"17163091968\", \"VRAM Total Used Memory (B)\": \"15024128\", \"Card Series\": \"Radeon RX 6800 XT\"}}'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&rocm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn amd_gpus_are_found_tagged_and_handed_out_with_rocr() {
+    use loadbearer::api::GpuVendor;
+    let dir = tempfile::tempdir().unwrap();
+    let shell = mixed_gpu_shell(dir.path());
+    let f = start(dir, &[("box", 8, shell)], "").await;
+    let t = Instant::now();
+    let h = loop {
+        let h = f.client.hosts().await.unwrap().remove(0);
+        if h.gpus.len() == 3 {
+            break h;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "GPUs not found: {h:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let got: Vec<_> = h
+        .gpus
+        .iter()
+        .map(|g| (g.vendor, g.index, g.mem_mb))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (GpuVendor::Nvidia, 0, 6138),
+            (GpuVendor::Amd, 0, 16368),
+            (GpuVendor::Amd, 1, 16368)
+        ]
+    );
+    for t in ["gpu", "nvidia", "amd"] {
+        assert!(h.tags.contains(&t.to_string()), "{t}: {:?}", h.tags);
+    }
+
+    let env = "echo \"${CUDA_VISIBLE_DEVICES-none} ${ROCR_VISIBLE_DEVICES-none} $LB_GPUS $LB_GPU_VENDOR\"";
+    // Two AMD GPUs: one job gets both, through ROCR_VISIBLE_DEVICES only.
+    let mut s = spec(env);
+    s.gpus = Some(2);
+    s.requires = vec!["amd".into()];
+    let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
+    assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+    assert_eq!(
+        (j.gpu_vendor, &j.gpu_ids[..]),
+        (Some(GpuVendor::Amd), &[0, 1][..])
+    );
+    assert_eq!(log(&f.client, &j.id).await, "none 0,1 0,1 amd\n");
+    // An NVIDIA job gets the NVIDIA card, CUDA variables only.
+    let mut s = spec(env);
+    s.gpus = Some(1);
+    s.requires = vec!["nvidia".into()];
+    let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
+    assert_eq!(log(&f.client, &j.id).await, "0 none 0 nvidia\n");
+    // Three GPUs on the box, but not three of one vendor; no two NVIDIA ones.
+    let mut s = spec("true");
+    s.gpus = Some(3);
+    assert!(f.client.submit(&s).await.is_err());
+    s.gpus = Some(2);
+    s.requires = vec!["nvidia".into()];
+    assert!(f.client.submit(&s).await.is_err());
+
+    // While an NVIDIA job holds its card, AMD jobs still run, and the
+    // NVIDIA GPU 0 is not mistaken for AMD GPU 0.
+    let mut hold = spec("sleep 2");
+    hold.gpus = Some(1);
+    hold.requires = vec!["nvidia".into()];
+    let hold = f.client.submit(&hold).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let h = f.client.hosts().await.unwrap().remove(0);
+    let states: Vec<&str> = h.gpus.iter().map(|g| g.state.as_str()).collect();
+    assert_eq!(states, ["lb", "free", "free"], "{h:?}");
+    let mut s = spec(env);
+    s.gpus = Some(1);
+    s.requires = vec!["amd".into()];
+    let j = wait_done(&f.client, &f.client.submit(&s).await.unwrap().id, 30).await;
+    assert_eq!(log(&f.client, &j.id).await, "none 0 0 amd\n");
+    wait_done(&f.client, &hold.id, 30).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_jobs_start_in_priority_order() {
     let dir = tempfile::tempdir().unwrap();

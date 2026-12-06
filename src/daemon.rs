@@ -1,7 +1,7 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
 use crate::api::{
-    GpuInfo, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, SECRET_MASK, now_ms,
+    GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, SECRET_MASK, now_ms,
 };
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
@@ -82,6 +82,10 @@ struct Claim {
     mem_mb: u64,
 }
 
+/// A GPU on a host: indices are per vendor, so a box with an NVIDIA and an
+/// AMD card has two GPU 0s.
+type GpuKey = (GpuVendor, u32);
+
 /// Memory a running `--mem` job was promised on a host.
 struct MemHold {
     job: String,
@@ -158,10 +162,10 @@ struct HostRt {
     last_error: Option<String>,
     used: u32,
     running: u32,
-    /// GPU indices our running jobs hold.
-    gpus_held: Vec<u32>,
+    /// GPUs our running jobs hold.
+    gpus_held: Vec<GpuKey>,
     /// GPUs we held while the last probe ran: their load is ours.
-    gpus_held_at_probe: Vec<u32>,
+    gpus_held_at_probe: Vec<GpuKey>,
     /// Memory promised to our running `--mem` jobs.
     mem_holds: Vec<MemHold>,
     /// When the last good probe began.
@@ -244,42 +248,46 @@ impl HostRt {
         }
     }
 
-    /// GPU indices jobs may use: the probed ones (only the first `gpus` if
-    /// that is set), or `0..gpus` when the probe finds none.
-    fn gpu_ids(&self) -> Vec<u32> {
-        let probed: Vec<u32> = self
+    /// GPUs jobs may use: the probed ones, NVIDIA first (only the first
+    /// `gpus` if that is set), or `0..gpus` of unknown vendor when the probe
+    /// finds none.
+    fn gpu_ids(&self) -> Vec<GpuKey> {
+        let probed: Vec<GpuKey> = self
             .probe
             .as_ref()
-            .map(|p| p.gpus.iter().map(|g| g.index).collect())
+            .map(|p| p.gpus.iter().map(|g| (g.vendor, g.index)).collect())
             .unwrap_or_default();
         match self.cfg.gpus {
-            Some(n) if probed.is_empty() => (0..n).collect(),
+            Some(n) if probed.is_empty() => (0..n).map(|i| (GpuVendor::Unknown, i)).collect(),
             Some(n) => probed.into_iter().take(n as usize).collect(),
             None => probed,
         }
     }
 
-    /// A GPU none of our jobs held at the last probe, but that was busy then.
-    fn gpu_busy_elsewhere(&self, idx: u32) -> bool {
-        self.cfg.respect_external_load
-            && !self.gpus_held_at_probe.contains(&idx)
-            && self.probe.as_ref().is_some_and(|p| {
-                p.gpus
-                    .iter()
-                    .any(|g| g.index == idx && g.util >= GPU_BUSY_UTIL)
-            })
-    }
-
-    /// Total memory of GPU `idx`, 0 if unknown.
-    fn gpu_mem(&self, idx: u32) -> u64 {
+    fn probed_gpu(&self, key: GpuKey) -> Option<&probe::Gpu> {
         self.probe
-            .as_ref()
-            .and_then(|p| p.gpus.iter().find(|g| g.index == idx))
-            .map_or(0, |g| g.mem_mb)
+            .as_ref()?
+            .gpus
+            .iter()
+            .find(|g| (g.vendor, g.index) == key)
     }
 
-    fn gpu_free(&self, idx: u32) -> bool {
-        !self.gpus_held.contains(&idx) && !self.gpu_busy_elsewhere(idx)
+    /// A GPU none of our jobs held at the last probe, but that was busy then.
+    fn gpu_busy_elsewhere(&self, key: GpuKey) -> bool {
+        self.cfg.respect_external_load
+            && !self.gpus_held_at_probe.contains(&key)
+            && self
+                .probed_gpu(key)
+                .is_some_and(|g| g.util >= GPU_BUSY_UTIL)
+    }
+
+    /// Total memory of a GPU, 0 if unknown.
+    fn gpu_mem(&self, key: GpuKey) -> u64 {
+        self.probed_gpu(key).map_or(0, |g| g.mem_mb)
+    }
+
+    fn gpu_free(&self, key: GpuKey) -> bool {
+        !self.gpus_held.contains(&key) && !self.gpu_busy_elsewhere(key)
     }
 
     /// Memory promised to `--mem` jobs that the last probe can't be trusted
@@ -292,8 +300,9 @@ impl HostRt {
             .sum()
     }
 
-    /// Config tags, plus `gpu` once a usable GPU has been found and the
-    /// tools the last good probe found on PATH.
+    /// Config tags, plus `gpu` and each vendor's tag (`nvidia`, `amd`) once
+    /// a usable GPU has been found, and the tools the last good probe found
+    /// on PATH.
     fn refresh_tags(&mut self) {
         let mut tags = self.cfg.all_tags();
         let mut add = |t: &str| {
@@ -301,8 +310,14 @@ impl HostRt {
                 tags.push(t.to_string());
             }
         };
-        if !self.gpu_ids().is_empty() {
+        let gpus = self.gpu_ids();
+        if !gpus.is_empty() {
             add(GPU_TAG);
+        }
+        for v in GpuVendor::TAGGED {
+            if gpus.iter().any(|g| g.0 == v) {
+                add(v.as_str());
+            }
         }
         for t in self.tools() {
             add(t);
@@ -344,9 +359,10 @@ impl HostRt {
             gpus: self
                 .gpu_ids()
                 .into_iter()
-                .map(|i| GpuView {
-                    mem_mb: self.gpu_mem(i),
-                    free: self.gpu_free(i),
+                .map(|k| GpuView {
+                    vendor: k.0,
+                    mem_mb: self.gpu_mem(k),
+                    free: self.gpu_free(k),
                 })
                 .collect(),
             mem_total_mb: self.probe.as_ref().map_or(0, |p| p.mem_total_mb),
@@ -384,20 +400,20 @@ impl HostRt {
     }
 
     fn gpu_infos(&self) -> Vec<GpuInfo> {
-        let probed = self.probe.as_ref().map(|p| &p.gpus[..]).unwrap_or(&[]);
         self.gpu_ids()
             .into_iter()
-            .map(|i| {
-                let g = probed.iter().find(|g| g.index == i);
-                let state = if self.gpus_held.contains(&i) {
+            .map(|k| {
+                let g = self.probed_gpu(k);
+                let state = if self.gpus_held.contains(&k) {
                     "lb"
-                } else if self.gpu_busy_elsewhere(i) {
+                } else if self.gpu_busy_elsewhere(k) {
                     "busy"
                 } else {
                     "free"
                 };
                 GpuInfo {
-                    index: i,
+                    index: k.1,
+                    vendor: k.0,
                     name: g.map(|g| g.name.clone()).unwrap_or_else(|| "GPU".into()),
                     mem_mb: g.map_or(0, |g| g.mem_mb),
                     mem_used_mb: g.map_or(0, |g| g.mem_used_mb),
@@ -446,7 +462,7 @@ impl HostRt {
             tools: self.tools().to_vec(),
             gpus: self.gpu_infos(),
             gpus_free: if view.schedulable {
-                view.gpus_free(0)
+                view.gpus_free()
             } else {
                 0
             },
@@ -746,7 +762,8 @@ impl Daemon {
         let mut inner = self.lock();
         {
             // Hosts not probed yet might still fit, so assume they could:
-            // any number of GPUs, and every tool the probe looks for.
+            // any number of GPUs of any vendor, and every tool the probe
+            // looks for.
             let unprobed_tags: Vec<Vec<String>> = inner
                 .hosts
                 .iter()
@@ -754,6 +771,8 @@ impl Daemon {
                     let mut t = h.tags.clone();
                     if h.probe.is_none() {
                         t.extend(self.tools.iter().cloned());
+                        t.push(GPU_TAG.to_string());
+                        t.extend(GpuVendor::TAGGED.map(|v| v.as_str().to_string()));
                     }
                     t
                 })
@@ -817,6 +836,7 @@ impl Daemon {
                 attempts: 0,
                 hosts_tried: Vec::new(),
                 gpu_ids: Vec::new(),
+                gpu_vendor: None,
                 exit_code: None,
                 out_bytes: None,
                 error: None,
@@ -1432,7 +1452,8 @@ impl Daemon {
             if check_expiry {
                 inner.expiry_checked = now;
             }
-            let gpu_ids_per_host: Vec<Vec<u32>> = inner.hosts.iter().map(|h| h.gpu_ids()).collect();
+            let gpu_ids_per_host: Vec<Vec<GpuKey>> =
+                inner.hosts.iter().map(|h| h.gpu_ids()).collect();
             let mut base_views: Vec<HostView> = inner.hosts.iter().map(|h| h.view()).collect();
             let mut room = base_views.iter().any(|v| v.schedulable && v.free() > 0);
             if !room && !check_expiry {
@@ -1450,7 +1471,7 @@ impl Daemon {
             let mut claims = vec![[Claim::default(); Priority::ALL.len()]; inner.hosts.len()];
             let mut prio_claimed = [false; Priority::ALL.len()];
             let mut scratch_views: Vec<HostView> = Vec::new();
-            let mut picks: Vec<(usize, String, Vec<u32>)> = Vec::new();
+            let mut picks: Vec<(usize, String, Vec<GpuKey>)> = Vec::new();
             let mut changed_ids: Vec<String> = Vec::new();
             let mut queue = std::mem::take(&mut inner.queue);
             let mut waiting = BTreeSet::new();
@@ -1520,26 +1541,19 @@ impl Daemon {
                     continue;
                 };
                 let cpus = job.spec.cpus();
-                let need_gpus = job.spec.gpus() as usize;
-                let gpu_mem = job.spec.gpu_mem_mb();
                 let mem_mb = job.spec.mem_mb();
                 let v = &mut base_views[hi];
                 v.used += cpus;
                 v.mem_free_mb = v.mem_free_mb.saturating_sub(mem_mb);
-                let mut gpus = Vec::with_capacity(need_gpus);
-                if need_gpus > 0 {
-                    for (gv, &idx) in v.gpus.iter_mut().zip(&gpu_ids_per_host[hi]) {
-                        if gv.free && GpuView::fits(gv.mem_mb, gpu_mem) {
-                            gv.free = false;
-                            gpus.push(idx);
-                            if gpus.len() == need_gpus {
-                                break;
-                            }
-                        }
-                    }
-                }
+                // pick() checked that they fit.
+                let gpus: Vec<GpuKey> = scheduler::take_gpus(&mut v.gpus, &demand)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| gpu_ids_per_host[hi][i])
+                    .collect();
                 let host_name = v.name.to_string();
-                job.gpu_ids = gpus.clone();
+                job.gpu_ids = gpus.iter().map(|g| g.1).collect();
+                job.gpu_vendor = gpus.first().map(|g| g.0);
                 job.state = JobState::Running;
                 job.host = Some(host_name.clone());
                 job.attempts += 1;
@@ -1663,12 +1677,7 @@ impl Daemon {
         }
         let mut env = Vec::new();
         if !job.gpu_ids.is_empty() {
-            let ids: Vec<String> = job.gpu_ids.iter().map(u32::to_string).collect();
-            let ids = ids.join(",");
-            // nvidia-smi numbers GPUs in PCI bus order; make CUDA agree.
-            env.push(("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()));
-            env.push(("CUDA_VISIBLE_DEVICES".to_string(), ids.clone()));
-            env.push(("LB_GPUS".to_string(), ids));
+            env.extend(gpu_env(job.gpu_vendor.unwrap_or_default(), &job.gpu_ids));
         }
         env.extend(job.spec.env.clone());
         // Jobs whose secrets were lost in a restart fail on load, so they're here.
@@ -2321,7 +2330,9 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.used = host.used.saturating_sub(job.spec.cpus());
             host.running = host.running.saturating_sub(1);
-            host.gpus_held.retain(|i| !job.gpu_ids.contains(i));
+            let vendor = job.gpu_vendor.unwrap_or_default();
+            host.gpus_held
+                .retain(|k| k.0 != vendor || !job.gpu_ids.contains(&k.1));
             host.mem_holds.retain(|m| m.job != id);
             if inner.stopping && o.exit.is_none() {
                 // The attempt may still be running there. The job stays
@@ -3029,6 +3040,27 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, default_retries: u32) {
             inner.enqueue(id);
         }
     }
+}
+
+/// The variables that hand a job its GPUs.
+fn gpu_env(vendor: GpuVendor, ids: &[u32]) -> Vec<(String, String)> {
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    let ids = ids.join(",");
+    let mut env = Vec::new();
+    match vendor {
+        GpuVendor::Nvidia | GpuVendor::Unknown => {
+            // nvidia-smi numbers GPUs in PCI bus order; make CUDA agree.
+            env.push(("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()));
+            env.push(("CUDA_VISIBLE_DEVICES".to_string(), ids.clone()));
+        }
+        // The ROCm runtime under HIP, OpenCL and PyTorch reads this. Not
+        // HIP_VISIBLE_DEVICES as well: it filters again, after ROCR has
+        // renumbered the GPUs it left visible from 0.
+        GpuVendor::Amd => env.push(("ROCR_VISIBLE_DEVICES".to_string(), ids.clone())),
+    }
+    env.push(("LB_GPUS".to_string(), ids));
+    env.push(("LB_GPU_VENDOR".to_string(), vendor.as_str().to_string()));
+    env
 }
 
 /// What the scheduler needs to know about a job.

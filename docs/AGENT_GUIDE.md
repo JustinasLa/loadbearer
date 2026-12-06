@@ -30,7 +30,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 
 ## Job flags (run, batch, shard, each)
 - `--requires TAG` (repeatable): host must have the tag; OS (`linux`/`windows`) and each host's name (as in `lb hosts`) is a tag, and so is each tool found on the host's PATH (`cargo`, `go`, `python3`, `node`, `docker`, `blender`; see TOOLS in `lb hosts`).
-- `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `CUDA_VISIBLE_DEVICES` and `LB_GPUS`. Hosts with an NVIDIA GPU have the tag `gpu`.
+- `--gpus N` whole GPUs per job (default 0): the job gets them to itself and finds them in `LB_GPUS` and the vendor's variable: `CUDA_VISIBLE_DEVICES` (NVIDIA) or `ROCR_VISIBLE_DEVICES` (AMD, Linux hosts only). Hosts with a GPU have the tag `gpu` and a vendor tag, `nvidia` or `amd`: `--requires amd --gpus 1` for an AMD GPU. Without a vendor tag a job may get either; check `$LB_GPU_VENDOR`.
 - `--mem SIZE` RAM each job needs free on its host (`512M`, `4G`): fuller hosts are skipped, and memory promised to jobs that just started counts until a probe shows it. `--gpu-mem SIZE` (with `--gpus`): only GPUs with at least that much memory. A job bigger than every host fails at once (exit 76) and says why.
 - `--cpus N` slots per job (default 1; the job sees N in `LB_CPUS`) · `--timeout 30m` kill after running this long · `--queue-timeout 10m` give up if no host takes it.
 - `--priority low|normal|high` (default normal, also for batch/shard): queued jobs start highest priority first, then oldest first. Running jobs are never stopped. A waiting job keeps lower-priority jobs off the room it needs, so a wide `--cpus 8` job still gets its turn. Use `low` for big sweeps, `high` only for short jobs someone is waiting on.
@@ -41,7 +41,7 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - `--cache-key NAME` share `$LB_CACHE` under this name instead of per repo (`[A-Za-z0-9_.-]`).
 - `run --detach` prints the job id and returns at once · `batch/shard/each -q` hides the streamed output.
 - Global: `--json` machine-readable output · `--url`/`LB_URL` and `--token`/`LB_TOKEN` to reach another daemon.
-- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS`, `LB_CACHE` (and `LB_GPUS`, `CUDA_VISIBLE_DEVICES` with `--gpus`).
+- Env inside every job: `LB_JOB_ID`, `LB_HOST`, `LB_SHARD`, `LB_SHARDS`, `LB_CPUS`, `LB_CACHE` (and `LB_GPUS`, `LB_GPU_VENDOR` and `CUDA_VISIBLE_DEVICES` or `ROCR_VISIBLE_DEVICES` with `--gpus`).
 - Other commands: `lb init` (first-run setup: config and daemon service; `lb init --yes --host pc=my-desktop` asks nothing), `lb fetch ID` (copy a `--detach` job's `--out` files; once, within a day), `lb colab setup` and `lb colab secret` (lend Colab runtimes to lb, see below), `lb guide` (this sheet), `lb drain HOST` (no new jobs there, even after a daemon restart), `lb enable HOST`, `lb doctor`, `lb setup-agents`, `lb completions bash` (shell completion script; also zsh, fish, powershell, elvish), `lb serve` (the daemon itself).
 
 ## Exit codes
@@ -50,9 +50,9 @@ lb cancel 1a2b3c4d                                 #    kill it (whole process t
 - 124 job timed out · 125 job setup failed (git clone/checkout) · 130 job cancelled · 255 host connection lost (or daemon restarted) on every retry
 
 ## JSON (`--json`, on stdout; streamed job output goes to stderr)
-- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","output","out_bytes","out_files","spec":{"command",...}}` (`priority`: low, normal or high)
+- `run`, `status ID`, `cancel`: a job: `{"id","state","host","exit_code","attempts","error","priority","duration_secs","gpu_ids","gpu_vendor","output","out_bytes","out_files","spec":{"command",...}}` (`priority`: low, normal or high)
 - `batch`/`shard`/`each`: `{"ok":bool,"total":n,"succeeded":n,"jobs":[{"index","id","host","state","exit_code","duration_secs","command","output","out_files"}]}` (`out_files`: local paths of `--out` files)
-- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","mem_free_mb","mem_total_mb","mem_reserved_mb","disk_free_mb","disk_total_mb","disk_low","load1","cpu_pressure","overloaded","fallback","tags","tools","gpus":[{"index","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `state`: free, lb or busy; `disk_low`: under `min_free_disk_mb` free, so no new jobs go there; `overloaded`: load above the core count, so no new jobs go there until it drops; `fallback`: the daemon's own machine, used only when the other hosts are full)
+- `status`: `[job, ...]` (no output) · `hosts`: `[{"name","status","os","cores","slots","free","used","external","busy","mem_free_mb","mem_total_mb","mem_reserved_mb","disk_free_mb","disk_total_mb","disk_low","load1","cpu_pressure","overloaded","fallback","tags","tools","gpus":[{"index","vendor","name","mem_mb","util","state"}],"gpus_free","last_error","session_mode"}]` (GPU `vendor`: nvidia, amd or unknown; `state`: free, lb or busy; `disk_low`: under `min_free_disk_mb` free, so no new jobs go there; `overloaded`: load above the core count, so no new jobs go there until it drops; `fallback`: the daemon's own machine, used only when the other hosts are full)
 - `logs ID`: `{"id","state","output"}` · `doctor`: `{"ok":bool,"checks":[{"name","ok","detail","fix"}]}`
 - `state` is one of queued, running, succeeded, failed, cancelled, timed_out, error. `output` keeps the last 64 KB.
 

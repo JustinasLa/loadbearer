@@ -3,6 +3,7 @@
 //! The probe is plain `key value` lines so CRLF output from PowerShell on
 //! Windows only needs trimming.
 
+use crate::api::GpuVendor;
 use crate::config::{Os, is_safe_name};
 use crate::script::sh_path;
 use anyhow::{Result, bail};
@@ -26,7 +27,8 @@ pub struct ProbeResult {
     #[serde(default)]
     pub cpu_pressure: Option<f64>,
     pub uname: String,
-    /// NVIDIA GPUs from nvidia-smi; empty when there is none or no driver.
+    /// GPUs from nvidia-smi, then rocm-smi (or amd-smi); empty when there
+    /// is none or no driver.
     #[serde(default)]
     pub gpus: Vec<Gpu>,
     /// Free and total space on the filesystem that holds `base_dir`.
@@ -41,8 +43,11 @@ pub struct ProbeResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Gpu {
-    /// The index CUDA_VISIBLE_DEVICES uses.
+    /// The vendor tool's index: what CUDA_VISIBLE_DEVICES (NVIDIA) or
+    /// ROCR_VISIBLE_DEVICES (AMD) takes.
     pub index: u32,
+    #[serde(default)]
+    pub vendor: GpuVendor,
     pub name: String,
     pub mem_mb: u64,
     pub mem_used_mb: u64,
@@ -50,9 +55,19 @@ pub struct Gpu {
     pub util: u32,
 }
 
-/// Prints one `gpu <index>, <name>, <MiB>, <MiB used>, <util%>` line per GPU.
-const GPU_PROBE: &str = "command -v nvidia-smi >/dev/null 2>&1 && timeout 5 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r l; do echo \"gpu $l\"; done
-";
+/// NVIDIA: one `gpu <index>, <name>, <MiB>, <MiB used>, <util%>` line per
+/// GPU. AMD: rocm-smi's JSON on one `rocm_smi` line or, where only the newer
+/// amd-smi is installed, its `amd_smi_static` and `amd_smi_metric` JSON
+/// (both are Linux-only; Windows has neither). `command -v` is a builtin,
+/// so a host without them pays no fork.
+const GPU_PROBE: &str = r#"command -v nvidia-smi >/dev/null 2>&1 && timeout 5 nvidia-smi --query-gpu=index,name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | while IFS= read -r l; do echo "gpu $l"; done
+if command -v rocm-smi >/dev/null 2>&1; then
+lb_j=$(timeout 5 rocm-smi --showproductname --showmeminfo vram --showuse --json 2>/dev/null | tr -d '\r\n'); [ -n "$lb_j" ] && echo "rocm_smi $lb_j"
+elif command -v amd-smi >/dev/null 2>&1; then
+lb_j=$(timeout 5 amd-smi static --asic --json 2>/dev/null | tr -d '\r\n'); [ -n "$lb_j" ] && echo "amd_smi_static $lb_j"
+lb_j=$(timeout 5 amd-smi metric --usage --mem-usage --json 2>/dev/null | tr -d '\r\n'); [ -n "$lb_j" ] && echo "amd_smi_metric $lb_j"
+fi
+"#;
 
 /// Prints `disk_kb <free> <total>` for the filesystem that holds the base
 /// dir (or its nearest existing parent). GNU df on Linux and in Git Bash.
@@ -129,11 +144,179 @@ fn parse_gpu(val: &str) -> Option<Gpu> {
     let n = parts.len();
     Some(Gpu {
         index: parts[0].parse().ok()?,
+        vendor: GpuVendor::Nvidia,
         name: parts[1..n - 3].join(","),
         mem_mb: parts[n - 3].parse().unwrap_or(0),
         mem_used_mb: parts[n - 2].parse().unwrap_or(0),
         util: parts[n - 1].parse().unwrap_or(0),
     })
+}
+
+/// The first JSON value in `s`, skipping any text before it (some versions
+/// print a warning first).
+fn first_json(s: &str) -> Option<serde_json::Value> {
+    let start = s.find(['{', '['])?;
+    let mut de = serde_json::Deserializer::from_str(&s[start..]).into_iter();
+    de.next()?.ok()
+}
+
+/// A field of a JSON object, matching the name in any case (rocm-smi
+/// spells `Card series` and `Card Series` in different versions).
+fn field<'a>(v: &'a serde_json::Value, names: &[&str]) -> Option<&'a serde_json::Value> {
+    let obj = v.as_object()?;
+    names
+        .iter()
+        .find_map(|n| obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)))
+        .map(|(_, v)| v)
+}
+
+/// A number given as a JSON number, a string (`"17163091968"`, `"65520 MB"`,
+/// `"12 %"`) or amd-smi's `{"value": 65520, "unit": "MB"}`, with its unit
+/// (empty if none). `N/A` and the like are None.
+fn amount(v: &serde_json::Value) -> Option<(f64, String)> {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) => Some((n.as_f64()?, String::new())),
+        Value::String(s) => {
+            let s = s.trim();
+            let end = s
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(s.len());
+            let n: f64 = s[..end].parse().ok()?;
+            Some((n, s[end..].trim().to_string()))
+        }
+        Value::Object(_) => {
+            let (n, _) = amount(field(v, &["value"])?)?;
+            let unit = field(v, &["unit"]).and_then(Value::as_str).unwrap_or("");
+            Some((n, unit.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// An amount of memory in MiB; a number without a unit is `default_unit`.
+fn mib(v: &serde_json::Value, default_unit: &str) -> Option<u64> {
+    let (n, unit) = amount(v)?;
+    let unit = if unit.is_empty() { default_unit } else { &unit };
+    let mul = match unit.to_ascii_uppercase().as_str() {
+        "B" => 1.0 / (1024.0 * 1024.0),
+        "KB" | "KIB" => 1.0 / 1024.0,
+        "MB" | "MIB" => 1.0,
+        "GB" | "GIB" => 1024.0,
+        _ => return None,
+    };
+    Some((n * mul) as u64)
+}
+
+fn percent(v: Option<&serde_json::Value>) -> u32 {
+    v.and_then(amount)
+        .map_or(0, |(n, _)| n.clamp(0.0, 100.0) as u32)
+}
+
+/// `rocm-smi --showproductname --showmeminfo vram --showuse --json`:
+/// `{"card0": {"GPU use (%)": "0", "VRAM Total Memory (B)": "17163091968",
+/// "VRAM Total Used Memory (B)": "15024128", "Card series": "Navi 21 ...",
+/// ...}}`. `cardN` is rocm-smi's GPU index, as `GPU[N]` in its table.
+fn parse_rocm_smi(val: &str) -> Vec<Gpu> {
+    let Some(serde_json::Value::Object(cards)) = first_json(val) else {
+        return Vec::new();
+    };
+    let mut gpus: Vec<Gpu> = cards
+        .iter()
+        .filter_map(|(k, card)| {
+            let index = k.strip_prefix("card")?.parse().ok()?;
+            let name = field(card, &["Card Series", "Device Name", "Card Model"])
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("N/A"))
+                .unwrap_or("AMD GPU");
+            Some(Gpu {
+                index,
+                vendor: GpuVendor::Amd,
+                name: name.to_string(),
+                mem_mb: field(card, &["VRAM Total Memory (B)"])
+                    .and_then(|v| mib(v, "B"))
+                    .unwrap_or(0),
+                mem_used_mb: field(card, &["VRAM Total Used Memory (B)"])
+                    .and_then(|v| mib(v, "B"))
+                    .unwrap_or(0),
+                util: percent(field(card, &["GPU use (%)"])),
+            })
+        })
+        .collect();
+    gpus.sort_by_key(|g| g.index);
+    gpus
+}
+
+/// amd-smi prints a list of `{"gpu": N, ...}`, a single such object, or
+/// (newer versions) `{"gpu_data": [...]}`.
+fn amd_smi_items(val: &str) -> Vec<(u32, serde_json::Value)> {
+    use serde_json::Value;
+    let items = match first_json(val) {
+        Some(Value::Array(a)) => a,
+        Some(v) => match field(&v, &["gpu_data"]) {
+            Some(Value::Array(a)) => a.clone(),
+            _ => vec![v],
+        },
+        None => Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|it| {
+            let (i, _) = amount(field(&it, &["gpu"])?)?;
+            Some((i as u32, it))
+        })
+        .collect()
+}
+
+/// `amd-smi static --asic --json` (names) joined with `amd-smi metric
+/// --usage --mem-usage --json` (memory and use) on the GPU index.
+fn parse_amd_smi(statics: &str, metrics: &str) -> Vec<Gpu> {
+    let names: Vec<(u32, String)> = amd_smi_items(statics)
+        .into_iter()
+        .filter_map(|(i, it)| {
+            let n = field(field(&it, &["asic"])?, &["market_name"])?.as_str()?;
+            Some((i, n.trim().to_string()))
+        })
+        .collect();
+    let mut gpus: Vec<Gpu> = amd_smi_items(metrics)
+        .into_iter()
+        .map(|(index, it)| {
+            let mem = field(&it, &["mem_usage"]);
+            let get = |k: &str| mem.and_then(|m| field(m, &[k])).and_then(|v| mib(v, "MB"));
+            let usage = field(&it, &["usage"]);
+            Gpu {
+                index,
+                vendor: GpuVendor::Amd,
+                name: String::new(),
+                mem_mb: get("total_vram").unwrap_or(0),
+                mem_used_mb: get("used_vram").unwrap_or(0),
+                util: percent(usage.and_then(|u| field(u, &["gfx_activity"]))),
+            }
+        })
+        .collect();
+    // GPUs the metric call missed (it failed or timed out) still count.
+    for (i, _) in &names {
+        if !gpus.iter().any(|g| g.index == *i) {
+            gpus.push(Gpu {
+                index: *i,
+                vendor: GpuVendor::Amd,
+                name: String::new(),
+                mem_mb: 0,
+                mem_used_mb: 0,
+                util: 0,
+            });
+        }
+    }
+    for g in &mut gpus {
+        g.name = names
+            .iter()
+            .find(|(i, n)| *i == g.index && !n.is_empty() && !n.eq_ignore_ascii_case("N/A"))
+            .map_or_else(|| "AMD GPU".to_string(), |(_, n)| n.clone());
+    }
+    gpus.sort_by_key(|g| g.index);
+    gpus.dedup_by_key(|g| g.index);
+    gpus
 }
 
 pub fn parse_probe(output: &str) -> Result<ProbeResult> {
@@ -146,6 +329,8 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     let mut total_kb = 0u64;
     let mut uname = String::new();
     let mut gpus = Vec::new();
+    let mut amd = Vec::new();
+    let (mut amd_static, mut amd_metric) = (None, None);
     let mut disk = None;
     let mut tools: Vec<String> = Vec::new();
     let mut complete = false;
@@ -169,6 +354,9 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
             "memtotal_kb" => total_kb = val.parse().unwrap_or(0),
             "uname" => uname = val.to_string(),
             "gpu" => gpus.extend(parse_gpu(val)),
+            "rocm_smi" => amd = parse_rocm_smi(val),
+            "amd_smi_static" => amd_static = Some(val),
+            "amd_smi_metric" => amd_metric = Some(val),
             "tool" if is_safe_name(val) && !tools.iter().any(|t| t == val) => {
                 tools.push(val.to_string())
             }
@@ -201,6 +389,10 @@ pub fn parse_probe(output: &str) -> Result<ProbeResult> {
     if !complete {
         bail!("probe output incomplete: {:?}", truncate(output, 300));
     }
+    if amd.is_empty() && (amd_static.is_some() || amd_metric.is_some()) {
+        amd = parse_amd_smi(amd_static.unwrap_or(""), amd_metric.unwrap_or(""));
+    }
+    gpus.extend(amd);
     let c = cores as f64;
     let busy = if let Some((total, idle)) = cpustat {
         c * (1.0 - idle / total)
@@ -293,6 +485,7 @@ mod tests {
             p.gpus[0],
             Gpu {
                 index: 0,
+                vendor: GpuVendor::Nvidia,
                 name: "NVIDIA GeForce RTX 2070 SUPER".into(),
                 mem_mb: 8192,
                 mem_used_mb: 1234,
@@ -306,6 +499,159 @@ mod tests {
                 .gpus
                 .is_empty()
         );
+    }
+
+    // AMD fixtures: the JSON shapes in AMD's rocm-smi and amd-smi docs and
+    // bug reports, in the spellings different ROCm versions use. Not
+    // captured from a machine here (none has an AMD GPU).
+
+    /// ROCm 5.x rocm-smi: lower-case keys, values as strings, a warning
+    /// printed before the JSON and a `system` entry that isn't a card.
+    const ROCM_SMI_5: &str = r#"WARNING: Unlocked monitor_devices lock; it should have been locked{"card0": {"GPU use (%)": "3", "VRAM Total Memory (B)": "17163091968", "VRAM Total Used Memory (B)": "15024128", "Card series": "Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]", "Card model": "0x73bf", "Card vendor": "Advanced Micro Devices, Inc. [AMD/ATI]", "Card SKU": "001"}, "system": {"Driver version": "6.2.4"}}"#;
+
+    /// ROCm 6.x rocm-smi, two cards, Title Case keys and an N/A use.
+    const ROCM_SMI_6: &str = r#"{"card1": {"GPU use (%)": "N/A", "VRAM Total Memory (B)": "68702699520", "VRAM Total Used Memory (B)": "11071488", "Card Series": "AMD Instinct MI210", "Card Model": "0x740f", "Card Vendor": "Advanced Micro Devices, Inc. [AMD/ATI]", "Card SKU": "D67301", "GFX Version": "gfx90a"}, "card0": {"GPU use (%)": "100", "VRAM Total Memory (B)": "68702699520", "VRAM Total Used Memory (B)": "34351349760", "Card Series": "AMD Instinct MI210", "Card Model": "0x740f"}}"#;
+
+    #[test]
+    fn parses_rocm_smi() {
+        let p = parse_probe(&format!("cores 8\nrocm_smi {ROCM_SMI_5}\r\nlbprobe end\n")).unwrap();
+        assert_eq!(
+            p.gpus,
+            [Gpu {
+                index: 0,
+                vendor: GpuVendor::Amd,
+                name: "Navi 21 [Radeon RX 6800/6800 XT / 6900 XT]".into(),
+                mem_mb: 16368,
+                mem_used_mb: 14,
+                util: 3,
+            }]
+        );
+        let p = parse_probe(&format!("cores 8\nrocm_smi {ROCM_SMI_6}\nlbprobe end\n")).unwrap();
+        let got: Vec<_> = p
+            .gpus
+            .iter()
+            .map(|g| (g.index, g.name.as_str(), g.mem_mb, g.mem_used_mb, g.util))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, "AMD Instinct MI210", 65520, 32760, 100),
+                (1, "AMD Instinct MI210", 65520, 10, 0)
+            ]
+        );
+        // Not JSON (no driver loaded), or no product name: no GPU, or a generic one.
+        let p = parse_probe("cores 2\nrocm_smi ERROR: amdgpu not found in modules\nlbprobe end\n");
+        assert!(p.unwrap().gpus.is_empty());
+        let p = parse_probe("cores 2\nrocm_smi {\"card3\": {}}\nlbprobe end\n").unwrap();
+        assert_eq!((p.gpus[0].index, p.gpus[0].name.as_str()), (3, "AMD GPU"));
+    }
+
+    #[test]
+    fn parses_amd_smi() {
+        // ROCm 6.1: lists, {"value", "unit"} objects.
+        let statics = r#"[{"gpu": 0, "asic": {"market_name": "AMD Instinct MI300X", "vendor_id": "0x1002", "device_id": "0x74a1", "target_graphics_version": "gfx942"}}, {"gpu": 1, "asic": {"market_name": "N/A"}}]"#;
+        let metrics = r#"[{"gpu": 0, "usage": {"gfx_activity": {"value": 42, "unit": "%"}, "umc_activity": {"value": 0, "unit": "%"}, "mm_activity": "N/A"}, "mem_usage": {"total_vram": {"value": 196592, "unit": "MB"}, "used_vram": {"value": 283, "unit": "MB"}, "free_vram": {"value": 196309, "unit": "MB"}}}, {"gpu": 1, "usage": {"gfx_activity": "N/A"}, "mem_usage": {"total_vram": {"value": 192, "unit": "GB"}, "used_vram": {"value": 0, "unit": "GB"}}}]"#;
+        let out =
+            format!("cores 8\namd_smi_static {statics}\namd_smi_metric {metrics}\nlbprobe end\n");
+        let p = parse_probe(&out).unwrap();
+        let got: Vec<_> = p
+            .gpus
+            .iter()
+            .map(|g| {
+                (
+                    g.index,
+                    g.vendor,
+                    g.name.as_str(),
+                    g.mem_mb,
+                    g.mem_used_mb,
+                    g.util,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, GpuVendor::Amd, "AMD Instinct MI300X", 196592, 283, 42),
+                (1, GpuVendor::Amd, "AMD GPU", 196608, 0, 0)
+            ]
+        );
+        // ROCm 6.0: strings with units. ROCm 6.4+: wrapped in gpu_data.
+        let statics =
+            r#"{"gpu_data": [{"gpu": 0, "asic": {"market_name": "Radeon RX 7900 XTX"}}]}"#;
+        let metrics = r#"{"gpu_data": [{"gpu": 0, "usage": {"gfx_activity": "7 %"}, "mem_usage": {"total_vram": "24560 MB", "used_vram": "1024 MB"}}]}"#;
+        let p = parse_probe(&format!(
+            "cores 8\namd_smi_static {statics}\namd_smi_metric {metrics}\nlbprobe end\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            p.gpus,
+            [Gpu {
+                index: 0,
+                vendor: GpuVendor::Amd,
+                name: "Radeon RX 7900 XTX".into(),
+                mem_mb: 24560,
+                mem_used_mb: 1024,
+                util: 7,
+            }]
+        );
+        // Only the static call answered: the GPU counts, size unknown.
+        let p = parse_probe(&format!("cores 8\namd_smi_static {statics}\nlbprobe end\n")).unwrap();
+        assert_eq!((p.gpus.len(), p.gpus[0].mem_mb), (1, 0));
+    }
+
+    #[test]
+    fn nvidia_and_amd_on_one_host() {
+        let out = format!(
+            "cores 8\ngpu 0, NVIDIA RTX A2000, 6138, 0, 0\nrocm_smi {ROCM_SMI_5}\nlbprobe end\n"
+        );
+        let p = parse_probe(&out).unwrap();
+        let got: Vec<_> = p.gpus.iter().map(|g| (g.vendor, g.index)).collect();
+        assert_eq!(got, [(GpuVendor::Nvidia, 0), (GpuVendor::Amd, 0)]);
+    }
+
+    /// A dir holding an executable `name` that runs `body`.
+    fn fake_bin(tag: &str, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lb-probe-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join(name);
+        std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn probe_script_reads_rocm_smi() {
+        // Pretty-printed over several lines, with CRLF: the probe joins it.
+        let pretty = ROCM_SMI_6.replace(", ", ",\r\n  ");
+        let dir = fake_bin("rocm", "rocm-smi", &format!("cat <<'EOF'\n{pretty}\nEOF"));
+        let p = run_linux_probe(dir.to_str().unwrap(), &[]);
+        let amd: Vec<_> = p
+            .gpus
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Amd)
+            .collect();
+        assert_eq!(amd.len(), 2, "{p:?}");
+        assert_eq!((amd[0].index, amd[0].util), (0, 100));
+        std::fs::remove_dir_all(&dir).unwrap();
+        // amd-smi only: both calls run.
+        let dir = fake_bin(
+            "amdsmi",
+            "amd-smi",
+            r#"case "$1" in static) echo '[{"gpu": 0, "asic": {"market_name": "AMD Radeon PRO W7900"}}]';; metric) echo '[{"gpu": 0, "mem_usage": {"total_vram": {"value": 49136, "unit": "MB"}}}]';; esac"#,
+        );
+        let p = run_linux_probe(dir.to_str().unwrap(), &[]);
+        let amd: Vec<_> = p
+            .gpus
+            .iter()
+            .filter(|g| g.vendor == GpuVendor::Amd)
+            .collect();
+        assert_eq!(amd.len(), 1, "{p:?}");
+        assert_eq!(
+            (amd[0].name.as_str(), amd[0].mem_mb),
+            ("AMD Radeon PRO W7900", 49136)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -430,7 +776,8 @@ mod tests {
                 t.contains("for t in cargo node; do") && !t.contains('@'),
                 "{t}"
             );
-            assert!(s.contains("nvidia-smi") && !s.contains("@GPU@") && !s.contains("@DISK@"));
+            assert!(s.contains("nvidia-smi") && s.contains("rocm-smi"));
+            assert!(!s.contains("@GPU@") && !s.contains("@DISK@"));
             assert!(s.contains("\"$HOME\"/$'.loadbearer'"));
             assert!(s.starts_with("main() {"));
             assert!(s.trim_end().ends_with("main </dev/null 2>&1"));
