@@ -13,7 +13,7 @@ systemctl --user daemon-reload && systemctl --user enable --now loadbearer
 lb doctor                                           # checks everything, prints fixes
 lb hosts                                            # all machines online?
 lb each -- 'uname -a'                               # once on every machine
-lb run -- 'cargo test'                              # one job; exits with its exit code
+lb run --here -- 'cargo test'                       # this folder's tests on one machine; exits with their exit code
 lb run --gpus 1 -- 'nvidia-smi'                     # a job with a GPU to itself
 lb run --mem 4G -- './sim'                          # only where 4 GB of RAM is free
 ```
@@ -43,9 +43,49 @@ AI agents: `lb guide` prints a compact cheat sheet, and `lb setup-agents` instal
 
 - Coordinator: Linux with `ssh`, systemd (user units) for the service.
 - Linux hosts: `bash`, coreutils, `git` for `--repo`.
-- Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed.
+- Windows hosts: OpenSSH server and [Git for Windows](https://gitforwindows.org/) (jobs run in Git Bash: `C:\PROGRA~1\Git\bin\bash.exe -s`, which works from both cmd and PowerShell default shells). No WSL needed, but a WSL distro can be a second, Linux host on the same machine: see [WSL hosts](#wsl-hosts).
 - GPU hosts: an NVIDIA driver with `nvidia-smi` on the job shell's `PATH`.
 - Colab: a runtime paid for with compute units, and an sshd on the daemon's machine that Colab can reach. See [COLAB.md](COLAB.md).
+
+## WSL hosts
+
+A Windows machine can also lend its cores as a Linux host, through a WSL2 distro. Nothing listens inside the distro: lb reaches it over the Windows machine's ssh alias and starts the job shell with `wsl.exe`.
+
+```toml
+[[host]]
+name = "laptop-wsl"
+ssh = "justino"                               # the same alias as the Windows host
+os = "linux"
+shell = "wsl.exe -d Ubuntu-24.04 -- bash -s"  # jobs run inside the distro
+dedicated = true                              # same machine as "laptop": only take jobs that ask
+gpus = 0                                      # leave the GPU to the Windows host
+tags = ["cargo", "wsl"]                       # what a job may ask for to land here
+```
+
+Set the distro up once. On the Windows machine:
+
+```sh
+wsl.exe --install -d Ubuntu-24.04 --no-launch
+wsl.exe -d Ubuntu-24.04 -u root            # a root shell in the distro, for the next block
+```
+
+In that root shell (this example installs Rust):
+
+```sh
+useradd -m -s /bin/bash lb
+printf '[user]\ndefault=lb\n\n[interop]\nappendWindowsPath=false\n' > /etc/wsl.conf
+apt-get update && apt-get install -y build-essential git curl ca-certificates pkg-config libssl-dev
+su - lb -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y'
+for b in cargo rustc rustup rustfmt rustdoc cargo-fmt cargo-clippy clippy-driver; do ln -sf /home/lb/.cargo/bin/$b /usr/local/bin/$b; done
+```
+
+Then `wsl.exe --terminate Ubuntu-24.04` on the Windows machine, so `/etc/wsl.conf` takes effect, and restart the daemon.
+
+- Jobs run in `bash -s`, which reads neither `~/.profile` nor `~/.bashrc`, so tools must be on the default `PATH`. That is why the cargo commands are linked into `/usr/local/bin`.
+- A dedicated host matches only its name and the tags in its config, not the tools the probe finds. List the tools jobs will ask for in `tags`.
+- The two entries are one machine. The Windows host sees the distro's work as outside load and takes fewer jobs; the WSL host can't see Windows work. `dedicated = true` keeps plain jobs from filling both at once, but tool jobs and plain jobs running together can still overbook the machine for a while.
+- The probe and the warm sessions keep the distro, and so the WSL2 virtual machine, running while the Windows machine is on. It holds memory (up to half the machine's RAM by default; cap it in `%UserProfile%\.wslconfig`). Leave machines that are short of RAM as plain Windows hosts.
+- `nvidia-smi` works inside WSL, so without `gpus = 0` the same card would be offered twice.
 
 ## Config
 

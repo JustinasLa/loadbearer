@@ -23,12 +23,28 @@ One always-on machine runs the scheduler and reaches the others over SSH. Nothin
 ## Why it's nice
 
 - **Nothing to install** on the other machines. Linux and Windows both work.
-- **Fair.** Work goes where there's free CPU right now.
+- **Runs the code in front of you.** `--here` sends your project folder as it is, uncommitted changes included, and `--out` brings the result files back.
+- **Fair.** Work goes where there's free CPU and memory right now.
+- **Stays out of your way.** Jobs run at low priority, so a machine you're using stays quick.
 - **GPUs too.** A render gets a whole graphics card to itself: `lb run --gpus 1 -- ...`
 - **Borrow Google Colab.** A paid Colab runtime can join as an extra GPU machine while its notebook runs. [How](docs/COLAB.md)
-- **Survives sleep.** A laptop shuts its lid, its jobs rerun elsewhere.
-- **Fast.** Jobs start in milliseconds.
+- **Survives sleep and restarts.** A laptop shuts its lid, its jobs rerun elsewhere. Restart loadbearer and its jobs start again.
+- **Fast.** Jobs start in milliseconds, and a build can keep its cache between runs.
 - **Private.** Jobs run only on machines you add, and the control service stays local.
+
+## Day to day
+
+```sh
+lb run --here -- 'cargo test'                  # test this folder on the freest machine
+lb run --here --out 'dist/*' -- 'make dist'    # build somewhere else, get the files back
+lb shard -n 40 -- './sim --seed $LB_SHARD'     # 40 copies, spread over every machine
+lb run --gpus 1 -- 'python train.py'           # a graphics card to itself
+lb run --priority high -- 'cargo check'        # a quick check jumps the queue
+lb run --mem 8G -- './big-job'                 # only where 8 GB of memory is free
+lb hosts                                       # which machines are on, and how busy
+```
+
+Each machine also reports which tools it has, so `--requires cargo` (or `python3`, `docker`, `blender`) picks one that can run the job.
 
 ## Get started
 
@@ -38,7 +54,7 @@ mkdir -p ~/.config/loadbearer && cp examples/config.toml ~/.config/loadbearer/co
 cp deploy/loadbearer.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now loadbearer
 lb doctor                       # checks everything, prints fixes
-lb run -- 'cargo test'          # one job on the best machine
+lb run --here -- 'cargo test'   # this folder's tests, on the best machine
 ```
 
 More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md) · [contributing](AGENTS.md)

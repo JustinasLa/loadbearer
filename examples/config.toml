@@ -40,6 +40,17 @@ tags = ["laptop"]
 # cache_max_gb = 20            # cap for the job caches (LB_CACHE) kept on this host
 # gpus = 0                     # NVIDIA GPUs are found with nvidia-smi; 0 keeps jobs off them
 
+# The laptop's Ubuntu under WSL2, as a second host on the same machine: Linux
+# tools (here Rust) on the laptop's cores. See "WSL hosts" in docs/REFERENCE.md.
+# [[host]]
+# name = "laptop-wsl"
+# ssh = "justino"              # the same alias as the Windows host
+# os = "linux"
+# shell = "wsl.exe -d Ubuntu-24.04 -- bash -s"
+# dedicated = true             # only jobs that ask: --requires cargo, wsl or laptop-wsl
+# gpus = 0                     # leave the GPU to the Windows host
+# tags = ["cargo", "wsl"]
+
 # Google Colab runtime (GPU or CPU): `lb colab setup` adds this. It is online
 # only while its notebook cell runs, and takes only jobs with --requires colab.
 # [[host]]
