@@ -279,18 +279,30 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
         ));
     }
 
-    // A unit installed by an older lb kills the jobs on this machine at every
-    // restart instead of leaving them for the next daemon.
+    // A unit installed by an older lb kills the jobs on this machine at
+    // every restart, and drops --secret values.
     if let Ok(unit) = std::fs::read_to_string(unit_path()) {
-        let kills = unit.lines().any(|l| l.trim() == "KillMode=mixed");
+        let has = |line: &str| unit.lines().any(|l| l.trim() == line);
+        let problem = if has("KillMode=mixed") {
+            Some(
+                "the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)",
+            )
+        } else if !unit
+            .lines()
+            .any(|l| l.trim().starts_with("FileDescriptorStoreMax="))
+        {
+            Some(
+                "the systemd unit doesn't keep --secret values across a daemon restart (no FileDescriptorStoreMax)",
+            )
+        } else {
+            None
+        };
         checks.push(check(
             "service",
-            !kills,
-            if kills {
-                "the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)"
-            } else {
-                "the systemd unit leaves running jobs alone on a restart"
-            },
+            problem.is_none(),
+            problem.unwrap_or(
+                "the systemd unit keeps running jobs and their --secret values across a restart",
+            ),
             Some("lb init --keep-config  # installs the current unit".into()),
         ));
     }

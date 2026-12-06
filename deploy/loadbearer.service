@@ -20,6 +20,10 @@ Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # So systemd must not kill what is left in the unit: jobs on this machine run
 # in it. `systemctl --user stop` therefore doesn't stop jobs; `lb cancel` does.
 KillMode=process
+# lb keeps --secret values in a memfd that it hands to systemd here, so the
+# next daemon gets them back after a restart or crash; never on disk.
+NotifyAccess=main
+FileDescriptorStoreMax=1
 TimeoutStopSec=30
 
 [Install]
