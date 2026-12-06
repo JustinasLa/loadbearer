@@ -88,4 +88,4 @@ Known limits:
 
 The full list is in the [reference](docs/REFERENCE.md#limitations).
 
-More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md)
+More: [reference](docs/REFERENCE.md) · [Colab](docs/COLAB.md) · [agent guide](docs/AGENT_GUIDE.md) · [uninstall](docs/REFERENCE.md#uninstall)

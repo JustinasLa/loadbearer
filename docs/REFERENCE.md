@@ -215,6 +215,62 @@ What each one is for, and where lb differs. Facts about the other tools are from
 - **Ray** is a Python framework: you write tasks and actors with its API and it places them across a cluster. Its docs support multi-machine clusters on Linux only. lb needs no changes to your program and runs any shell command, on Windows hosts too.
 - **GitHub Actions self-hosted runners** run workflow jobs that GitHub sends them, on machines that run the runner application, matched by labels. lb runs a command when you type it, on your uncommitted tree with `--here`, and streams the output back. It can also serve as a step inside a workflow: `lb run --repo <url> --rev "$GITHUB_SHA" -- 'make test'`.
 
+## Uninstall
+
+Go in this order: the hosts are cleaned through the daemon, and the agent step uses the `lb` binary.
+
+**1. The hosts.** Everything lb leaves on a host is in its `base_dir` (default `~/.loadbearer`, on Windows `%USERPROFILE%\.loadbearer`): job dirs (`work/`), pidfiles (`run/`), job caches (`jobcache/`, the `LB_CACHE` dirs), `--repo` mirrors (`cache/`) and `--here` snapshots (`cache/here/`). With no jobs running (`lb status`), delete it on every host while the daemon is still up:
+
+```sh
+lb each -- 'cd / && rm -rf "${LB_CACHE%/jobcache/*}" && echo "removed ${LB_CACHE%/jobcache/*}"'
+```
+
+`${LB_CACHE%/jobcache/*}` is the host's `base_dir`, so this also works for a custom one, on Linux and Windows hosts alike. Each host also prints a harmless `run/<id>.pid: No such file or directory`: the worker writes to the job's pidfile after the command has deleted it. `lb each` skips some hosts:
+
+- Drained hosts: `lb enable HOST` first.
+- Dedicated hosts, such as a WSL distro: `lb run --requires HOST -- '<the same command>'`.
+- Offline hosts: `ssh ALIAS 'rm -rf ~/.loadbearer'` once they are back.
+- Colab runtimes: skip them. Colab deletes a runtime when it is released.
+
+Then stop the daemon (step 4) soon. A worker shell that starts in between makes a few empty dirs again; `ssh ALIAS 'rm -rf ~/.loadbearer'` removes them.
+
+**2. Agent skills and instructions** (only if you ran `lb setup-agents`, on each machine where you ran it). `lb setup-agents --dry-run` lists the files it manages here; the ones marked `unchanged` or `would update` exist. For each agent root, delete the skill folder and the block between the `<!-- loadbearer:start -->` and `<!-- loadbearer:end -->` markers, which leaves the rest of the file alone:
+
+```sh
+for root in ~/.claude ~/.codex ~/.t3/userdata/providers/antigravity/*/config; do
+  [ -d "$root" ] || continue
+  rm -rf "$root/skills/loadbearer"
+  for f in "$root/CLAUDE.md" "$root/AGENTS.md"; do
+    [ -f "$f" ] && sed -i '/<!-- loadbearer:start -->/,/<!-- loadbearer:end -->/d' "$f"
+  done
+done
+```
+
+If lb created one of those instruction files, it is empty now and you can delete it.
+
+**3. Colab** (only if you ran `lb colab setup`). Remove the tunnel key's line from `authorized_keys` (or from the file you gave `--authorized-keys`):
+
+```sh
+sed -i '/loadbearer-colab-tunnel$/d' ~/.ssh/authorized_keys
+```
+
+The keys, `known_hosts`, `tunnel-guard`, `setup.json` and the notebook are in the colab dir, `~/.config/loadbearer/colab/`, which step 4 deletes along with the config. If `colab_dir` points elsewhere, delete that dir. In Colab, delete the `LB_COLAB` secret (key icon) and the uploaded `loadbearer-colab.ipynb` (in Google Drive under `Colab Notebooks`).
+
+**4. The daemon's machine.** If your config sets `state_dir` or `colab_dir`, note them first (`grep -E '^(state_dir|colab_dir)' ~/.config/loadbearer/config.toml`) and delete those paths instead of the defaults below.
+
+```sh
+systemctl --user disable --now loadbearer         # stops the daemon, its workers and ssh sessions
+rm -f ~/.config/systemd/user/loadbearer.service
+systemctl --user daemon-reload
+rm -rf ~/.local/state/loadbearer                  # state_dir: logs, jobs.json, ssh sockets (mux/), snapshots, --out files
+rm -rf ~/.config/loadbearer                       # config.toml and colab/
+rm -f ~/.local/bin/lb                             # the binary
+sudo rm -f /usr/local/bin/lb                      # only if you made that link (see Install)
+command -v lb                                     # prints nothing once every copy is gone
+```
+
+If you ran `loginctl enable-linger` only for lb, `loginctl disable-linger` turns it off again.
+
 ## Development
 
 Tests: `cargo test` (unit tests, an in-process daemon with local fake hosts, and doc checks).
