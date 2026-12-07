@@ -3972,6 +3972,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_in_log_counts_from_the_log_unless_it_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("j.log");
+        // 10 bytes of setup and notes, then 25 of output; 20 were saved.
+        std::fs::write(&log, [b'x'; 35]).unwrap();
+        let rt = |log_other| AttemptRt {
+            offset: 20,
+            since: 0,
+            in_setup: false,
+            log_other,
+        };
+        assert_eq!(output_in_log(&rt(Some(10)), &log), 25);
+        // No count (old attempts.json, or the command ended): the offset.
+        assert_eq!(output_in_log(&rt(None), &log), 20);
+        // A count that doesn't fit the log: never less than was saved.
+        assert_eq!(output_in_log(&rt(Some(30)), &log), 20);
+        assert_eq!(output_in_log(&rt(Some(50)), &log), 20);
+        assert_eq!(
+            output_in_log(&rt(Some(10)), &dir.path().join("gone.log")),
+            20
+        );
+        // The log is full and output went to its tail file.
+        std::fs::write(crate::joblog::tail_path(&log), b"").unwrap();
+        assert_eq!(output_in_log(&rt(Some(10)), &log), 20);
+    }
+
+    #[test]
     fn queue_follows_priority_then_age_and_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = Config::parse(&format!(
