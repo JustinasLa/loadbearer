@@ -8,7 +8,7 @@
 
 <p align="center"><img src="docs/img/hero.svg" alt="24 jobs split across three machines while a training job runs on a Colab GPU; pc goes offline and its jobs move to the others" width="100%"></p>
 
-Type one command. loadbearer runs it on whichever machine has the most free CPU or GPU, or splits it across all of them. If a machine drops off, its work moves to the others.
+Type one command. loadbearer runs it on whichever machine has the most free CPU or GPU, or splits it across all of them. If a machine drops off for a moment, its jobs carry on there; if it stays away, they move to the others.
 
 <p align="center"><img src="docs/img/how-it-works.svg" alt="Step 1: you type one command. Step 2: loadbearer picks the best machine, here the one whose GPU is free. Step 3: the output and exit code come back to you." width="100%"></p>
 
@@ -43,7 +43,7 @@ lb hosts                                      # which machines are on, and how b
 - **Runs your uncommitted code**, and brings result files back.
 - **Stays out of your way**: jobs run at low priority, and busy machines are skipped.
 - **GPUs too**, including a [Google Colab runtime](docs/COLAB.md).
-- **Survives** sleep, dropped machines and restarts: `lb restart` (after an upgrade or a config change) keeps running jobs and says which ones it picked back up.
+- **Survives** sleep, dropped connections and restarts: a job whose connection drops is picked up again on its machine; `lb restart` (after an upgrade or a config change) keeps running jobs and says which ones it picked back up.
 
 ## Why not …?
 
