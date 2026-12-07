@@ -472,9 +472,10 @@ pub async fn start_with(
 }
 
 /// How long a stopping daemon waits for running jobs to let go (their
-/// sessions are closed and the jobs left running for the next daemon).
-/// Keep it under `TimeoutStopSec` in deploy/loadbearer.service.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
+/// sessions are closed and the jobs left running for the next daemon). Jobs
+/// still in setup get all but the last 5 s of it to finish their setup.
+/// Keep it under `TimeoutStopSec` (30 s) in deploy/loadbearer.service.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(25);
 
 /// `lb serve`: run until SIGINT/SIGTERM, then save the state. A restart
 /// (SIGTERM, unless systemd is stopping the unit) leaves the running jobs
