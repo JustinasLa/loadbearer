@@ -150,6 +150,14 @@ pub enum Shutdown {
     Stop,
 }
 
+/// Why the daemon picks a running attempt up again.
+enum Reattach {
+    /// The daemon restarted while the job ran.
+    Restart,
+    /// The connection the attempt ran on dropped; this is how it ended.
+    Dropped(Outcome),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Cancel,
@@ -254,6 +262,15 @@ struct HostRt {
 }
 
 impl HostRt {
+    /// The daemon lost its connection to a job here: check the host again
+    /// before it gets more work, and drop sessions that may be dead too.
+    fn lost(&mut self, msg: &str) {
+        self.suspect = true;
+        self.idle.clear();
+        self.clear_warmed();
+        self.last_error = Some(msg.to_string());
+    }
+
     /// Give back the room a job's attempt held here.
     fn release(&mut self, job: &Job) {
         let id = job.id.as_str();
@@ -628,6 +645,10 @@ struct Inner {
     interrupted: Vec<String>,
     /// What became of each job in `interrupted` (`GET /recovery`).
     recovery: HashMap<String, RecoverState>,
+    /// (job, host) pairs where what is left of an attempt the daemon lost
+    /// touch with still has to be killed. The job doesn't go back to that
+    /// host until it is, so two copies never run there.
+    cleanups: BTreeSet<(String, usize)>,
     /// Running attempts, by job id (saved in `attempts.json`).
     attempts: HashMap<String, AttemptRt>,
     /// `attempts` changed since it was last saved.
@@ -837,6 +858,7 @@ impl Daemon {
             secrets_dirty: false,
             interrupted: Vec::new(),
             recovery: HashMap::new(),
+            cleanups: BTreeSet::new(),
             attempts: HashMap::new(),
             attempts_dirty: false,
             attempts_seq: 0,
@@ -1017,6 +1039,7 @@ impl Daemon {
                 submitted_at: now,
                 started_at: None,
                 finished_at: None,
+                reconnecting_since: None,
             };
             let seq = inner.next_seq;
             inner.next_seq += 1;
@@ -1675,9 +1698,18 @@ impl Daemon {
                     // A shared job also stays off GPUs that jobs of its own
                     // priority wait for whole.
                     let drain = demand.gpu_share.is_some() && prio_gpu_claimed[prio];
-                    let views = if has_higher || drain {
+                    // Hosts where an earlier attempt of it may still run.
+                    let blocked: Vec<usize> = inner
+                        .cleanups
+                        .range((key.id.clone(), 0)..=(key.id.clone(), usize::MAX))
+                        .map(|(_, hi)| *hi)
+                        .collect();
+                    let views = if has_higher || drain || !blocked.is_empty() {
                         scratch_views.clear();
                         scratch_views.extend(base_views.iter().cloned());
+                        for &b in &blocked {
+                            scratch_views[b].schedulable = false;
+                        }
                         for (v, c) in scratch_views.iter_mut().zip(&claims) {
                             for c in &c[prio + 1..] {
                                 v.hold_back(c.cpus, c.gpus + c.shared_gpus, c.mem_mb);
@@ -2024,7 +2056,14 @@ impl Daemon {
             }
             break o;
         };
-        self.finish_attempt(&id, hi, outcome);
+        // The command started and the connection dropped: it most likely
+        // still runs there, so pick it up again rather than run it twice.
+        let dropped = outcome.ran && outcome.exit.is_none() && outcome.stop.is_none();
+        if dropped && self.cfg.reconnect_secs > 0 && !self.lock().stopping {
+            self.reconnect(&id, hi, stop_rx, outcome).await;
+        } else {
+            self.finish_attempt(&id, hi, outcome);
+        }
     }
 
     /// Most bytes of a job's output kept on its host for a restarted daemon
@@ -2391,7 +2430,10 @@ impl Daemon {
                             self.output_ends(&id, offset);
                         }
                     }
-                    Ev::Marker(Marker::Start) => started = true,
+                    Ev::Marker(Marker::Start) => {
+                        started = true;
+                        self.reconnected(&id);
+                    }
                     Ev::Marker(Marker::Run) => {
                         ran = true;
                         in_cmd = true;
@@ -2693,6 +2735,7 @@ impl Daemon {
             };
             let host = &mut inner.hosts[hi];
             host.release(job);
+            job.reconnecting_since = None;
             if inner.stopping && o.exit.is_none() {
                 // The attempt may still be running there. The job stays
                 // `running` in jobs.json (and its output offset in
@@ -2740,17 +2783,19 @@ impl Daemon {
                 (_, Some(0)) => JobState::Succeeded,
                 (_, Some(_)) => JobState::Failed,
                 (None | Some(Stop::Detach), None) => {
-                    let why = match last_line(o.stderr.trim()) {
-                        "" => format!("exit {}", fmt_code(o.transport_code)),
-                        s => format!("exit {}: {s}", fmt_code(o.transport_code)),
+                    let msg = if o.gone {
+                        // Reconnected, but the job is gone (the host rebooted).
+                        format!(
+                            "lost connection to {}, and nothing of attempt {} is left there",
+                            host.cfg.name, job.attempts
+                        )
+                    } else {
+                        let msg = lost_msg(&host.cfg.name, &o);
+                        host.lost(&msg);
+                        reprobe = true;
+                        msg
                     };
-                    let msg = format!("lost connection to {} ({why})", host.cfg.name);
                     notes += &format!("[lb] {msg}\n");
-                    host.suspect = true;
-                    host.idle.clear();
-                    host.clear_warmed();
-                    host.last_error = Some(msg.clone());
-                    reprobe = true;
                     if may_retry(job, retries_default) {
                         notes += "[lb] requeued on another host\n";
                         requeue = true;
@@ -2780,8 +2825,9 @@ impl Daemon {
         self.bump();
         if o.exit.is_none() {
             // No exit marker: the job may still be running there, or a cancel
-            // flag may be waiting for a job that never arrived. Clean up both.
-            self.remote_cancel(hi, id, false);
+            // flag may be waiting for a job that never arrived. Clean up both,
+            // once the host answers if it doesn't now.
+            self.cleanup_later(hi, id);
         }
         if reprobe {
             let d = self.clone();
@@ -3110,7 +3156,7 @@ impl Daemon {
     /// (without using a retry, up to `FREE_RESTART_RERUNS` times). While the host can't be reached
     /// the job waits for it, since it may still be running there.
     async fn recover(self: Arc<Self>, id: String) {
-        let (hi, host_name, attempt, stop_rx) = {
+        let (hi, host_name, stop_rx) = {
             let mut inner = self.lock();
             let Some(job) = inner.jobs.get(&id) else {
                 return;
@@ -3124,10 +3170,10 @@ impl Daemon {
             self.note_locked(&mut inner, &id, &note);
             inner.notify_job(&id);
             let rx = inner.stops.get(&id).map(|tx| tx.subscribe());
-            (hi, host_name, attempt, rx)
+            (hi, host_name, rx)
         };
         self.bump();
-        let (Some(hi), Some(mut stop_rx)) = (hi, stop_rx) else {
+        let (Some(hi), Some(stop_rx)) = (hi, stop_rx) else {
             self.note(
                 &id,
                 &format!("[lb] host {host_name:?} is no longer configured; cannot pick the job up or stop it there\n"),
@@ -3135,16 +3181,73 @@ impl Daemon {
             self.rerun_after_restart(&id, None).await;
             return;
         };
+        self.reattach(&id, hi, stop_rx, Reattach::Restart).await;
+    }
+
+    /// The connection a running attempt was followed on dropped (a Wi-Fi
+    /// blip, a laptop that slept, a worker that died): the job most likely
+    /// still runs on its host. Mark the host suspect and pick the job up
+    /// there again, for up to `reconnect_secs`.
+    async fn reconnect(
+        self: &Arc<Self>,
+        id: &str,
+        hi: usize,
+        stop_rx: watch::Receiver<Option<Stop>>,
+        o: Outcome,
+    ) {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let msg = lost_msg(&inner.hosts[hi].cfg.name, &o);
+            inner.hosts[hi].lost(&msg);
+            if let Some(job) = inner.jobs.get_mut(id) {
+                job.reconnecting_since = Some(now_ms());
+                inner.dirty = true;
+            }
+            let note = format!(
+                "[lb] {msg}; the job may still be running there: reconnecting for up to {}s (`lb cancel {id}` gives up on it)\n",
+                self.cfg.reconnect_secs
+            );
+            self.note_locked(inner, id, &note);
+            inner.notify_job(id);
+        }
+        self.bump();
+        let d = self.clone();
+        tokio::spawn(async move { d.probe_host(hi).await });
+        self.reattach(id, hi, stop_rx, Reattach::Dropped(o)).await;
+    }
+
+    /// Follow a running attempt on host `hi` again through the worker's
+    /// `attach` op, until it ends. While the host can't be reached, try
+    /// again with backoff (up to every `probe_interval_secs`); `lb cancel`
+    /// and `--timeout` still end the job meanwhile. After a dropped
+    /// connection, give up once the host has been unreachable for
+    /// `reconnect_secs` and run the job again (a lost connection).
+    async fn reattach(
+        self: &Arc<Self>,
+        id: &str,
+        hi: usize,
+        mut stop_rx: watch::Receiver<Option<Stop>>,
+        why: Reattach,
+    ) {
+        let host_name = self.lock().hosts[hi].cfg.name.clone();
+        let window = Duration::from_secs(self.cfg.reconnect_secs);
+        let max_pause = Duration::from_secs(self.cfg.probe_interval_secs);
+        let (mut last, mut give_up_at) = match why {
+            Reattach::Restart => (None, None),
+            Reattach::Dropped(o) => (Some(o), Some(Instant::now() + window)),
+        };
         let cap = self.out_cap();
+        let mut pause = Duration::from_secs(1).min(max_pause);
         let mut waiting = false;
         let mut capped = false;
         loop {
             let (rt, job) = {
                 let inner = self.lock();
-                let Some(job) = inner.jobs.get(&id).cloned() else {
+                let Some(job) = inner.jobs.get(id).cloned() else {
                     return;
                 };
-                (inner.attempts.get(&id).copied(), job)
+                (inner.attempts.get(id).copied(), job)
             };
             let rt = rt.unwrap_or(AttemptRt {
                 offset: 0,
@@ -3152,29 +3255,36 @@ impl Daemon {
                 in_setup: false,
                 log_other: None,
             });
+            let timeout_at = job.spec.timeout_secs.map(|s| {
+                let end = rt.since.saturating_add(s.saturating_mul(1000));
+                Instant::now() + Duration::from_millis(end.saturating_sub(now_ms()))
+            });
+            // A cancel (or the daemon stopping) that came while no worker
+            // was watching.
+            let pending = *stop_rx.borrow_and_update();
+            if let Some(stop) = pending {
+                self.give_up_reattach(id, hi, stop, job.spec.timeout_secs);
+                return;
+            }
             if cap > 0 && rt.offset >= cap && !capped {
                 capped = true;
                 self.note(
-                    &id,
+                    id,
                     &format!(
                         "[lb] {host_name} keeps only the first {} MB of a job's output; anything it printed after that while the daemon was away is missing\n",
                         self.cfg.max_log_mb
                     ),
                 );
             }
-            let timeout_at = job.spec.timeout_secs.map(|s| {
-                let end = rt.since.saturating_add(s.saturating_mul(1000));
-                Instant::now() + Duration::from_millis(end.saturating_sub(now_ms()))
-            });
-            let line = script::attach_line(&id, rt.offset, &job.spec.out, crate::outfiles::MAX_OUT);
-            let o = match JobLog::open(&self.log_path(&id), self.cfg.max_log_mb * 1024 * 1024) {
+            let line = script::attach_line(id, rt.offset, &job.spec.out, crate::outfiles::MAX_OUT);
+            let o = match JobLog::open(&self.log_path(id), self.cfg.max_log_mb * 1024 * 1024) {
                 Err(e) => Outcome::failed(format!("cannot open log: {e}")),
                 Ok(log) => {
                     let (reply, result) = oneshot::channel();
                     self.spawn_worker(
                         hi,
                         Some(Assignment {
-                            job_id: id.clone(),
+                            job_id: id.to_string(),
                             push_line: line.clone(),
                             line,
                             snapshot: None,
@@ -3190,45 +3300,81 @@ impl Daemon {
                 }
             };
             if o.gone {
-                self.note(
-                    &id,
-                    &format!(
-                        "[lb] nothing of attempt {attempt} is left on {host_name} to pick up\n"
-                    ),
-                );
-                self.rerun_after_restart(&id, Some(hi)).await;
+                match last {
+                    None => {
+                        self.note(
+                            id,
+                            &format!(
+                                "[lb] nothing of attempt {} is left on {host_name} to pick up\n",
+                                job.attempts
+                            ),
+                        );
+                        self.rerun_after_restart(id, Some(hi)).await;
+                    }
+                    // A lost connection after all: run it again.
+                    Some(_) => self.finish_attempt(id, hi, Outcome { ran: true, ..o }),
+                }
                 return;
             }
             if o.exit.is_some() || o.stop.is_some() {
-                // Done, cancelled, timed out, or the daemon is stopping again.
-                self.finish_attempt(&id, hi, o);
+                // Done, cancelled, timed out, or the daemon is stopping.
+                self.finish_attempt(id, hi, o);
                 return;
             }
-            // The host can't be reached, or the connection dropped while we
-            // followed the job: it may well still be running. Try again.
+            // The host can't be reached, or the connection dropped again
+            // while we followed the job: it may well still be running.
+            if o.ran {
+                // It followed the job again just now: the window starts again.
+                waiting = false;
+                pause = Duration::from_secs(1).min(max_pause);
+                give_up_at = give_up_at.map(|_| Instant::now() + window);
+            }
             if !waiting {
                 waiting = true;
-                self.mark_recovery(&id, RecoverState::Unreachable);
+                self.mark_recovery(id, RecoverState::Unreachable);
                 let why = match last_line(o.stderr.trim()) {
                     "" => format!("exit {}", fmt_code(o.transport_code)),
                     s => s.to_string(),
                 };
+                let until = match give_up_at {
+                    Some(_) => format!("for up to {}s", self.cfg.reconnect_secs),
+                    None => format!("until it answers, at least every {}s", max_pause.as_secs()),
+                };
                 self.note(
-                    &id,
+                    id,
                     &format!(
-                        "[lb] cannot reach {host_name} to pick the job up ({why}); trying again every {}s (`lb cancel {id}` gives up on it)\n",
-                        self.cfg.probe_interval_secs
+                        "[lb] cannot reach {host_name} to pick the job up ({why}); trying again {until} (`lb cancel {id}` gives up on it)\n"
                     ),
                 );
             }
-            let pause = tokio::time::sleep(Duration::from_secs(self.cfg.probe_interval_secs));
+            self.set_reconnecting(id);
+            last = last.map(|_| o);
+            if let Some(end) = give_up_at
+                && Instant::now() >= end
+            {
+                self.note(
+                    id,
+                    &format!(
+                        "[lb] {host_name} stayed unreachable for {}s; giving up on attempt {} there\n",
+                        self.cfg.reconnect_secs, job.attempts
+                    ),
+                );
+                // A lost connection: run it again (if it may), and kill what
+                // is left there once the host is back.
+                let o = last.take().unwrap_or_default();
+                self.finish_attempt(id, hi, Outcome { ran: true, ..o });
+                return;
+            }
+            let wake = give_up_at.map_or(Instant::now() + pause, |end| {
+                (Instant::now() + pause).min(end)
+            });
             let deadline = tokio::time::sleep_until(
                 timeout_at
                     .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 86400))
                     .into(),
             );
             let stop = tokio::select! {
-                _ = pause => None,
+                _ = tokio::time::sleep_until(wake.into()) => None,
                 _ = deadline => Some(Stop::Timeout),
                 ch = stop_rx.changed() => match ch {
                     Ok(()) => *stop_rx.borrow(),
@@ -3236,32 +3382,86 @@ impl Daemon {
                 },
             };
             if let Some(stop) = stop {
-                if stop == Stop::Timeout {
-                    self.note(
-                        &id,
-                        &format!(
-                            "[lb] timed out after {}s\n",
-                            job.spec.timeout_secs.unwrap_or(0)
-                        ),
-                    );
-                }
-                let given_up = stop != Stop::Detach;
-                self.finish_attempt(
-                    &id,
-                    hi,
-                    Outcome {
-                        stop: Some(stop),
-                        ran: true,
-                        ..Default::default()
-                    },
-                );
-                if given_up {
-                    // It may still run there: stop it once the host is back.
-                    self.stop_left_behind(&id, hi).await;
-                }
+                self.give_up_reattach(id, hi, stop, job.spec.timeout_secs);
                 return;
             }
+            pause = (pause * 2).min(max_pause);
         }
+    }
+
+    /// A cancel, `--timeout` or the daemon stopping while the job's host
+    /// can't be reached. The job ends (or, when the daemon stops, stays
+    /// `running` for the next daemon); what is left of it on the host is
+    /// killed once the host is back.
+    fn give_up_reattach(self: &Arc<Self>, id: &str, hi: usize, stop: Stop, timeout: Option<u64>) {
+        match stop {
+            Stop::Timeout => self.note(
+                id,
+                &format!("[lb] timed out after {}s\n", timeout.unwrap_or(0)),
+            ),
+            Stop::Cancel => self.note(id, "[lb] cancel requested\n"),
+            Stop::Detach => {}
+        }
+        self.finish_attempt(
+            id,
+            hi,
+            Outcome {
+                stop: Some(stop),
+                ran: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Show the job as reconnecting (`lb status`).
+    fn set_reconnecting(&self, id: &str) {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let Some(job) = inner.jobs.get_mut(id) else {
+                return;
+            };
+            if job.state != JobState::Running || job.reconnecting_since.is_some() {
+                return;
+            }
+            job.reconnecting_since = Some(now_ms());
+            inner.dirty = true;
+            inner.notify_job(id);
+        }
+        self.bump();
+    }
+
+    /// A worker reached the job's host again.
+    fn reconnected(&self, id: &str) {
+        {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let Some(job) = inner.jobs.get_mut(id) else {
+                return;
+            };
+            if job.reconnecting_since.take().is_none() {
+                return;
+            }
+            inner.dirty = true;
+            inner.notify_job(id);
+        }
+        self.bump();
+    }
+
+    /// Kill what is left of an attempt on host `hi` in the background, now
+    /// or once the host answers. The job can't go back to that host until
+    /// then.
+    fn cleanup_later(self: &Arc<Self>, hi: usize, id: &str) {
+        let key = (id.to_string(), hi);
+        if !self.lock().cleanups.insert(key.clone()) {
+            return; // one is already on its way
+        }
+        let d = self.clone();
+        tokio::spawn(async move {
+            d.stop_left_behind(&key.0, key.1).await;
+            d.lock().cleanups.remove(&key);
+            d.wake.notify_one();
+        });
     }
 
     /// Kill what is left of a job's attempt on a host (and drop its cancel
@@ -4042,6 +4242,15 @@ pub fn is_relative_path(p: &str) -> bool {
         && !p.starts_with('/')
         && !p.contains(['\\', ':', '\0', '\n'])
         && p.split('/').all(|c| c != "..")
+}
+
+/// What the daemon says when it loses the connection an attempt ran on.
+fn lost_msg(host: &str, o: &Outcome) -> String {
+    let why = match last_line(o.stderr.trim()) {
+        "" => format!("exit {}", fmt_code(o.transport_code)),
+        s => format!("exit {}: {s}", fmt_code(o.transport_code)),
+    };
+    format!("lost connection to {host} ({why})")
 }
 
 fn fmt_code(c: Option<i32>) -> String {

@@ -261,6 +261,10 @@ pub struct Job {
     pub submitted_at: u64,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
+    /// Running, but the daemon lost its connection to the host and is
+    /// reconnecting to pick the job up there (unix ms, since when).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnecting_since: Option<u64>,
 }
 
 /// How many times a job runs again after a daemon restart without using a

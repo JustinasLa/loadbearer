@@ -14,6 +14,7 @@ probe_interval_secs = 10
 # probe_timeout_secs = 20
 # offline_after = 3            # failed probes before an online host goes offline
 # max_retries = 2              # reruns after a lost connection or daemon restart
+# reconnect_secs = 600         # how long a dropped job's host may stay away before it runs elsewhere
 # state_dir = "~/.local/state/loadbearer"   # logs, job history, ssh sockets
 # max_log_mb = 100            # largest log one job may write; keeps its first and last output
 # min_free_disk_mb = 1024      # hosts with less free disk get no new jobs

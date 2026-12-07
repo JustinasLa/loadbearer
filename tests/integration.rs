@@ -2420,3 +2420,269 @@ async fn cli_puts_each_jobs_out_files_in_its_own_dir() {
     // A second fetch finds nothing.
     assert_ne!(lb(&f, &["fetch", &j.id, "--out-dir", d]).await, 0);
 }
+
+/// A shell that works like `bash -s` until `down` exists in `dir`, then
+/// fails every connection (probes too) the way ssh does when the host
+/// can't be reached. Like ssh, the process the daemon talks to (a `cat`
+/// here) only relays the shell's output, so killing it cuts the
+/// connection and leaves the shell running.
+fn flaky_shell(dir: &Path) -> String {
+    let p = dir.join("flaky-shell.sh");
+    std::fs::write(
+        &p,
+        format!(
+            "d='{}'\nif [ -e \"$d/down\" ]; then echo 'ssh: connect to host h port 22: Network is unreachable' >&2; exit 255; fi\nf=\"$d/link.$$\"; mkfifo \"$f\"\nbash -s <&0 > \"$f\" 2>&1 &\nexec cat \"$f\"\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    format!("bash {}", p.display())
+}
+
+/// Wait for `cond` on the job, up to `secs`.
+async fn wait_job(c: &Client, id: &str, secs: u64, what: &str, cond: impl Fn(&Job) -> bool) -> Job {
+    let t = Instant::now();
+    loop {
+        let j = c.job(id).await.unwrap();
+        if cond(&j) {
+            return j;
+        }
+        assert!(t.elapsed() < Duration::from_secs(secs), "{what}: {j:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The pid of the worker shell a job runs in: the job prints `shell $$`.
+async fn worker_pid(c: &Client, id: &str) -> String {
+    let t = Instant::now();
+    loop {
+        let text = log(c, id).await;
+        if let Some(pid) = text
+            .lines()
+            .find_map(|l| l.strip_prefix("shell "))
+            .map(str::to_string)
+        {
+            return pid;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "never started: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Cut a job's connection the way a network drop does: the host stops
+/// answering and the relay its worker shell talks through dies (see
+/// `flaky_shell`). The worker and the job run on.
+fn drop_connection(dir: &Path, worker: &str) {
+    std::fs::write(dir.join("down"), "").unwrap();
+    cut(worker);
+}
+
+/// Kill the relay (the parent) of a `flaky_shell` worker.
+fn cut(worker: &str) {
+    let stat = std::fs::read_to_string(format!("/proc/{worker}/stat")).unwrap();
+    let ppid = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    let st = std::process::Command::new("kill")
+        .args(["-9", ppid])
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_is_picked_up_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let f = start(dir, &[("h", 2, flaky_shell(&d))], "").await;
+    let url = f.client.base().to_string();
+    let go = d.join("go");
+    let mut s = spec(&format!(
+        "echo shell $$; echo first; while [ ! -e '{}' ]; do sleep 0.1; done; echo second; echo kept > res.txt; exit 7",
+        go.display()
+    ));
+    // Running it again would end it as an error.
+    s.retries = Some(0);
+    s.out = vec!["res.txt".into()];
+    let id = f.client.submit(&s).await.unwrap().id;
+    let worker = worker_pid(&f.client, &id).await;
+    drop_connection(&d, &worker);
+
+    // It stays running on h, shown as reconnecting.
+    let j = wait_job(&f.client, &id, 30, "never reconnecting", |j| {
+        j.reconnecting_since.is_some()
+    })
+    .await;
+    assert_eq!(j.state, JobState::Running, "{j:?}");
+    let (code, out) = lb_cli(&url, &["status"], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("reconnecting"), "{out}");
+    let (_, out) = lb_cli(&url, &["status", &id], &[]);
+    assert!(
+        out.contains("lost its connection to h; reconnecting"),
+        "{out}"
+    );
+    // A few failed tries later it is still waiting for h.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let j = f.client.job(&id).await.unwrap();
+    assert_eq!(j.state, JobState::Running, "{j:?}");
+    assert_eq!(j.attempts, 1);
+
+    // h is back: the daemon follows the same attempt there again.
+    std::fs::remove_file(d.join("down")).unwrap();
+    wait_job(&f.client, &id, 30, "never reconnected", |j| {
+        j.reconnecting_since.is_none()
+    })
+    .await;
+    std::fs::write(&go, "").unwrap();
+    let done = wait_done(&f.client, &id, 30).await;
+    assert_eq!(done.state, JobState::Failed, "{done:?}");
+    assert_eq!(done.exit_code, Some(7));
+    assert_eq!(done.attempts, 1, "{done:?}");
+    assert!(done.out_bytes.is_some(), "{done:?}");
+    assert!(done.reconnecting_since.is_none());
+    let text = log(&f.client, &id).await;
+    assert_eq!(text.matches("first").count(), 1, "{text}");
+    assert!(text.contains("second\n"), "{text}");
+    assert!(text.contains("lost connection to h"), "{text}");
+    assert!(text.contains("reconnecting for up to 600s"), "{text}");
+    assert!(!text.contains("requeued"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_stays_away_loses_the_job_which_is_killed_there_when_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let f = start(
+        dir,
+        &[("h", 2, flaky_shell(&d)), ("other", 1, bash())],
+        "reconnect_secs = 3",
+    )
+    .await;
+    // The job starts on h, writes the pid it runs as, and waits there; on
+    // `other` it just finishes.
+    f.client.set_host("other", false).await.unwrap();
+    let pidfile = d.join("job.pid");
+    let s = spec(&format!(
+        "echo shell $$; echo on $LB_HOST; if [ $LB_HOST = h ]; then echo $BASHPID > '{}'; exec sleep 120; fi",
+        pidfile.display()
+    ));
+    let id = f.client.submit(&s).await.unwrap().id;
+    let worker = worker_pid(&f.client, &id).await;
+    let t = Instant::now();
+    while std::fs::read_to_string(&pidfile).map_or(true, |p| p.trim().is_empty()) {
+        assert!(t.elapsed() < Duration::from_secs(15), "no pid");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let job_pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    f.client.set_host("other", true).await.unwrap();
+    drop_connection(&d, &worker);
+
+    // Past the window it runs again elsewhere, using a retry.
+    let done = wait_done(&f.client, &id, 40).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.host.as_deref(), Some("other"));
+    assert_eq!(done.attempts, 2);
+    let text = log(&f.client, &id).await;
+    assert!(text.contains("h stayed unreachable for 3s"), "{text}");
+    assert!(text.contains("requeued on another host"), "{text}");
+    assert!(text.contains("on other"), "{text}");
+    // The first copy still runs on h, out of reach; it is killed once h
+    // answers again.
+    assert!(alive(job_pid), "killed while h was unreachable?");
+    std::fs::remove_file(d.join("down")).unwrap();
+    let t = Instant::now();
+    while alive(job_pid) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the first copy still runs: {}",
+            log(&f.client, &id).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t = Instant::now();
+    while !log(&f.client, &id)
+        .await
+        .contains("lb-cancel signalled on h")
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "{}",
+            log(&f.client, &id).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_and_timeout_work_while_reconnecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let f = start(dir, &[("h", 2, flaky_shell(&d))], "").await;
+    let mut ids = Vec::new();
+    let mut pids = Vec::new();
+    for (i, timeout) in [None, Some(8)].into_iter().enumerate() {
+        let pidfile = d.join(format!("job{i}.pid"));
+        let mut s = spec(&format!(
+            "echo shell $$; echo $BASHPID > '{}'; exec sleep 120",
+            pidfile.display()
+        ));
+        s.timeout_secs = timeout;
+        let id = f.client.submit(&s).await.unwrap().id;
+        let worker = worker_pid(&f.client, &id).await;
+        let t = Instant::now();
+        while std::fs::read_to_string(&pidfile).map_or(true, |p| p.trim().is_empty()) {
+            assert!(t.elapsed() < Duration::from_secs(15), "no pid");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        pids.push(
+            std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse::<u32>()
+                .unwrap(),
+        );
+        ids.push((id, worker));
+    }
+    // Both lose their connection; their shells die together.
+    std::fs::write(d.join("down"), "").unwrap();
+    for (_, w) in &ids {
+        cut(w);
+    }
+    for (id, _) in &ids {
+        wait_job(&f.client, id, 30, "never reconnecting", |j| {
+            j.reconnecting_since.is_some()
+        })
+        .await;
+    }
+    let cancelled = f.client.cancel(&ids[0].0).await.unwrap();
+    assert_eq!(cancelled.id, ids[0].0);
+    let done = wait_done(&f.client, &ids[0].0, 10).await;
+    assert_eq!(done.state, JobState::Cancelled, "{done:?}");
+    let done = wait_done(&f.client, &ids[1].0, 20).await;
+    assert_eq!(done.state, JobState::TimedOut, "{done:?}");
+    assert!(
+        log(&f.client, &ids[1].0)
+            .await
+            .contains("timed out after 8s")
+    );
+    // Both still run on h until it answers; then what is left is killed.
+    assert!(pids.iter().all(|&p| alive(p)));
+    std::fs::remove_file(d.join("down")).unwrap();
+    let t = Instant::now();
+    while pids.iter().any(|&p| alive(p)) {
+        assert!(t.elapsed() < Duration::from_secs(20), "still running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
