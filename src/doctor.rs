@@ -261,6 +261,17 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
                             .into(),
                     ),
                 ));
+                // Whether queued --secret jobs outlive a restart. Run by
+                // hand (`none`) is a choice; under systemd without the store
+                // (`unavailable`) is a fault.
+                if let Some(kind) = h["secret_store"].as_str() {
+                    checks.push(check(
+                        "secrets",
+                        kind != "unavailable",
+                        h["secret_store_detail"].as_str().unwrap_or(kind),
+                        Some("lb init --keep-config  # installs the current unit and restarts the daemon with it".into()),
+                    ));
+                }
                 match c.hosts().await {
                     Ok(hs) => hosts = Some(hs),
                     Err(e) => checks.push(check(

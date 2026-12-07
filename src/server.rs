@@ -6,7 +6,7 @@ use crate::api::{
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon, Shutdown};
-use crate::secretstore::SecretStore;
+use crate::secretstore::{Keeping, NoStore, SecretStore};
 use crate::snapshot::MAX_SNAPSHOT;
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -144,6 +144,7 @@ async fn auth(State(d): D, req: Request, next: Next) -> Response {
 
 async fn health(State(d): D) -> Json<serde_json::Value> {
     let disk = d.state_disk().await;
+    let (secret_store, secret_store_detail) = d.secret_store_status();
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -153,6 +154,8 @@ async fn health(State(d): D) -> Json<serde_json::Value> {
         "state_dir": d.state_dir.display().to_string(),
         "state_dir_free_mb": disk.map(|x| x.0),
         "state_dir_total_mb": disk.map(|x| x.1),
+        "secret_store": secret_store,
+        "secret_store_detail": secret_store_detail,
     }))
 }
 
@@ -447,14 +450,11 @@ async fn enable(State(d): D, Path(name): Path<String>) -> Res<Json<HostInfo>> {
 /// Bind, start the daemon and serve in the background. Returns the bound
 /// address (useful with port 0) and the daemon.
 pub async fn start(cfg: Config) -> Result<(SocketAddr, Arc<Daemon>)> {
-    start_with(cfg, None).await
+    start_with(cfg, Err(NoStore::outside_systemd())).await
 }
 
 /// `start`, keeping `--secret` values in `store` (see `secretstore`).
-pub async fn start_with(
-    cfg: Config,
-    store: Option<SecretStore>,
-) -> Result<(SocketAddr, Arc<Daemon>)> {
+pub async fn start_with(cfg: Config, store: Keeping) -> Result<(SocketAddr, Arc<Daemon>)> {
     let listen = cfg.listen;
     let d = Daemon::with_secret_store(cfg, store)?;
     let listener = tokio::net::TcpListener::bind(listen)

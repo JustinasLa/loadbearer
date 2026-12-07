@@ -1287,9 +1287,55 @@ async fn queued_jobs_with_secrets_fail_after_a_restart() {
     let j = f.client.job("withsecret").await.unwrap();
     assert_eq!(j.state, JobState::Error, "{j:?}");
     assert_eq!(j.error_kind.as_deref(), Some("secrets_lost"));
-    assert!(j.error.unwrap().contains("submit it again"));
+    // It says why: this daemon runs outside systemd.
+    let why = j.error.unwrap();
+    assert!(why.contains("doesn't run under systemd"), "{why}");
+    assert!(why.ends_with("submit it again"), "{why}");
     let j = wait_done(&f.client, "plain", 30).await;
     assert_eq!(j.state, JobState::Succeeded, "{j:?}");
+    // /health (and so `lb doctor`) says so too, as a choice, not a fault.
+    let h = f.client.health().await.unwrap();
+    assert_eq!(h["secret_store"], "none", "{h}");
+    assert!(
+        h["secret_store_detail"]
+            .as_str()
+            .unwrap()
+            .contains("lost when the daemon restarts"),
+        "{h}"
+    );
+}
+
+/// A daemon whose store is new (systemd kept none: the unit was stopped,
+/// not restarted) fails queued `--secret` jobs and says so.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_secret_store_says_the_last_daemon_was_stopped() {
+    use loadbearer::secretstore::SecretStore;
+    let store = match SecretStore::memfd() {
+        Ok(s) => s,
+        // WSL1 has no memfd (nor systemd): nothing to test there.
+        Err(e) if e.raw_os_error() == Some(38) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let jobs = serde_json::json!([{
+        "id": "withsecret", "spec": {"command": "echo ran", "secrets": {"TOKEN": "***"}},
+        "state": "queued", "host": null, "attempts": 0, "exit_code": null,
+        "error": null, "submitted_at": 1, "started_at": null, "finished_at": null
+    }]);
+    std::fs::write(state.join("jobs.json"), jobs.to_string()).unwrap();
+    let toml = config(dir.path(), &[("h", 1, bash())], "");
+    let (addr, _d) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Ok(store))
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let j = c.job("withsecret").await.unwrap();
+    assert_eq!(j.error_kind.as_deref(), Some("secrets_lost"), "{j:?}");
+    let why = j.error.unwrap();
+    assert!(why.contains("systemctl --user stop"), "{why}");
+    assert_eq!(c.health().await.unwrap()["secret_store"], "systemd");
 }
 
 fn pgrep(pattern: &str) -> bool {
@@ -1584,7 +1630,7 @@ async fn secrets_outlive_a_restart_in_the_secret_store() {
         Err(e) => panic!("{e}"),
     };
     let kept = store.try_clone().unwrap();
-    let (addr, first) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Some(store))
+    let (addr, first) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Ok(store))
         .await
         .unwrap();
     let c1 = Client::new(&format!("http://{addr}"), None);
@@ -1649,7 +1695,7 @@ async fn secrets_outlive_a_restart_in_the_secret_store() {
         assert!(found.is_empty(), "{found:?}");
     }
 
-    let (addr, _second) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Some(kept))
+    let (addr, _second) = loadbearer::server::start_with(Config::parse(&toml).unwrap(), Ok(kept))
         .await
         .unwrap();
     let c = Client::new(&format!("http://{addr}"), None);

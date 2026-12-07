@@ -7,7 +7,12 @@
 //! changes, so systemd's copy always holds the current values.
 //!
 //! Without systemd (`lb serve` in a terminal) there is no store and secrets
-//! live and die with the daemon, as before.
+//! live and die with the daemon. `NoStore` says why a daemon has none, for
+//! the `secrets_lost` error, `/health` and `lb doctor`.
+//!
+//! systemd keeps the store across `systemctl restart`, a crash with
+//! `Restart=`, `daemon-reload` and `daemon-reexec` (checked on 245, 249,
+//! 255 and 257); names in the store (`FDNAME`) need 227 or newer.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,6 +31,83 @@ pub const SYSTEMD_ENV: [&str; 5] = [
     "LISTEN_FDNAMES",
     "FDSTORE",
 ];
+
+/// Why a daemon has no secret store, so `--secret` values of queued jobs
+/// die with it.
+#[derive(Clone, Debug)]
+pub struct NoStore {
+    /// Why, to follow "its --secret values were not kept: ".
+    pub why: String,
+    /// It runs under systemd and should have one: `lb doctor` flags it.
+    pub broken: bool,
+}
+
+impl NoStore {
+    /// The daemon wasn't started by systemd (`lb serve` in a terminal, or
+    /// an in-process daemon in tests).
+    pub fn outside_systemd() -> NoStore {
+        NoStore {
+            why: "this daemon doesn't run under systemd, which is what keeps them across restarts (`lb init` installs its unit); a daemon run by hand keeps them in its memory only".into(),
+            broken: false,
+        }
+    }
+
+    fn old_unit() -> NoStore {
+        NoStore {
+            why: "this daemon's systemd unit has no NotifyAccess=main, so systemd can't keep them (a unit from an older lb: `lb init --keep-config` installs the current one)".into(),
+            broken: true,
+        }
+    }
+}
+
+/// The store a daemon got, or why it has none.
+pub type Keeping = Result<SecretStore, NoStore>;
+
+/// For `/health`: `systemd` (values outlive restarts), `none` (run by hand,
+/// as intended) or `unavailable` (run by systemd but without a store), and
+/// a sentence saying what that means.
+pub fn describe(k: &Keeping) -> (&'static str, String) {
+    match k {
+        Ok(_) => (
+            "systemd",
+            "--secret values of queued jobs outlive a daemon restart or crash, in memory in systemd's file descriptor store (not a `systemctl --user stop`)".into(),
+        ),
+        Err(n) => (
+            if n.broken { "unavailable" } else { "none" },
+            format!(
+                "--secret values of queued jobs are lost when the daemon restarts (`secrets_lost`): {}",
+                n.why
+            ),
+        ),
+    }
+}
+
+/// Why a job's values were not in the store a daemon started with.
+pub fn lost_reason(k: &Keeping) -> String {
+    match k {
+        Ok(s) if s.inherited() => "the store systemd handed back held none for this job".into(),
+        Ok(_) => "systemd had no store from the last daemon: it was stopped (`systemctl --user stop`), not restarted, or it ran without the store".into(),
+        Err(n) => n.why.clone(),
+    }
+}
+
+/// Whether systemd started this process itself (not a shell inside some
+/// unit): `SYSTEMD_EXEC_PID` (systemd 248+) is our pid, or, before that,
+/// `INVOCATION_ID` is set and our parent is the service manager.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn run_by_systemd(
+    exec_pid: Option<&str>,
+    invocation_id: bool,
+    manager_pid: Option<&str>,
+    me: u32,
+    parent: u32,
+) -> bool {
+    let num = |v: Option<&str>| v.and_then(|v| v.parse::<u32>().ok());
+    if let Some(pid) = num(exec_pid) {
+        return pid == me;
+    }
+    invocation_id && (parent == 1 || num(manager_pid) == Some(parent))
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAGIC: &[u8; 4] = b"LBS1";
@@ -72,7 +154,7 @@ fn listen_fd(
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{FD_NAME, Secrets, decode, encode, listen_fd};
+    use super::{FD_NAME, NoStore, Secrets, decode, encode, listen_fd, run_by_systemd};
     use std::fs::File;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -81,6 +163,8 @@ mod imp {
     /// The memfd that holds the secrets.
     pub struct SecretStore {
         file: File,
+        /// systemd handed it back from the last daemon.
+        inherited: bool,
     }
 
     impl SecretStore {
@@ -92,20 +176,44 @@ mod imp {
             }
             Ok(SecretStore {
                 file: unsafe { File::from_raw_fd(fd) },
+                inherited: false,
             })
         }
 
-        /// Another handle on the same memory (what systemd keeps, in tests).
+        /// Another handle on the same memory, as systemd hands it to the
+        /// next daemon (for tests).
         pub fn try_clone(&self) -> io::Result<SecretStore> {
             Ok(SecretStore {
                 file: self.file.try_clone()?,
+                inherited: true,
             })
         }
 
+        /// It came from the last daemon (through systemd), not new.
+        pub fn inherited(&self) -> bool {
+            self.inherited
+        }
+
         /// The store systemd kept from the last daemon of this unit, or a new
-        /// one handed to systemd now. `None` when not run by systemd, or
-        /// when systemd can't take it.
-        pub fn from_systemd() -> Option<SecretStore> {
+        /// one handed to systemd now; or why there is none.
+        pub fn from_systemd() -> Result<SecretStore, NoStore> {
+            let got = SecretStore::find_systemd();
+            match &got {
+                Ok(s) if s.inherited => {
+                    tracing::info!("got the --secret store back from systemd")
+                }
+                Ok(_) => tracing::info!(
+                    "keeping --secret values across restarts in systemd's file descriptor store"
+                ),
+                Err(n) if n.broken => {
+                    tracing::warn!("--secret values won't survive a restart: {}", n.why)
+                }
+                Err(n) => tracing::info!("--secret values won't survive a restart: {}", n.why),
+            }
+            got
+        }
+
+        fn find_systemd() -> Result<SecretStore, NoStore> {
             let env = |k: &str| std::env::var(k).ok();
             let pid = env("LISTEN_PID");
             if let Some((fd, n)) = listen_fd(
@@ -118,28 +226,31 @@ mod imp {
                 for other in 3..3 + n as RawFd {
                     unsafe { libc::fcntl(other, libc::F_SETFD, libc::FD_CLOEXEC) };
                 }
-                tracing::info!("got the --secret store back from systemd");
-                return Some(SecretStore {
+                return Ok(SecretStore {
                     file: unsafe { File::from_raw_fd(fd) },
+                    inherited: true,
                 });
             }
-            let socket = env("NOTIFY_SOCKET")?;
-            let store = match SecretStore::memfd() {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("cannot make a memfd for --secret values: {e}");
-                    return None;
-                }
+            let Some(socket) = env("NOTIFY_SOCKET") else {
+                let by_systemd = run_by_systemd(
+                    env("SYSTEMD_EXEC_PID").as_deref(),
+                    env("INVOCATION_ID").is_some(),
+                    env("MANAGERPID").as_deref(),
+                    std::process::id(),
+                    std::os::unix::process::parent_id(),
+                );
+                return Err(if by_systemd {
+                    NoStore::old_unit()
+                } else {
+                    NoStore::outside_systemd()
+                });
             };
-            match notify_fd_store(&socket, store.file.as_raw_fd()) {
-                Ok(()) => Some(store),
-                Err(e) => {
-                    tracing::warn!(
-                        "cannot hand the --secret store to systemd ({e}); --secret values won't survive a restart"
-                    );
-                    None
-                }
-            }
+            let broken = |why: String| NoStore { why, broken: true };
+            let store = SecretStore::memfd()
+                .map_err(|e| broken(format!("this daemon cannot make a memfd for them ({e})")))?;
+            notify_fd_store(&socket, store.file.as_raw_fd())
+                .map_err(|e| broken(format!("this daemon cannot hand them to systemd ({e})")))?;
+            Ok(store)
         }
 
         /// What the store holds; empty if it holds nothing readable.
@@ -269,7 +380,10 @@ mod imp {
             let mut s = Secrets::new();
             s.insert("j1".into(), [("TOKEN".into(), "abc".into())].into());
             store.save(&s).unwrap();
-            let kept = SecretStore { file: kept };
+            let kept = SecretStore {
+                file: kept,
+                inherited: true,
+            };
             assert_eq!(kept.load(), s);
             // A smaller save shrinks it; an empty one reads as empty.
             store.save(&Secrets::new()).unwrap();
@@ -300,7 +414,7 @@ mod imp {
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use super::Secrets;
+    use super::{NoStore, Secrets};
     use std::io;
 
     /// No store off Linux: the daemon only runs on Linux.
@@ -315,8 +429,11 @@ mod imp {
         pub fn try_clone(&self) -> io::Result<SecretStore> {
             match self.never {}
         }
-        pub fn from_systemd() -> Option<SecretStore> {
-            None
+        pub fn inherited(&self) -> bool {
+            match self.never {}
+        }
+        pub fn from_systemd() -> Result<SecretStore, NoStore> {
+            Err(NoStore::outside_systemd())
         }
         pub fn load(&self) -> Secrets {
             match self.never {}
@@ -344,6 +461,20 @@ mod tests {
         assert_eq!(decode(b""), None);
         assert_eq!(decode(b"LBS1\xff\xff\xff\xff\xff\xff\xff\xff{}"), None);
         assert_eq!(decode(&encode(&Secrets::new())[..10]), None);
+    }
+
+    #[test]
+    fn only_systemd_itself_counts_as_running_us() {
+        let f = |exec, inv, mgr, parent| run_by_systemd(exec, inv, mgr, 42, parent);
+        // systemd 248+: SYSTEMD_EXEC_PID is the process systemd started.
+        assert!(f(Some("42"), true, Some("7"), 7));
+        // A shell inside some unit inherits it, with another pid.
+        assert!(!f(Some("41"), true, Some("7"), 30));
+        // Older: INVOCATION_ID, and the manager is our parent.
+        assert!(f(None, true, Some("7"), 7));
+        assert!(f(None, true, None, 1));
+        assert!(!f(None, true, Some("7"), 30));
+        assert!(!f(None, false, Some("7"), 7));
     }
 
     #[test]

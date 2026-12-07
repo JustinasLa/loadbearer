@@ -9,7 +9,7 @@ use crate::joblog::JobLog;
 use crate::probe::{self, ProbeResult};
 use crate::scheduler::{self, Demand, GpuView, HostView};
 use crate::script::{self, JobLine, Marker, WorkerScript};
-use crate::secretstore::{SecretStore, Secrets};
+use crate::secretstore::{self, Keeping, NoStore, SecretStore, Secrets};
 use crate::transport::{self, JOBS_PER_MUX, Launch, Mux, last_line};
 use crate::worker::{Ev, Session};
 use anyhow::{Context, Result};
@@ -751,8 +751,11 @@ pub struct Daemon {
     disk_cache: Mutex<DiskCache>,
     /// Serializes writes into the shared snapshot bare git store.
     snapshot_lock: tokio::sync::Mutex<()>,
-    /// Where `--secret` values outlive the daemon (systemd's fd store).
-    secret_store: Option<SecretStore>,
+    /// Where `--secret` values outlive the daemon (systemd's fd store), or
+    /// why they can't.
+    secret_store: Keeping,
+    /// The `secrets_lost` error of a job whose values weren't kept.
+    secrets_lost: String,
     /// When this daemon started (unix ms).
     pub started_ms: u64,
     /// Held while writing `attempts.json`; holds the `attempts_seq` of the
@@ -806,12 +809,12 @@ enum Detect {
 
 impl Daemon {
     pub fn new(cfg: Config) -> Result<Arc<Daemon>> {
-        Daemon::with_secret_store(cfg, None)
+        Daemon::with_secret_store(cfg, Err(NoStore::outside_systemd()))
     }
 
     /// A daemon that keeps `--secret` values in `store` (and takes back the
     /// ones it holds), so they outlive it.
-    pub fn with_secret_store(cfg: Config, store: Option<SecretStore>) -> Result<Arc<Daemon>> {
+    pub fn with_secret_store(cfg: Config, store: Keeping) -> Result<Arc<Daemon>> {
         cfg.validate()?;
         let state_dir = cfg.state_dir();
         for d in ["logs", "mux", "snapshots", "out"] {
@@ -870,7 +873,11 @@ impl Daemon {
             drained,
         };
         let kept = store.as_ref().map(SecretStore::load).unwrap_or_default();
-        load_jobs(&state_dir, &mut inner, kept);
+        let secrets_lost = format!(
+            "the daemon restarted before this job finished and its --secret values were not kept: {}; submit it again",
+            secretstore::lost_reason(&store)
+        );
+        load_jobs(&state_dir, &mut inner, kept, &secrets_lost);
         load_attempts(&state_dir, &mut inner);
         Ok(Arc::new(Daemon {
             tools: cfg.probe_tools(),
@@ -885,11 +892,18 @@ impl Daemon {
             secret_store: store,
             started_ms: now_ms(),
             attempts_io: Mutex::new(0),
+            secrets_lost,
         }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `--secret` values outlive this daemon: see
+    /// `secretstore::describe`.
+    pub fn secret_store_status(&self) -> (&'static str, String) {
+        secretstore::describe(&self.secret_store)
     }
 
     fn mux_dir(&self) -> PathBuf {
@@ -2872,14 +2886,14 @@ impl Daemon {
             secrets.retain(|id, _| jobs.get(id).is_some_and(|j| !j.state.is_done()));
             *secrets_dirty |= secrets.len() != had;
             let secrets = match (&self.secret_store, *secrets_dirty) {
-                (Some(_), true) => Some(secrets.clone()),
+                (Ok(_), true) => Some(secrets.clone()),
                 _ => None,
             };
             inner.secrets_dirty = false;
             (inner.all_jobs(), dropped, secrets)
         };
         // Before jobs.json: a job saved there has its values kept.
-        if let (Some(store), Some(secrets)) = (&self.secret_store, secrets)
+        if let (Ok(store), Some(secrets)) = (&self.secret_store, secrets)
             && let Err(e) = store.save(&secrets)
         {
             warn!("cannot keep --secret values for a restart: {e}");
@@ -3563,7 +3577,12 @@ impl Daemon {
             job.restart_reruns += 1;
         }
         let kept = inner.secrets.contains_key(id);
-        let (note, state) = match restart_blocker(job, kept, self.cfg.max_retries) {
+        let (note, state) = match restart_blocker(
+            job,
+            kept,
+            &self.secrets_lost,
+            self.cfg.max_retries,
+        ) {
             None => {
                 job.state = JobState::Queued;
                 let reruns = job.restart_reruns;
@@ -3713,19 +3732,17 @@ fn may_retry(job: &Job, default_retries: u32) -> bool {
     job.attempts.saturating_sub(job.restart_reruns) <= job.spec.retries.unwrap_or(default_retries)
 }
 
-/// The `secrets_lost` error for a job the daemon can't run after a restart.
-const SECRETS_LOST: &str = "the daemon restarted before this job finished and its --secret values were not kept (only the systemd unit `lb init` installs keeps them, in memory); submit it again";
-
 /// Why a job interrupted by a daemon restart can't run again, if it can't:
 /// `(error_kind, error)`.
 fn restart_blocker(
     job: &Job,
     secrets_kept: bool,
+    secrets_lost: &str,
     default_retries: u32,
 ) -> Option<(&'static str, String)> {
     if !job.spec.secrets.is_empty() && !secrets_kept {
         // Its --secret values were never written down.
-        return Some(("secrets_lost", SECRETS_LOST.into()));
+        return Some(("secrets_lost", secrets_lost.into()));
     }
     if !may_retry(job, default_retries) {
         return Some((
@@ -3986,8 +4003,8 @@ fn save_drained(state_dir: &Path, drained: &BTreeSet<String>) -> std::io::Result
 }
 
 /// Read jobs.json. `kept` are the `--secret` values the secret store kept
-/// from the last daemon.
-fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets) {
+/// from the last daemon; `secrets_lost` is the error for a job they lack.
+fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets, secrets_lost: &str) {
     for mut job in read_jobs(state_dir) {
         let mut queue_it = false;
         if !job.spec.secrets.is_empty() && !job.state.is_done() {
@@ -4005,7 +4022,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets) {
                 // Its --secret values weren't kept, so it can't run.
                 job.state = JobState::Error;
                 job.error_kind = Some("secrets_lost".into());
-                job.error = Some(SECRETS_LOST.into());
+                job.error = Some(secrets_lost.into());
                 job.finished_at = Some(now_ms());
             }
             JobState::Queued => queue_it = true,
@@ -4401,18 +4418,18 @@ mod tests {
         .unwrap();
         // The first attempt vanished: with no retries, it may not run again...
         assert!(!may_retry(&job, 2));
-        assert!(restart_blocker(&job, false, 2).is_some());
+        assert!(restart_blocker(&job, false, "lost", 2).is_some());
         // ...unless that rerun is a free one.
         job.restart_reruns = 1;
         assert!(may_retry(&job, 2));
-        assert!(restart_blocker(&job, false, 2).is_none());
+        assert!(restart_blocker(&job, false, "lost", 2).is_none());
         // Its next attempt, lost to a dropped connection, counts as usual.
         job.attempts = 2;
         assert!(!may_retry(&job, 2));
         // With all its free reruns used, it ends.
         job.restart_reruns = FREE_RESTART_RERUNS;
         job.attempts = FREE_RESTART_RERUNS + 1;
-        let (kind, why) = restart_blocker(&job, false, 2).unwrap();
+        let (kind, why) = restart_blocker(&job, false, "lost", 2).unwrap();
         assert_eq!(kind, "daemon_restart");
         assert!(why.contains("already ran again 3 times"), "{why}");
         // Saved without the field while it is 0, and read back with it.
