@@ -691,6 +691,10 @@ lb_startup_clean() {
     fi
   ) </dev/null >/dev/null 2>&1 &
 }
+# Our output has nowhere to go (the daemon let go of this session, as a
+# stopping daemon does with a job still in setup): free the cache or
+# snapshot lock this worker may hold and stop before the job runs.
+trap 'lb_unlock; exit 141' PIPE
 lb_mkpool 2>/dev/null
 lb_startup_clean
 printf '\036LB-READY\n'
@@ -2039,5 +2043,110 @@ mod tests {
         std::fs::remove_file(cache.join(".lb-pruned")).unwrap();
         worker(14, &[gc_line()]);
         assert!(!cache.join(&mirror).exists(), "{mirror} pruned");
+    }
+
+    /// A worker the daemon lets go of during a job's setup (stdin and its
+    /// output closed, as a stopping daemon does) finishes the step it is in,
+    /// frees its lock and exits before the command runs. A clone ends up in
+    /// the host's cache for the rerun; a snapshot it was about to ask for
+    /// leaves no lock behind (which would hold up the next job 15 minutes).
+    #[test]
+    fn a_worker_let_go_in_setup_frees_its_lock_and_runs_nothing() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("origin");
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{st:?}");
+        };
+        let r = repo.to_str().unwrap();
+        git(&["init", "-q", r]);
+        std::fs::write(repo.join("f"), "one").unwrap();
+        git(&["-C", r, "add", "f"]);
+        git(&["-C", r, "commit", "-qm", "one"]);
+        let b = dir.path().join("lb");
+        let ran = dir.path().join("ran");
+        let cmd = format!("touch '{}'", ran.display());
+        // Hold `lock`, start a worker on `line`, let go of it once it has
+        // started the job, then free the lock. Returns its exit code.
+        let let_go_while_locked = |line: String, lock: &Path| -> Option<i32> {
+            std::fs::create_dir_all(lock).unwrap();
+            let mut child = Command::new("bash")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let script = worker_script(&WorkerScript {
+                host: "h1",
+                os: Os::Linux,
+                base_dir: b.to_str().unwrap(),
+                wid: "w1",
+                low_cpu_priority: false,
+                cache_max_kb: 1 << 30,
+                prune_mirrors_days: 14,
+            });
+            stdin.write_all((script + &line).as_bytes()).unwrap();
+            let mut out = BufReader::new(child.stdout.take().unwrap());
+            let mut l = String::new();
+            while out.read_line(&mut l).unwrap() > 0 && !l.contains("\x1eLB-START") {
+                l.clear();
+            }
+            assert!(
+                l.contains("\x1eLB-START"),
+                "the worker never started the job"
+            );
+            drop(stdin);
+            drop(out);
+            std::fs::remove_dir(lock).unwrap();
+            let t = std::time::Instant::now();
+            loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    return st.code();
+                }
+                assert!(t.elapsed().as_secs() < 30, "the worker never exited");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+
+        let mirror = b.join("cache").join(format!("{}.git", repo_key(r)));
+        let code = let_go_while_locked(
+            job_line(&JobLine {
+                job_id: "r1",
+                command: &cmd,
+                repo: Some(r),
+                shards: 1,
+                ..Default::default()
+            }),
+            &b.join("cache").join(format!("{}.git.lock", repo_key(r))),
+        );
+        assert_eq!(code, Some(141));
+        assert!(mirror.join("HEAD").exists(), "the clone was kept");
+        assert!(
+            !b.join("cache")
+                .join(format!("{}.git.lock", repo_key(r)))
+                .exists()
+        );
+        assert!(!ran.exists(), "the command ran");
+
+        let store_lock = b.join("cache/here/store.git.lock");
+        let code = let_go_while_locked(
+            job_line(&JobLine {
+                job_id: "s1",
+                command: &cmd,
+                snapshot: Some("0123456789abcdef0123456789abcdef01234567"),
+                shards: 1,
+                ..Default::default()
+            }),
+            &store_lock,
+        );
+        assert_eq!(code, Some(141));
+        assert!(!store_lock.exists(), "the snapshot lock was left behind");
+        assert!(!ran.exists(), "the command ran");
     }
 }

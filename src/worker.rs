@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 /// Most of the transport's stderr we keep (the tail explains a lost connection).
 const STDERR_KEEP: usize = 16 * 1024;
@@ -30,24 +31,38 @@ pub struct Session {
     stdin: Option<ChildStdin>,
     events: mpsc::Receiver<Ev>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// The tasks reading the transport's stdout and stderr.
+    readers: [JoinHandle<()>; 2],
+    /// Dropping the session leaves the transport alone (see `let_go`).
+    let_go: bool,
+}
+
+/// Kill the transport unless the session let go of it.
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.let_go {
+            let _ = self.child.start_kill();
+        }
+    }
 }
 
 impl Session {
     pub fn spawn(mut cmd: Command) -> std::io::Result<Session> {
+        // Dropping the session kills it (see Drop), unless it let go.
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(false)
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped");
         let mut err = child.stderr.take().expect("piped");
         let (tx, events) = mpsc::channel(64);
-        tokio::spawn(read_events(stdout, tx));
+        let out_reader = tokio::spawn(read_events(stdout, tx));
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let keep = stderr.clone();
-        tokio::spawn(async move {
+        let err_reader = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             while let Ok(n) = err.read(&mut buf).await {
                 if n == 0 {
@@ -66,6 +81,8 @@ impl Session {
             stdin,
             events,
             stderr,
+            readers: [out_reader, err_reader],
+            let_go: false,
         })
     }
 
@@ -119,6 +136,23 @@ impl Session {
 
     pub fn kill(&mut self) {
         let _ = self.child.start_kill();
+    }
+
+    /// Stop talking to the worker without killing it: close its stdin and
+    /// stop reading its output, so its next write fails (the worker script
+    /// then releases its locks and exits). What it is doing (a clone, say)
+    /// runs to its end. `kill_transport` also kills the transport, as ssh
+    /// needs: only that closes the session on the far side.
+    pub fn let_go(&mut self, kill_transport: bool) {
+        self.stdin = None;
+        for r in &self.readers {
+            r.abort();
+        }
+        if kill_transport {
+            self.kill();
+        } else {
+            self.let_go = true;
+        }
     }
 
     pub fn stderr(&self) -> String {

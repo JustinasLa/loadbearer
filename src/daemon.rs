@@ -54,6 +54,9 @@ const OUT_TTL: Duration = Duration::from_secs(24 * 3600);
 const IDLE_TTL: Duration = Duration::from_secs(60);
 /// How long a retiring worker gets to delete its dirs before it is killed.
 const WORKER_EXIT: Duration = Duration::from_secs(10);
+/// Of a stop's grace, what is kept back after letting jobs in setup finish
+/// it: time to let go of the ones that didn't and save the state.
+const SETUP_MARGIN: Duration = Duration::from_secs(5);
 
 /// How jobs reach a host's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -639,6 +642,11 @@ struct Inner {
     /// Shutting down for a real stop: running jobs are killed, not left
     /// for the next daemon.
     stop_jobs: bool,
+    /// While shutting down for a restart: until when a job still in its
+    /// setup (clone, snapshot) may finish it, so its command starts and is
+    /// left running for the next daemon instead of running again from the
+    /// start.
+    setup_deadline: Option<Instant>,
     /// Shut down: jobs.json has its final state and is not written again.
     stopped: bool,
     /// Hosts drained with `lb drain`, saved in drained.json so they stay
@@ -835,6 +843,7 @@ impl Daemon {
             last_snapshots: HashMap::new(),
             stopping: false,
             stop_jobs: false,
+            setup_deadline: None,
             stopped: false,
             drained,
         };
@@ -2359,6 +2368,8 @@ impl Daemon {
         let mut gone = false;
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
+        // The daemon is stopping and lets the job finish its setup until then.
+        let mut setup_until: Option<Instant> = None;
         let mut watching = true;
         let mut out: Option<OutRecv> = None;
         let mut out_bytes = None;
@@ -2386,6 +2397,12 @@ impl Daemon {
                         self.mark_recovery(&id, RecoverState::PickedUp);
                         tailing = log.tailing();
                         self.output_starts(&id, offset, !tailing);
+                        if setup_until.is_some() && stop.is_none() {
+                            // Its setup is done and its command runs on
+                            // without us, like every other running job.
+                            stop = Some(Stop::Detach);
+                            break;
+                        }
                     }
                     Ev::Marker(Marker::Ran) => {
                         in_cmd = false;
@@ -2448,15 +2465,28 @@ impl Daemon {
                         Ok(()) => {
                             let s = *stop_rx.borrow();
                             if let Some(s) = s {
+                                if s == Stop::Detach && !ran {
+                                    // Still in setup (clone, snapshot): let
+                                    // it finish while the daemon may wait,
+                                    // so the command starts and runs on.
+                                    let now = Instant::now();
+                                    let until = self.lock().setup_deadline.filter(|t| *t > now);
+                                    if let Some(until) = until {
+                                        setup_until = Some(until);
+                                        let secs = (until - now).as_secs_f64().ceil();
+                                        let note = format!(
+                                            "[lb] the daemon is stopping; letting the job's setup finish first (up to {secs}s)\n"
+                                        );
+                                        self.note(&id, &note);
+                                        continue;
+                                    }
+                                    stop = Some(s);
+                                    self.let_go_setup(hi, sess);
+                                    break;
+                                }
                                 stop = Some(s);
                                 if s == Stop::Detach {
-                                    // The command runs on without us. Before
-                                    // it started there is nothing to leave:
-                                    // stop the setup, and the next daemon
-                                    // runs the job again.
-                                    if !ran {
-                                        sess.kill();
-                                    }
+                                    // The command runs on without us.
                                     break;
                                 }
                                 self.note(&id, "[lb] cancel requested\n");
@@ -2476,6 +2506,13 @@ impl Daemon {
                 _ = tokio::time::sleep_until(kill_at.unwrap_or(far).into()), if kill_at.is_some() => {
                     sess.kill();
                     kill_at = None;
+                }
+                _ = tokio::time::sleep_until(setup_until.unwrap_or(far).into()), if setup_until.is_some() && stop.is_none() => {
+                    // Its setup takes too long: leave it, and the next
+                    // daemon runs the job again.
+                    stop = Some(Stop::Detach);
+                    self.let_go_setup(hi, sess);
+                    break;
                 }
             }
         }
@@ -2505,6 +2542,16 @@ impl Daemon {
             gone,
         };
         (outcome, reply, reusable)
+    }
+
+    /// Leave a worker whose job is still in setup when the daemon stops. A
+    /// local shell is not killed: its next write fails, so it frees the
+    /// locks it holds and exits before the command starts, and a clone it
+    /// is in the middle of finishes into the host's cache for the rerun.
+    /// Over ssh, killing the client is what closes the session there.
+    fn let_go_setup(&self, hi: usize, sess: &mut Session) {
+        let remote = self.lock().hosts[hi].cfg.ssh_dest().is_some();
+        sess.let_go(remote);
     }
 
     /// Stream a snapshot pack to a worker. If `base` is given and present in
@@ -2903,7 +2950,9 @@ impl Daemon {
     /// jobs (they keep running on their hosts), save jobs.json and
     /// attempts.json and stop writing them. The next daemon picks the jobs
     /// up where this one left them. A job still in its setup (cloning,
-    /// receiving its snapshot) is stopped instead and runs again.
+    /// receiving its snapshot) gets until `SETUP_MARGIN` before the end of
+    /// `grace` to finish it and start its command; past that it is left
+    /// there and runs again, without using a retry.
     pub async fn shutdown(self: &Arc<Self>, grace: Duration) {
         self.shutdown_as(Shutdown::Restart, grace).await;
     }
@@ -2915,6 +2964,9 @@ impl Daemon {
             let mut inner = self.lock();
             inner.stopping = true;
             inner.stop_jobs = how == Shutdown::Stop;
+            // A real stop would kill the job right after its setup.
+            inner.setup_deadline = (how == Shutdown::Restart)
+                .then(|| Instant::now() + grace.saturating_sub(SETUP_MARGIN));
             for h in &mut inner.hosts {
                 // Idle workers delete their dirs and exit.
                 h.idle.clear();
