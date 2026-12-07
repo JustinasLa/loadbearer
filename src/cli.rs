@@ -1161,9 +1161,16 @@ fn job_summary(j: &Job) -> String {
     if let (JobState::Running, Some(t)) = (j.state, j.reconnecting_since) {
         let secs = crate::api::now_ms().saturating_sub(t) as f64 / 1000.0;
         s += &format!(
-            " (lost its connection to {host}; reconnecting for {})",
+            " (lost its connection to {host}; reconnecting for {}",
             fmt_secs(Some(secs))
         );
+        if let Some(until) = j.reconnecting_until {
+            s += &format!(
+                ", gives up on it there in {} and runs the job again elsewhere",
+                time_left(until)
+            );
+        }
+        s += ")";
     }
     if let Some(c) = j.exit_code {
         s += &format!(" (exit {c}, {})", fmt_secs(j.duration_secs()));
@@ -1689,7 +1696,26 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
         header.insert(2, "PRIO");
     }
     print_table(&header, rows);
+    for j in &jobs {
+        if let (JobState::Running, Some(_), Some(until)) =
+            (j.state, j.reconnecting_since, j.reconnecting_until)
+        {
+            println!(
+                "{}: {} can't be reached; lb waits {} more for it, then runs the job again elsewhere (`lb cancel {}` gives up on it now)",
+                j.id,
+                j.host.as_deref().unwrap_or("its host"),
+                time_left(until),
+                j.id
+            );
+        }
+    }
     Ok(exit::OK)
+}
+
+/// Time from now until `until` (unix ms): `23m05s`, `0.0s` once it passed.
+fn time_left(until: u64) -> String {
+    let left = until.saturating_sub(crate::api::now_ms());
+    fmt_secs(Some((left / 1000) as f64))
 }
 
 async fn hosts(ctx: &Ctx) -> R<i32> {
@@ -1720,6 +1746,23 @@ async fn hosts(ctx: &Ctx) -> R<i32> {
             note.push(format!(
                 "low disk ({} free, under min_free_disk_mb): no new jobs",
                 gb(h.disk_free_mb)
+            ));
+        }
+        if !h.waiting_jobs.is_empty() {
+            let n = h.waiting_jobs.len();
+            let mut s = format!(
+                "{n} running job{} can't reach it",
+                if n == 1 { "" } else { "s" }
+            );
+            if let Some(until) = h.waiting_jobs.iter().filter_map(|w| w.until).min() {
+                s += &format!(" (the first runs elsewhere in {})", time_left(until));
+            }
+            note.push(s);
+        }
+        if !h.left_behind.is_empty() {
+            note.push(format!(
+                "old attempt of {} killed once it answers",
+                h.left_behind.join(", ")
             ));
         }
         if h.gpus.iter().any(|g| g.state == "busy") {

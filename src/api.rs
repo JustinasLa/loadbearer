@@ -265,6 +265,11 @@ pub struct Job {
     /// reconnecting to pick the job up there (unix ms, since when).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnecting_since: Option<u64>,
+    /// While reconnecting: when (unix ms) the daemon gives up on the host
+    /// and runs the job again elsewhere (`reconnect_secs` after a dropped
+    /// connection, `unreachable_grace_secs` after a daemon restart).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnecting_until: Option<u64>,
 }
 
 /// How many times a job runs again after a daemon restart without using a
@@ -299,6 +304,15 @@ impl HostStatus {
             HostStatus::Offline => "offline",
         }
     }
+}
+
+/// A job waiting for its unreachable host (see `HostInfo::waiting_jobs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingJob {
+    pub id: String,
+    /// When (unix ms) the daemon gives up on the host for it, if it will.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +386,15 @@ pub struct HostInfo {
     pub gpus_free: u32,
     pub last_error: Option<String>,
     pub last_probe_secs_ago: Option<u64>,
+    /// Running jobs the daemon is reconnecting to the host for, and when it
+    /// gives up on each (as `Job::reconnecting_until`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_jobs: Vec<WaitingJob>,
+    /// Jobs whose earlier attempt here the daemon lost touch with: what is
+    /// left of it is killed and its files deleted once the host answers,
+    /// and the job doesn't run here before that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<String>,
     /// Worker shells open on the host and waiting for a job.
     #[serde(default)]
     pub idle_workers: u32,

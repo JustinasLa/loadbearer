@@ -1919,6 +1919,302 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
     let done = wait_done(&c, "0ff11e00", 5).await;
     assert_eq!(done.state, JobState::Cancelled);
     assert!(!log(&c, "0ff11e00").await.contains("should-not-run"));
+    // What is left there is stopped once `broken` can be reached again.
+    let hs = c.hosts().await.unwrap();
+    let b = hs.iter().find(|h| h.name == "broken").unwrap();
+    assert_eq!(b.left_behind, ["0ff11e00"], "{b:?}");
+}
+
+/// A daemon with one host `h` and a `--here` job (no retries) that waits in
+/// its setup: the host's snapshot lock is held, as by another job unpacking
+/// a snapshot, until the test removes the returned lock dir.
+async fn a_job_in_setup(
+    dir: &Path,
+    cmd: &str,
+) -> (
+    std::sync::Arc<loadbearer::daemon::Daemon>,
+    Client,
+    String,
+    String,
+    std::path::PathBuf,
+) {
+    let tree = dir.join("tree");
+    work_tree(&tree);
+    let toml = config(dir, &[("h", 2, bash())], "");
+    let (addr, d) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c, 1).await;
+    let snap = loadbearer::snapshot::take(&tree).unwrap();
+    c.put_snapshot(&snap.commit, snap.pack.clone())
+        .await
+        .unwrap();
+    let lock = dir.join("h/cache/here/store.git.lock");
+    std::fs::create_dir_all(&lock).unwrap();
+    let mut s = spec(cmd);
+    s.snapshot = Some(snap.commit);
+    s.retries = Some(0);
+    let id = c.submit(&s).await.unwrap().id;
+    wait_running(&c, &id).await;
+    // Give the worker time to reach the lock.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (d, c, id, toml, lock)
+}
+
+fn saved_attempts(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(dir.join("state/attempts.json")).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_lets_a_job_finish_its_setup_and_picks_it_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let cmd = format!(
+        "cat sub/tracked.txt; while [ ! -e '{}' ]; do sleep 0.1; done; echo after",
+        go.display()
+    );
+    let (first, c1, id, toml, lock) = a_job_in_setup(dir.path(), &cmd).await;
+
+    // The stop waits for the setup instead of cutting it off: the daemon
+    // sends the snapshot once the lock is free, and leaves the job's
+    // command running.
+    let t = Instant::now();
+    let stopping = tokio::spawn(async move { first.shutdown(Duration::from_secs(15)).await });
+    while !log(&c1, &id)
+        .await
+        .contains("letting the job's setup finish first (up to 10s)")
+    {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "{}",
+            log(&c1, &id).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!stopping.is_finished());
+    std::fs::remove_dir(&lock).unwrap();
+    stopping.await.unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(9),
+        "the stop took {:?}",
+        t.elapsed()
+    );
+    let saved = saved_jobs(dir.path());
+    assert_eq!(saved[0].state, JobState::Running, "{saved:?}");
+    assert_eq!(saved[0].attempts, 1);
+    let attempts = saved_attempts(dir.path());
+    assert!(attempts[&id].get("in_setup").is_none(), "{attempts}");
+
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let t = Instant::now();
+    while !log(&c, &id).await.contains("picking the job up there") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never picked up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::write(&go, "").unwrap();
+    let done = wait_done(&c, &id, 30).await;
+    let text = log(&c, &id).await;
+    assert_eq!(done.state, JobState::Succeeded, "{text}");
+    assert_eq!(done.attempts, 1);
+    assert_eq!(text.matches("changed").count(), 1, "{text}");
+    assert!(text.contains("the job keeps running on h"), "{text}");
+    assert!(text.contains("after\n"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_setup_outlasts_the_stop_runs_again_without_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let cmd = format!("cat sub/tracked.txt; echo run >> '{}'", runs.display());
+    let (first, _c1, id, toml, lock) = a_job_in_setup(dir.path(), &cmd).await;
+
+    // 7 s of grace leaves 2 s for setups: this one is left behind.
+    let t = Instant::now();
+    first.shutdown(Duration::from_secs(7)).await;
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_millis(1500) && took < Duration::from_secs(6),
+        "the stop took {took:?}"
+    );
+    let saved = saved_jobs(dir.path());
+    assert_eq!(saved[0].state, JobState::Running, "{saved:?}");
+    let attempts = saved_attempts(dir.path());
+    assert_eq!(attempts[&id]["in_setup"], true, "{attempts}");
+
+    // The worker it left still waits for the lock. Once it gets it, it
+    // finds the daemon gone, frees the lock and stops; the job runs once,
+    // under the next daemon, without using its retry.
+    std::fs::remove_dir(&lock).unwrap();
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let done = wait_done(&c, &id, 30).await;
+    let text = log(&c, &id).await;
+    assert_eq!(done.state, JobState::Succeeded, "{text}");
+    assert_eq!(done.attempts, 1);
+    assert!(
+        text.contains("runs again when the daemon is back"),
+        "{text}"
+    );
+    assert!(text.contains("requeued after the daemon restart"), "{text}");
+    assert!(text.contains("changed\n"), "{text}");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+}
+
+/// Like `broken_shell` until `back` exists, then a working shell: a host
+/// that answers probes but can't run anything until it is back.
+fn away_shell(dir: &Path, back: &Path) -> String {
+    let p = dir.join("away-shell.sh");
+    std::fs::write(
+        &p,
+        format!(
+            "[ -e '{}' ] && exec bash -s\nIFS= read -r -t 0.3 -d '' script\ncase \"$script\" in\n  *lbprobe*) printf '%s\\n' \"$script\" | bash -s;;\n  *) echo 'Connection timed out' >&2; exit 255;;\nesac\n",
+            back.display()
+        ),
+    )
+    .unwrap();
+    format!("bash {}", p.display())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_host_stays_unreachable_after_a_restart_runs_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let back = dir.path().join("back");
+    let away = away_shell(dir.path(), &back);
+    let toml = config(
+        dir.path(),
+        &[("h", 1, bash()), ("away", 1, away)],
+        "unreachable_grace_secs = 6",
+    );
+    // A daemon stopped while both jobs ran on `away`, which is now out of
+    // reach. One attempt still runs there (as far as anyone can tell).
+    let base = dir.path().join("away");
+    let tag = std::process::id();
+    let pid = orphan(&base, "a5a5a5a5", &format!("sleep 47.{tag}"));
+    let work = base.join("work/w1.1");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        base.join("run/a5a5a5a5.pid"),
+        format!("{pid}\n\n{0}\n{0}\n", work.display()),
+    )
+    .unwrap();
+    std::fs::write(base.join("run/a5a5a5a5.out"), "old output\n").unwrap();
+    let job = |id: &str, retries: u32| {
+        serde_json::json!({
+            "id": id, "spec": {"command": "echo moved to $LB_HOST", "retries": retries},
+            "state": "running", "host": "away", "attempts": 1, "hosts_tried": ["away"],
+            "exit_code": null, "error": null, "submitted_at": 1, "started_at": 2, "finished_at": null
+        })
+    };
+    let jobs = serde_json::json!([job("a5a5a5a5", 2), job("b6b6b6b6", 0)]);
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    std::fs::write(dir.path().join("state/jobs.json"), jobs.to_string()).unwrap();
+
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let url = format!("http://{addr}");
+    let c = Client::new(&url, None);
+
+    // While it waits, `lb status` and `lb hosts` say for how long.
+    let t = Instant::now();
+    let until = loop {
+        if let Some(u) = c.job("a5a5a5a5").await.unwrap().reconnecting_until {
+            break u;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "never waited");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let now = loadbearer::api::now_ms();
+    assert!(until > now && until <= now + 6000, "{until} vs {now}");
+    let hs = c.hosts().await.unwrap();
+    let a = hs.iter().find(|h| h.name == "away").unwrap();
+    let ids: Vec<&str> = a.waiting_jobs.iter().map(|w| w.id.as_str()).collect();
+    assert!(ids.contains(&"a5a5a5a5"), "{a:?}");
+    let (code, text) = lb_cli(&url, &["status"], &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("a5a5a5a5: away can't be reached; lb waits"),
+        "{text}"
+    );
+    let (_, text) = lb_cli(&url, &["hosts"], &[]);
+    assert!(text.contains("can't reach it"), "{text}");
+
+    // Then it runs again elsewhere, using a retry.
+    let done = wait_done(&c, "a5a5a5a5", 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.host.as_deref(), Some("h"));
+    assert_eq!(done.attempts, 2);
+    assert_eq!(done.reconnecting_until, None);
+    let text = log(&c, "a5a5a5a5").await;
+    assert!(
+        text.contains("cannot reach away to pick the job up"),
+        "{text}"
+    );
+    assert!(
+        text.contains("away stayed unreachable for 6s after the daemon restarted; giving up on attempt 1 there"),
+        "{text}"
+    );
+    assert!(
+        text.contains("requeued, using a retry; what is left of attempt 1 on away is stopped once away is back"),
+        "{text}"
+    );
+    assert!(text.ends_with("moved to h\n"), "{text}");
+    // Without retries it ends instead.
+    let done = wait_done(&c, "b6b6b6b6", 30).await;
+    assert_eq!(done.state, JobState::Error, "{done:?}");
+    assert_eq!(done.error_kind.as_deref(), Some("host_unreachable"));
+    assert!(!log(&c, "b6b6b6b6").await.contains("moved to"));
+
+    // What is left on `away` can't be stopped yet, and is remembered
+    // across a restart.
+    assert!(alive(pid));
+    let hs = c.hosts().await.unwrap();
+    let a = hs.iter().find(|h| h.name == "away").unwrap();
+    assert!(a.waiting_jobs.is_empty(), "{a:?}");
+    assert_eq!(a.left_behind, ["a5a5a5a5", "b6b6b6b6"]);
+    first.shutdown(Duration::from_secs(15)).await;
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let hs = c.hosts().await.unwrap();
+    let a = hs.iter().find(|h| h.name == "away").unwrap();
+    assert_eq!(a.left_behind, ["a5a5a5a5", "b6b6b6b6"]);
+    assert!(alive(pid));
+
+    // Once `away` is back, the old attempt is stopped and its files go.
+    std::fs::write(&back, "").unwrap();
+    let t = Instant::now();
+    loop {
+        let hs = c.hosts().await.unwrap();
+        if hs.iter().all(|h| h.left_behind.is_empty()) {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "never cleaned up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!alive(pid));
+    assert!(!work.exists());
+    let left: Vec<_> = std::fs::read_dir(base.join("run"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let text = log(&c, "a5a5a5a5").await;
+    assert!(
+        text.contains("lb-cancel signalled on away; deleted the attempt's files there"),
+        "{text}"
+    );
+    let saved: Vec<(String, String)> =
+        serde_json::from_slice(&std::fs::read(dir.path().join("state/left_behind.json")).unwrap())
+            .unwrap();
+    assert!(saved.is_empty(), "{saved:?}");
 }
 
 /// A daemon with one host `h` and a `--here` job (no retries) that waits in
