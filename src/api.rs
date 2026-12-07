@@ -433,6 +433,39 @@ pub struct ApiError {
     pub code: String,
 }
 
+/// What a daemon did with the jobs the daemon before it left running
+/// (`GET /recovery`); `lb restart` reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recovery {
+    /// When this daemon started (unix ms).
+    pub started_ms: u64,
+    /// One entry per job that was running when the last daemon stopped.
+    pub jobs: Vec<RecoveredJob>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveredJob {
+    pub id: String,
+    pub host: Option<String>,
+    pub state: RecoverState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverState {
+    /// Not reached its host yet.
+    Pending,
+    /// Found running (or just finished) on its host and followed again.
+    PickedUp,
+    /// Its host can't be reached; the daemon keeps trying.
+    Unreachable,
+    /// Nothing of it was left on its host: queued to run again.
+    Rerun,
+    /// Nothing of it was left and it can't run again (no retries left,
+    /// `--secret` values lost, or cancelled meanwhile).
+    Lost,
+}
+
 pub const HDR_NEXT_OFFSET: &str = "x-lb-next-offset";
 pub const HDR_DONE: &str = "x-lb-done";
 pub const HDR_STATE: &str = "x-lb-state";

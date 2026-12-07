@@ -1,7 +1,8 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
 use crate::api::{
-    GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, SECRET_MASK, now_ms,
+    GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, RecoverState,
+    RecoveredJob, Recovery, SECRET_MASK, now_ms,
 };
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
@@ -614,6 +615,8 @@ struct Inner {
     /// Jobs that were running when the last daemon stopped: `recover`
     /// picks each one up on its host again, or runs it again.
     interrupted: Vec<String>,
+    /// What became of each job in `interrupted` (`GET /recovery`).
+    recovery: HashMap<String, RecoverState>,
     /// Running attempts, by job id (saved in `attempts.json`).
     attempts: HashMap<String, AttemptRt>,
     /// `attempts` changed since it was last saved.
@@ -710,6 +713,8 @@ pub struct Daemon {
     snapshot_lock: tokio::sync::Mutex<()>,
     /// Where `--secret` values outlive the daemon (systemd's fd store).
     secret_store: Option<SecretStore>,
+    /// When this daemon started (unix ms).
+    pub started_ms: u64,
 }
 
 #[derive(Default)]
@@ -809,6 +814,7 @@ impl Daemon {
             secrets: HashMap::new(),
             secrets_dirty: false,
             interrupted: Vec::new(),
+            recovery: HashMap::new(),
             attempts: HashMap::new(),
             attempts_dirty: false,
             last_snapshots: HashMap::new(),
@@ -831,6 +837,7 @@ impl Daemon {
             disk_cache: Mutex::new(None),
             snapshot_lock: tokio::sync::Mutex::new(()),
             secret_store: store,
+            started_ms: now_ms(),
         }))
     }
 
@@ -856,7 +863,14 @@ impl Daemon {
     /// Start the probe loop, dispatcher and persister, and recover the jobs
     /// the last daemon left running.
     pub fn start(self: &Arc<Self>) {
-        let interrupted = self.lock().interrupted.clone();
+        let interrupted = {
+            let mut inner = self.lock();
+            let ids = inner.interrupted.clone();
+            for id in &ids {
+                inner.recovery.insert(id.clone(), RecoverState::Pending);
+            }
+            ids
+        };
         for id in interrupted {
             let d = self.clone();
             tokio::spawn(async move { d.recover(id).await });
@@ -2297,6 +2311,7 @@ impl Daemon {
                     Ev::Marker(Marker::Run) => {
                         ran = true;
                         in_cmd = true;
+                        self.mark_recovery(&id, RecoverState::PickedUp);
                     }
                     Ev::Marker(Marker::Ran) => in_cmd = false,
                     Ev::Marker(Marker::Gone) => gone = true,
@@ -2749,6 +2764,36 @@ impl Daemon {
 
     // ---------- restarts ----------
 
+    /// What became of the jobs the last daemon left running.
+    pub fn recovery(&self) -> Recovery {
+        let inner = self.lock();
+        let mut jobs: Vec<RecoveredJob> = inner
+            .recovery
+            .iter()
+            .map(|(id, state)| RecoveredJob {
+                id: id.clone(),
+                host: inner.jobs.get(id).and_then(|j| j.host.clone()),
+                state: *state,
+            })
+            .collect();
+        jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        Recovery {
+            started_ms: self.started_ms,
+            jobs,
+        }
+    }
+
+    /// Note how picking up a job from the last daemon went. Only a job still
+    /// waiting to be picked up changes: once found or run again, it stays so.
+    fn mark_recovery(&self, id: &str, state: RecoverState) {
+        let mut inner = self.lock();
+        if let Some(s) = inner.recovery.get_mut(id)
+            && matches!(s, RecoverState::Pending | RecoverState::Unreachable)
+        {
+            *s = state;
+        }
+    }
+
     /// Stop for a restart: start nothing new, stop following the running
     /// jobs (they keep running on their hosts), save jobs.json and
     /// attempts.json and stop writing them. The next daemon picks the jobs
@@ -3004,6 +3049,7 @@ impl Daemon {
             // followed the job: it may well still be running. Try again.
             if !waiting {
                 waiting = true;
+                self.mark_recovery(&id, RecoverState::Unreachable);
                 let why = match last_line(o.stderr.trim()) {
                     "" => format!("exit {}", fmt_code(o.transport_code)),
                     s => s.to_string(),
@@ -3146,29 +3192,41 @@ impl Daemon {
             inner.hosts[hi].release(job);
         }
         if job.state != JobState::Running {
+            set_recovery(inner, id, RecoverState::Lost);
             return; // cancelled meanwhile
         }
         let kept = inner.secrets.contains_key(id);
-        let note = match restart_blocker(job, kept, self.cfg.max_retries) {
+        let (note, state) = match restart_blocker(job, kept, self.cfg.max_retries) {
             None => {
                 job.state = JobState::Queued;
                 inner.enqueue(id.to_string());
-                "[lb] requeued after the daemon restart\n".to_string()
+                (
+                    "[lb] requeued after the daemon restart\n".to_string(),
+                    RecoverState::Rerun,
+                )
             }
             Some((kind, why)) => {
                 job.state = JobState::Error;
                 job.error_kind = Some(kind.into());
                 job.error = Some(why.clone());
                 job.finished_at = Some(now_ms());
-                format!("[lb] {why}\n")
+                (format!("[lb] {why}\n"), RecoverState::Lost)
             }
         };
+        set_recovery(inner, id, state);
         self.note_locked(inner, id, &note);
         inner.dirty = true;
         inner.notify_job(id);
         drop(guard);
         self.bump();
         self.wake.notify_one();
+    }
+}
+
+/// Set how picking up `id` went, for a job the last daemon left running.
+fn set_recovery(inner: &mut Inner, id: &str, state: RecoverState) {
+    if let Some(s) = inner.recovery.get_mut(id) {
+        *s = state;
     }
 }
 
