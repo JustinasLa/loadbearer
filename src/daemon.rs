@@ -1,8 +1,8 @@
 //! The coordinator: host state, probe loop, dispatcher and job runner.
 
 use crate::api::{
-    GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState, Priority, RecoverState,
-    RecoveredJob, Recovery, SECRET_MASK, now_ms,
+    FREE_RESTART_RERUNS, GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState,
+    Priority, RecoverState, RecoveredJob, Recovery, SECRET_MASK, now_ms,
 };
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
@@ -1006,6 +1006,7 @@ impl Daemon {
                 state: JobState::Queued,
                 host: None,
                 attempts: 0,
+                restart_reruns: 0,
                 hosts_tried: Vec::new(),
                 gpu_ids: Vec::new(),
                 gpu_vendor: None,
@@ -3106,7 +3107,7 @@ impl Daemon {
     /// A job that was running when the last daemon stopped: pick it up on
     /// its host (follow the rest of its output and get its exit code). If
     /// nothing of it is left there, kill what may remain and run it again
-    /// (that counts against its retries). While the host can't be reached
+    /// (without using a retry, up to `FREE_RESTART_RERUNS` times). While the host can't be reached
     /// the job waits for it, since it may still be running there.
     async fn recover(self: Arc<Self>, id: String) {
         let (hi, host_name, attempt, stop_rx) = {
@@ -3305,7 +3306,8 @@ impl Daemon {
     /// A job the daemon could not pick up after a restart: stop whatever is
     /// left of its attempt on host `hi` (if it is still configured), free its
     /// room there, and queue it again, unless it has no retries left or
-    /// lost its `--secret` values, or was cancelled meanwhile.
+    /// lost its `--secret` values, or was cancelled meanwhile. The first
+    /// `FREE_RESTART_RERUNS` such reruns of a job don't use a retry.
     async fn rerun_after_restart(self: &Arc<Self>, id: &str, hi: Option<usize>) {
         if let Some(hi) = hi {
             // The host answered just now; a failure here leaves at most a
@@ -3353,17 +3355,36 @@ impl Daemon {
             set_recovery(inner, id, RecoverState::Lost);
             return; // cancelled meanwhile
         }
+        // The job didn't fail; the daemon just wasn't there to see what
+        // happened to it. Up to FREE_RESTART_RERUNS such reruns don't use a
+        // retry (one in setup never counted).
+        let free = !in_setup && job.restart_reruns < FREE_RESTART_RERUNS;
+        if free {
+            job.restart_reruns += 1;
+        }
         let kept = inner.secrets.contains_key(id);
         let (note, state) = match restart_blocker(job, kept, self.cfg.max_retries) {
             None => {
                 job.state = JobState::Queued;
+                let reruns = job.restart_reruns;
                 inner.enqueue(id.to_string());
-                (
-                    "[lb] requeued after the daemon restart\n".to_string(),
-                    RecoverState::Rerun,
-                )
+                let note = if in_setup {
+                    "[lb] requeued after the daemon restart\n".to_string()
+                } else if free {
+                    format!(
+                        "[lb] requeued after the daemon restart; this rerun doesn't use one of the job's retries ({reruns} of {FREE_RESTART_RERUNS})\n"
+                    )
+                } else {
+                    format!(
+                        "[lb] requeued after the daemon restart; the job already ran again {FREE_RESTART_RERUNS} times after restarts, so this rerun uses a retry\n"
+                    )
+                };
+                (note, RecoverState::Rerun)
             }
             Some((kind, why)) => {
+                if free {
+                    job.restart_reruns -= 1; // it doesn't run again
+                }
                 job.state = JobState::Error;
                 job.error_kind = Some(kind.into());
                 job.error = Some(why.clone());
@@ -3486,8 +3507,10 @@ pub fn exposed_state_paths(state_dir: &Path) -> Vec<PathBuf> {
 /// Whether a job whose attempt was cut short (lost connection, daemon
 /// restart) may run again. Every attempt counts against its retries, so a
 /// job that keeps killing the daemon can't loop forever.
+/// Whether a job may run again after `job.attempts` attempts. Reruns after
+/// daemon restarts (`restart_reruns`) don't count against its retries.
 fn may_retry(job: &Job, default_retries: u32) -> bool {
-    job.attempts <= job.spec.retries.unwrap_or(default_retries)
+    job.attempts.saturating_sub(job.restart_reruns) <= job.spec.retries.unwrap_or(default_retries)
 }
 
 /// The `secrets_lost` error for a job the daemon can't run after a restart.
@@ -3507,10 +3530,17 @@ fn restart_blocker(
     if !may_retry(job, default_retries) {
         return Some((
             "daemon_restart",
-            format!(
-                "the daemon restarted during attempt {} and the job has no retries left",
-                job.attempts
-            ),
+            if job.restart_reruns >= FREE_RESTART_RERUNS {
+                format!(
+                    "the daemon restarted during attempt {} and the job has no retries left (it already ran again {FREE_RESTART_RERUNS} times after restarts without using one)",
+                    job.attempts
+                )
+            } else {
+                format!(
+                    "the daemon restarted during attempt {} and the job has no retries left",
+                    job.attempts
+                )
+            },
         ));
     }
     None
@@ -4150,6 +4180,39 @@ mod tests {
         d.flush();
         let again = Daemon::new(cfg).unwrap();
         assert_eq!(again.lock().jobs.len(), 8);
+    }
+
+    #[test]
+    fn restart_reruns_dont_use_retries() {
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "id": "1a2b3c4d", "spec": {"command": "true", "retries": 0},
+            "state": "running", "host": "h", "attempts": 1, "exit_code": null,
+            "error": null, "submitted_at": 0, "started_at": 0, "finished_at": null,
+        }))
+        .unwrap();
+        // The first attempt vanished: with no retries, it may not run again...
+        assert!(!may_retry(&job, 2));
+        assert!(restart_blocker(&job, false, 2).is_some());
+        // ...unless that rerun is a free one.
+        job.restart_reruns = 1;
+        assert!(may_retry(&job, 2));
+        assert!(restart_blocker(&job, false, 2).is_none());
+        // Its next attempt, lost to a dropped connection, counts as usual.
+        job.attempts = 2;
+        assert!(!may_retry(&job, 2));
+        // With all its free reruns used, it ends.
+        job.restart_reruns = FREE_RESTART_RERUNS;
+        job.attempts = FREE_RESTART_RERUNS + 1;
+        let (kind, why) = restart_blocker(&job, false, 2).unwrap();
+        assert_eq!(kind, "daemon_restart");
+        assert!(why.contains("already ran again 3 times"), "{why}");
+        // Saved without the field while it is 0, and read back with it.
+        job.restart_reruns = 0;
+        let v = serde_json::to_value(&job).unwrap();
+        assert!(v.get("restart_reruns").is_none(), "{v}");
+        job.restart_reruns = 2;
+        let back: Job = serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(back.restart_reruns, 2);
     }
 
     fn unreadable_copies(dir: &Path) -> Vec<PathBuf> {
