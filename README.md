@@ -43,7 +43,7 @@ lb hosts                                      # which machines are on, and how b
 - **Runs your uncommitted code**, and brings result files back.
 - **Stays out of your way**: jobs run at low priority, and busy machines are skipped.
 - **GPUs too**, including a [Google Colab runtime](docs/COLAB.md).
-- **Survives** sleep, dropped machines and restarts: a daemon restart picks running jobs up where they are.
+- **Survives** sleep, dropped machines and restarts: `lb restart` (after an upgrade or a config change) keeps running jobs and says which ones it picked back up.
 
 ## Why not …?
 
