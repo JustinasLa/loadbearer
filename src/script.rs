@@ -689,9 +689,11 @@ lb_send() {
       lb_nap 0.05
       lb_sz=$(stat -c %s -- "$lb_f" 2>/dev/null || echo 0)
     done
-    exec {lb_ffd}< <(exec tail -c +$((lb_p + 1)) -s 0.1 -f --pid="$lb_w" <&"$lb_cfd" 2>/dev/null)
-    lb_tp=$!
+    # By name: not every tail follows its standard input. Only a part three
+    # behind the newest goes, so this one stays while it is read.
     exec {lb_cfd}<&-
+    exec {lb_ffd}< <(exec tail -c +$((lb_p + 1)) -s 0.1 -f --pid="$lb_w" -- "$lb_f" 2>/dev/null)
+    lb_tp=$!
     head -c $((lb_seg - lb_p)) <&"$lb_ffd"
     exec {lb_ffd}<&-
     kill "$lb_tp" 2>/dev/null
