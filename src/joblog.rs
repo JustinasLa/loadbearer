@@ -86,12 +86,9 @@ impl JobLog {
         // This write fills the head: keep what fits, then switch to the tail.
         let fits = head.saturating_sub(self.len) as usize;
         self.file.write_all(&bytes[..fits])?;
-        let note = format!(
-            "\n[lb] log reached {} (max_log_mb): output is cut here. The job keeps running; its last output follows when it ends.\n",
-            mb(self.len + fits as u64)
-        );
-        self.file.write_all(note.as_bytes())?;
-        self.len += (fits + note.len()) as u64;
+        // The tail file exists before the note below reaches the log: after
+        // a crash it tells the daemon that the log holds more than the job's
+        // output (see `Daemon::load_attempts`).
         let path = tail_path(&self.path);
         let file = private()
             .create(true)
@@ -99,6 +96,12 @@ impl JobLog {
             .read(true)
             .write(true)
             .open(&path)?;
+        let note = format!(
+            "\n[lb] log reached {} (max_log_mb): output is cut here. The job keeps running; its last output follows when it ends.\n",
+            mb(self.len + fits as u64)
+        );
+        self.file.write_all(note.as_bytes())?;
+        self.len += (fits + note.len()) as u64;
         let mut t = Tail {
             file,
             path,
@@ -158,6 +161,11 @@ impl JobLog {
         }
         self.len += n as u64;
         Ok(n)
+    }
+
+    /// Output goes to the tail file now, not the log.
+    pub fn tailing(&self) -> bool {
+        self.tail.is_some()
     }
 
     pub fn flush(&mut self) -> io::Result<()> {

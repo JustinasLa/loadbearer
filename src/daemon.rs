@@ -168,6 +168,14 @@ struct AttemptRt {
     /// again doesn't use a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_setup: bool,
+    /// While the command runs: how many bytes of the job's log are not its
+    /// output. Everything after them is, so after a crash the log's length
+    /// minus this is exactly how much output the daemon got, however old
+    /// `offset` is. Saved whenever it changes (when the command starts, and
+    /// around an `[lb]` line), never per output line. `None` when the log
+    /// stops being only output: after the command, or once the log is full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_other: Option<u64>,
 }
 
 /// Error returned to API callers.
@@ -621,6 +629,9 @@ struct Inner {
     attempts: HashMap<String, AttemptRt>,
     /// `attempts` changed since it was last saved.
     attempts_dirty: bool,
+    /// Counts serializations of `attempts`, so an older one is never saved
+    /// over a newer one.
+    attempts_seq: u64,
     /// Most recent snapshot commit per `--here` scope (for incremental deltas).
     last_snapshots: HashMap<String, String>,
     /// Shutting down: start nothing new.
@@ -715,6 +726,9 @@ pub struct Daemon {
     secret_store: Option<SecretStore>,
     /// When this daemon started (unix ms).
     pub started_ms: u64,
+    /// Held while writing `attempts.json`; holds the `attempts_seq` of the
+    /// copy on disk. Taken after `inner`, never before it.
+    attempts_io: Mutex<u64>,
 }
 
 #[derive(Default)]
@@ -817,6 +831,7 @@ impl Daemon {
             recovery: HashMap::new(),
             attempts: HashMap::new(),
             attempts_dirty: false,
+            attempts_seq: 0,
             last_snapshots: HashMap::new(),
             stopping: false,
             stop_jobs: false,
@@ -838,6 +853,7 @@ impl Daemon {
             snapshot_lock: tokio::sync::Mutex::new(()),
             secret_store: store,
             started_ms: now_ms(),
+            attempts_io: Mutex::new(0),
         }))
     }
 
@@ -1790,11 +1806,26 @@ impl Daemon {
     /// Append to a job's log. Callers hold the lock, so a reader never sees a
     /// finished job before the last line about it.
     fn note_locked(&self, inner: &mut Inner, id: &str, text: &str) {
-        let wrote = self
-            .open_log(id)
-            .and_then(|mut f| f.write_all(text.as_bytes()));
+        // While a command runs, its log holds `log_other` bytes besides its
+        // output, and the copy on disk must be right whenever a crash comes:
+        // first save where the output is now, with no count; then write the
+        // line; then save the new count.
+        let other = inner.attempts.get(id).and_then(|rt| rt.log_other);
+        let file = self.open_log(id);
+        if let (Some(other), Ok(f)) = (other, &file) {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let rt = inner.attempts.get_mut(id).expect("checked");
+            rt.offset = rt.offset.max(len.saturating_sub(other));
+            rt.log_other = None;
+            self.save_attempts_locked(inner);
+        }
+        let wrote = file.and_then(|mut f| f.write_all(text.as_bytes()));
         if wrote.is_ok() {
             Self::grow(inner, &self.log_path(id), id, text.len());
+            if let (Some(other), Some(rt)) = (other, inner.attempts.get_mut(id)) {
+                rt.log_other = Some(other + text.len() as u64);
+                self.save_attempts_locked(inner);
+            }
         }
     }
 
@@ -1815,6 +1846,40 @@ impl Daemon {
                 let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(n as u64);
                 inner.log_len.insert(id.to_string(), len);
             }
+        }
+    }
+
+    /// The attempt's command started (or a picked-up one goes on), with
+    /// `offset` bytes of its output already in the log: from here on, all
+    /// the log gets is the command's output (unless it is full, `!exact`),
+    /// so save how much of it isn't (`AttemptRt::log_other`) before any more
+    /// comes.
+    fn output_starts(&self, id: &str, offset: u64, exact: bool) {
+        let mut inner = self.lock();
+        // `[lb]` lines go into the file under the lock, so its size is
+        // settled here.
+        let len = exact
+            .then(|| std::fs::metadata(self.log_path(id)).ok())
+            .flatten();
+        let Some(rt) = inner.attempts.get_mut(id) else {
+            return;
+        };
+        rt.offset = offset;
+        rt.log_other = len.and_then(|m| m.len().checked_sub(offset));
+        self.save_attempts_locked(&mut inner);
+    }
+
+    /// The log stops being only the command's output, which has reached
+    /// `offset` bytes: save that exact offset instead.
+    fn output_ends(&self, id: &str, offset: u64) {
+        let mut inner = self.lock();
+        let Some(rt) = inner.attempts.get_mut(id) else {
+            return;
+        };
+        let had = rt.log_other.take().is_some();
+        rt.offset = offset;
+        if had {
+            self.save_attempts_locked(&mut inner);
         }
     }
 
@@ -1901,6 +1966,7 @@ impl Daemon {
                 offset: 0,
                 since: now_ms(),
                 in_setup: false,
+                log_other: None,
             };
             inner.attempts.insert(id.clone(), rt);
             inner.attempts_dirty = true;
@@ -2288,6 +2354,8 @@ impl Daemon {
         // Between LB-RUN and LB-RAN all output is the command's.
         let mut ran = false;
         let mut in_cmd = false;
+        // The log is full: output goes to its tail file now.
+        let mut tailing = false;
         let mut gone = false;
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
@@ -2306,14 +2374,23 @@ impl Daemon {
                             offset += bytes.len() as u64;
                         }
                         self.log_grew(&id, n, in_cmd.then_some(offset));
+                        if in_cmd && log.tailing() && !tailing {
+                            tailing = true;
+                            self.output_ends(&id, offset);
+                        }
                     }
                     Ev::Marker(Marker::Start) => started = true,
                     Ev::Marker(Marker::Run) => {
                         ran = true;
                         in_cmd = true;
                         self.mark_recovery(&id, RecoverState::PickedUp);
+                        tailing = log.tailing();
+                        self.output_starts(&id, offset, !tailing);
                     }
-                    Ev::Marker(Marker::Ran) => in_cmd = false,
+                    Ev::Marker(Marker::Ran) => {
+                        in_cmd = false;
+                        self.output_ends(&id, offset);
+                    }
                     Ev::Marker(Marker::Gone) => gone = true,
                     Ev::Marker(Marker::Need(want)) => {
                         // Only the job's own snapshot; anything else gets
@@ -2732,22 +2809,50 @@ impl Daemon {
     /// daemon that starts after this one picks each job's output up where
     /// this one left it.
     fn persist_attempts(&self) {
-        let bytes = {
+        let (seq, bytes) = {
             let mut inner = self.lock();
             if !inner.attempts_dirty || inner.stopped {
                 return;
             }
-            inner.attempts_dirty = false;
-            match serde_json::to_vec(&inner.attempts) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("cannot serialize attempts: {e}");
-                    return;
-                }
+            match Self::serialize_attempts(&mut inner) {
+                Some(s) => s,
+                None => return,
             }
         };
+        self.write_attempts(seq, &bytes);
+    }
+
+    /// Save `attempts.json` now, before the caller goes on (rare: when a
+    /// command starts or ends, and around an `[lb]` line while it runs).
+    fn save_attempts_locked(&self, inner: &mut Inner) {
+        if inner.stopped {
+            return;
+        }
+        if let Some((seq, bytes)) = Self::serialize_attempts(inner) {
+            self.write_attempts(seq, &bytes);
+        }
+    }
+
+    fn serialize_attempts(inner: &mut Inner) -> Option<(u64, Vec<u8>)> {
+        inner.attempts_dirty = false;
+        inner.attempts_seq += 1;
+        match serde_json::to_vec(&inner.attempts) {
+            Ok(b) => Some((inner.attempts_seq, b)),
+            Err(e) => {
+                warn!("cannot serialize attempts: {e}");
+                None
+            }
+        }
+    }
+
+    fn write_attempts(&self, seq: u64, bytes: &[u8]) {
+        let mut saved = self.attempts_io.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved > seq {
+            return; // a newer copy is already there
+        }
+        *saved = seq;
         let tmp = self.state_dir.join("attempts.json.tmp");
-        if write_private(&tmp, &bytes).is_ok() {
+        if write_private(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, self.state_dir.join("attempts.json"));
         }
     }
@@ -2992,6 +3097,7 @@ impl Daemon {
                 offset: 0,
                 since: now_ms(),
                 in_setup: false,
+                log_other: None,
             });
             if cap > 0 && rt.offset >= cap && !capped {
                 capped = true;
@@ -3640,6 +3746,26 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets) {
     }
 }
 
+/// How many bytes of its command's output an attempt's log at `log` holds.
+/// `rt.offset` is saved every 2 s, so after a crash (no clean stop) it can be
+/// behind; while the command ran, the log held `rt.log_other` bytes that are
+/// not its output and then only output, which gives the exact count. That
+/// holds unless the log filled up: then output went to the tail file, which
+/// exists from the moment the log stops growing with it.
+fn output_in_log(rt: &AttemptRt, log: &Path) -> u64 {
+    let Some(other) = rt.log_other else {
+        return rt.offset;
+    };
+    if crate::joblog::tail_path(log).exists() {
+        return rt.offset;
+    }
+    match std::fs::metadata(log).map(|m| m.len().checked_sub(other)) {
+        // Never behind what was saved: that would show output twice.
+        Ok(Some(n)) if n >= rt.offset => n,
+        _ => rt.offset,
+    }
+}
+
 /// Read `attempts.json` for the jobs an earlier daemon left running, and
 /// hold their room on their hosts (they are still running there) until
 /// `recover` is done with them.
@@ -3650,11 +3776,15 @@ fn load_attempts(state_dir: &Path, inner: &mut Inner) {
         .unwrap_or_default();
     let now = Instant::now();
     for id in inner.interrupted.clone() {
-        let rt = saved.get(&id).copied().unwrap_or(AttemptRt {
+        let mut rt = saved.get(&id).copied().unwrap_or(AttemptRt {
             offset: 0,
             since: now_ms(),
             in_setup: false,
+            log_other: None,
         });
+        let log = state_dir.join("logs").join(format!("{id}.log"));
+        rt.offset = output_in_log(&rt, &log);
+        rt.log_other = None;
         inner.attempts.insert(id.clone(), rt);
         inner.stops.insert(id.clone(), watch::channel(None).0);
         let job = &inner.jobs[&id];
@@ -3840,6 +3970,33 @@ fn fmt_code(c: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_in_log_counts_from_the_log_unless_it_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("j.log");
+        // 10 bytes of setup and notes, then 25 of output; 20 were saved.
+        std::fs::write(&log, [b'x'; 35]).unwrap();
+        let rt = |log_other| AttemptRt {
+            offset: 20,
+            since: 0,
+            in_setup: false,
+            log_other,
+        };
+        assert_eq!(output_in_log(&rt(Some(10)), &log), 25);
+        // No count (old attempts.json, or the command ended): the offset.
+        assert_eq!(output_in_log(&rt(None), &log), 20);
+        // A count that doesn't fit the log: never less than was saved.
+        assert_eq!(output_in_log(&rt(Some(30)), &log), 20);
+        assert_eq!(output_in_log(&rt(Some(50)), &log), 20);
+        assert_eq!(
+            output_in_log(&rt(Some(10)), &dir.path().join("gone.log")),
+            20
+        );
+        // The log is full and output went to its tail file.
+        std::fs::write(crate::joblog::tail_path(&log), b"").unwrap();
+        assert_eq!(output_in_log(&rt(Some(10)), &log), 20);
+    }
 
     #[test]
     fn queue_follows_priority_then_age_and_survives_restart() {

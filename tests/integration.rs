@@ -1485,6 +1485,91 @@ async fn a_real_stop_stops_running_jobs_and_queues_them_again() {
     assert!(!text.contains("picking the job up"), "{text}");
 }
 
+/// A daemon killed with SIGKILL saves nothing on its way out: the next one
+/// still picks the job's output up exactly where the log ends.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_daemon_leaves_no_repeated_or_missing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let toml = config(dir.path(), &[("h", 2, bash())], "")
+        .replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&cfg_path, &toml).unwrap();
+    // A daemon of its own, so it can die the hard way.
+    let mut first = std::process::Command::new(env!("CARGO_BIN_EXE_lb"))
+        .arg("serve")
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("LB_CONFIG", &cfg_path)
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("LISTEN_FDS")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let c = Client::new(&format!("http://127.0.0.1:{port}"), None);
+    let t = Instant::now();
+    while c.hosts().await.map_or(true, |hs| {
+        !hs.iter().any(|h| h.status == HostStatus::Online)
+    }) {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the daemon never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A line every 10 ms: the offset saved every 2 s is always behind.
+    let lines = 500;
+    let mut s = spec(&format!(
+        "for i in $(seq 1 {lines}); do echo \"line $i\"; sleep 0.01; done"
+    ));
+    s.retries = Some(0);
+    let id = c.submit(&s).await.unwrap().id;
+    let t = Instant::now();
+    // Killed before it saved the job, the daemon would leave nothing to
+    // pick up: wait for jobs.json (saved every 2 s) to have it running.
+    let saved_running = || {
+        std::fs::read(dir.path().join("state/jobs.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Job>>(&b).ok())
+            .is_some_and(|js| {
+                js.iter()
+                    .any(|j| j.id == id && j.state == JobState::Running)
+            })
+    };
+    while !saved_running() || !log(&c, &id).await.contains("line 100\n") {
+        assert!(t.elapsed() < Duration::from_secs(20), "never got going");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    first.kill().unwrap(); // SIGKILL
+    first.wait().unwrap();
+    assert!(
+        std::fs::metadata(dir.path().join("state/attempts.json")).is_ok(),
+        "nothing saved"
+    );
+
+    let (_, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let done = wait_done(&c, &id, 60).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 1);
+    let text = log(&c, &id).await;
+    assert!(
+        text.contains("the daemon restarted during attempt 1 on h"),
+        "{text}"
+    );
+    let got: Vec<&str> = text.lines().filter(|l| !l.starts_with("[lb]")).collect();
+    let want: Vec<String> = (1..=lines).map(|i| format!("line {i}")).collect();
+    assert_eq!(got, want, "{text}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_outlive_a_restart_in_the_secret_store() {
