@@ -33,6 +33,8 @@ struct Tail {
     size: u64,
     /// Bytes written to the ring so far.
     written: u64,
+    /// Bytes of output that never reached the daemon (see `JobLog::gap`).
+    dropped: u64,
 }
 
 pub fn tail_path(log: &Path) -> PathBuf {
@@ -107,10 +109,22 @@ impl JobLog {
             path,
             size: self.max.saturating_sub(self.len).max(MIN_TAIL),
             written: 0,
+            dropped: 0,
         };
         t.write(&bytes[fits..])?;
         self.tail = Some(t);
         Ok(fits + note.len())
+    }
+
+    /// `n` bytes of output are missing here (the host no longer had them
+    /// for a restarted daemon): write `note` in their place. Once the log is
+    /// cut, the note may itself be cut, so the count of what was cut
+    /// includes them.
+    pub fn gap(&mut self, n: u64, note: &[u8]) -> io::Result<usize> {
+        if let Some(t) = &mut self.tail {
+            t.dropped += n;
+        }
+        self.write(note)
     }
 
     /// Append the kept tail, if any. Returns how many bytes the log grew by.
@@ -142,7 +156,7 @@ impl JobLog {
             skip = nl + 1;
         }
         let shown = &data[skip..];
-        let cut = t.written - shown.len() as u64;
+        let cut = t.written - shown.len() as u64 + t.dropped;
         let note = if cut == 0 {
             "[lb] nothing more was cut; the rest of the output:\n".to_string()
         } else {
@@ -270,6 +284,26 @@ mod tests {
         let text = String::from_utf8(data).unwrap();
         assert!(text.contains("nothing more was cut"));
         assert_eq!(text.matches('y').count(), 100 * 1024 + 10);
+    }
+
+    #[test]
+    fn a_gap_after_the_cut_counts_as_cut() {
+        let max = 200 * 1024;
+        let note = b"[lb] gap\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.log");
+        let mut l = JobLog::open(&path, max).unwrap();
+        // Before the cut, the note is kept like output.
+        l.gap(5, note).unwrap();
+        l.write(&vec![b'a'; 150 * 1024]).unwrap();
+        // After it, a short tail keeps the note and counts the gap.
+        l.gap(1 << 20, note).unwrap();
+        l.write(b"end\n").unwrap();
+        l.finish().unwrap();
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        assert!(text.starts_with("[lb] gap\naaa"), "{}", &text[..20]);
+        assert!(text.contains("[lb] 1.0 MB of output cut"), "{text:.200}");
+        assert!(text.ends_with("[lb] gap\nend\n"));
     }
 
     #[cfg(unix)]

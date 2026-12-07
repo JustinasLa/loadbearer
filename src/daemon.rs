@@ -2462,6 +2462,8 @@ impl Daemon {
         let mut in_cmd = false;
         // The log is full: output goes to its tail file now.
         let mut tailing = false;
+        // The log's last byte is a newline (or it has none from us yet).
+        let mut at_bol = true;
         let mut gone = false;
         let mut stop: Option<Stop> = None;
         let mut kill_at: Option<Instant> = None;
@@ -2477,6 +2479,9 @@ impl Daemon {
             tokio::select! {
                 ev = sess.next() => match ev {
                     Ev::Out(bytes) => {
+                        if let Some(b) = bytes.last() {
+                            at_bol = *b == b'\n';
+                        }
                         let n = log.write(&bytes).unwrap_or(0);
                         if in_cmd {
                             offset += bytes.len() as u64;
@@ -2509,6 +2514,23 @@ impl Daemon {
                         self.output_ends(&id, offset);
                     }
                     Ev::Marker(Marker::Gone) => gone = true,
+                    Ev::Marker(Marker::Skip(skipped)) if in_cmd => {
+                        // Counted as received, so the next daemon to pick the
+                        // job up asks for what follows the gap.
+                        offset += skipped;
+                        let note = format!(
+                            "{}[lb] … {skipped} bytes of output dropped here: while no daemon followed the job, {} kept only its newest {} MB …\n",
+                            if at_bol { "" } else { "\n" },
+                            self.lock().hosts[hi].cfg.name,
+                            self.cfg.max_log_mb,
+                        );
+                        at_bol = true;
+                        let n = log.gap(skipped, note.as_bytes()).unwrap_or(0);
+                        self.log_grew(&id, n, Some(offset));
+                        // The log no longer holds every byte counted: a
+                        // crash resumes from the saved offset instead.
+                        self.output_ends(&id, offset);
+                    }
                     Ev::Marker(Marker::Need(want)) => {
                         // Only the job's own snapshot; anything else gets
                         // "none", which fails the job's setup.
@@ -3297,10 +3319,8 @@ impl Daemon {
             Reattach::Restart => (None, None),
             Reattach::Dropped(o) => (Some(o), Some(Instant::now() + window)),
         };
-        let cap = self.out_cap();
         let mut pause = Duration::from_secs(1).min(max_pause);
         let mut waiting = false;
-        let mut capped = false;
         loop {
             let (rt, job) = {
                 let inner = self.lock();
@@ -3326,16 +3346,6 @@ impl Daemon {
             if let Some(stop) = pending {
                 self.give_up_reattach(id, hi, stop, job.spec.timeout_secs);
                 return;
-            }
-            if cap > 0 && rt.offset >= cap && !capped {
-                capped = true;
-                self.note(
-                    id,
-                    &format!(
-                        "[lb] {host_name} keeps only the first {} MB of a job's output; anything it printed after that while the daemon was away is missing\n",
-                        self.cfg.max_log_mb
-                    ),
-                );
             }
             let line = script::attach_line(id, rt.offset, &job.spec.out, crate::outfiles::MAX_OUT);
             let o = match JobLog::open(&self.log_path(id), self.cfg.max_log_mb * 1024 * 1024) {

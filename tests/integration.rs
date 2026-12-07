@@ -1468,6 +1468,90 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn output_printed_between_daemons_keeps_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("h", 1, bash())], "max_log_mb = 1");
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 1).await;
+    // About 2.7 MB once `go` appears, while no daemon follows the job.
+    let go = dir.path().join("go");
+    let mut s = spec(&format!(
+        "echo first; while [ ! -e '{}' ]; do sleep 0.05; done; seq 1 400000; echo the-end; exit 4",
+        go.display()
+    ));
+    s.retries = Some(0);
+    let id = c1.submit(&s).await.unwrap().id;
+    let t = Instant::now();
+    while !log(&c1, &id).await.contains("first") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.shutdown(Duration::from_secs(15)).await;
+    std::fs::write(&go, "").unwrap();
+    let rc = dir.path().join(format!("h/run/{id}.rc"));
+    let t = Instant::now();
+    while !rc.exists() {
+        assert!(t.elapsed() < Duration::from_secs(30), "the job never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let done = wait_done(&c, &id, 60).await;
+    assert_eq!(done.exit_code, Some(4), "{done:?}");
+    assert_eq!(done.attempts, 1);
+    let mut text = Vec::new();
+    loop {
+        let chunk = c
+            .log_wait(&id, text.len() as u64, 10_000, None)
+            .await
+            .unwrap();
+        text.extend_from_slice(&chunk.data);
+        if chunk.done {
+            break;
+        }
+    }
+    let text = String::from_utf8(text).unwrap();
+    // The host kept the parts (of 256 KiB) that hold the last 3/4 MB or
+    // more; the log says exactly how much came before them.
+    let all = "first\n".to_string()
+        + &(1..=400000).map(|i| format!("{i}\n")).collect::<String>()
+        + "the-end\n";
+    let part = 256 * 1024;
+    let kept_from = (all.len() - 1) / part * part - 3 * part;
+    let note = format!(
+        "[lb] … {} bytes of output dropped here: while no daemon followed the job, h kept only its newest 1 MB …\n",
+        kept_from - "first\n".len()
+    );
+    let (before, after) = text
+        .split_once(&note)
+        .unwrap_or_else(|| panic!("{}", &text[..text.len().min(2000)]));
+    assert!(before.starts_with("first\n"), "{before}");
+    assert!(
+        after.starts_with(&all[kept_from..kept_from + 4096]),
+        "{}",
+        &after[..200]
+    );
+    // The daemon's own cap still applies: the log ends with the job's end.
+    assert!(
+        text.contains("output is cut here"),
+        "{}",
+        &text[text.len() - 300..]
+    );
+    assert!(
+        text.ends_with("\n399999\n400000\nthe-end\n"),
+        "{}",
+        &text[text.len() - 300..]
+    );
+    assert!(text.len() <= (1 << 20) + 4096, "{} bytes", text.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_real_stop_stops_running_jobs_and_queues_them_again() {
     let dir = tempfile::tempdir().unwrap();
     let toml = config(dir.path(), &[("h", 2, bash())], "");
