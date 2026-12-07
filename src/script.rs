@@ -32,6 +32,11 @@ const CACHE_GC_EVERY: u64 = 300;
 /// escaped the kill, as on Windows) can hold the output open; after that the
 /// worker stops waiting for it.
 const TEE_WAIT_SECS: u32 = 2;
+/// A job's output on its host is kept in this many parts of `out_cap / OUT_PARTS`
+/// bytes each (`run/<id>.out.<n>`): once one more starts, the oldest goes, so
+/// the host keeps the newest output (at least 3/4 of the cap) and never more
+/// than the cap.
+const OUT_PARTS: u64 = 4;
 /// Job cache scope for jobs with neither `--cache-key` nor `--repo`.
 pub const DEFAULT_CACHE_SCOPE: &str = "default";
 
@@ -206,29 +211,6 @@ lb_nap() { read -r -t "$1" -u "$lb_napfd"; return 0; }"#
     }
 }
 
-/// Sets `lb_fsz` when the host enforces `ulimit -f` (Linux does; Git Bash
-/// can't set it, and a host might ignore it). The job's output then goes
-/// straight from `tee` to its file, capped by the limit, instead of through
-/// a `head` process: one process fewer per job. The test writes 2 KiB under
-/// a 1 KiB limit to `jobcache/.fsz`, once per host: later workers only read
-/// it. Two workers testing at once can each see a short file and use `head`.
-fn fsz_check(os: Os) -> &'static str {
-    match os {
-        Os::Linux => {
-            r#"lb_x="$lb_jc/.fsz" lb_fsz=
-IFS= read -r -N 2048 lb_fsz 2>/dev/null < "$lb_x"
-if [ "${#lb_fsz}" != 1024 ]; then
-  printf -v lb_fsz '%2048s' ''
-  ( trap '' XFSZ; ulimit -f 1 && printf '%s' "$lb_fsz" > "$lb_x" ) 2>/dev/null
-  lb_fsz=
-  IFS= read -r -N 2048 lb_fsz 2>/dev/null < "$lb_x"
-fi
-[ "${#lb_fsz}" = 1024 ] && lb_fsz=1 || lb_fsz="""#
-        }
-        Os::Windows => "lb_fsz=",
-    }
-}
-
 /// `lb_kill <pid>`: stop a job's whole process tree. `lb_killgrp <pid>`:
 /// SIGKILL the job's process group until no member is left. Linux makes a
 /// fork that races a group kill fail, but WSL1 doesn't: a child forked just
@@ -288,7 +270,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.wid)
     );
     s += &format!("lb_cache_max={}\n", p.cache_max_kb);
-    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lockdir=\nlb_used=\nlb_held=\nlb_pruned=0\n";
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lastout=\nlb_lockdir=\nlb_used=\nlb_held=\nlb_pruned=0\n";
     s += match p.os {
         Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
         Os::Windows => "lb_alt=\n",
@@ -305,7 +287,8 @@ pub fn worker_script(p: &WorkerScript) -> String {
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(6 * POOL).to_string())
         .replace("@TEE_WAIT@", &TEE_WAIT_SECS.to_string())
-        .replace("@FSZ_CHECK@", fsz_check(p.os))
+        .replace("@OUT_PARTS@", &OUT_PARTS.to_string())
+        .replace("@NO_CAP@", &NO_CAP.to_string())
         .replace("@OUT_LINE@", &OUT_LINE.to_string())
         .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
@@ -327,12 +310,13 @@ pub fn worker_script(p: &WorkerScript) -> String {
 ///
 /// The worker keeps a pool of empty work dirs (one `mkdir` per POOL jobs) and
 /// removes finished ones in batches (`lb_gc`), so a job itself costs few
-/// processes: the job's subshell and the `tee` coproc that copies its output
-/// to the job's file on the host (plus `head`, which caps that copy, where
-/// `ulimit -f` can't). Each one costs tens of milliseconds on Git Bash, so
-/// the rest is builtins: the EXIT trap of the job's subshell writes the exit
-/// code, and the worker waits for `tee` with `read -t` on a pipe only `tee`
-/// (and `head`) holds open, instead of polling with `sleep`.
+/// processes: the job's subshell, the `tee` coproc that copies its output,
+/// and `lb_keep` with one `head` per part of its copy on the host (one for
+/// output under a quarter of `max_log_mb`). Each one costs tens of
+/// milliseconds on Git Bash, so the rest is builtins: the EXIT trap of the
+/// job's subshell writes the exit code, and the worker waits for `tee` and
+/// `lb_keep` with `read -t` on a pipe only they hold open, instead of
+/// polling with `sleep`.
 /// `lb_job` returns the job's exit code; it never exits the worker. A
 /// cancelled or timed-out job (the cancel flag is set) reports 143 on every
 /// OS: on Windows the killed process tree's own code is 0 or 1.
@@ -573,7 +557,8 @@ lb_job() {
   [ "${#lb_pool[@]}" -gt 0 ] || lb_mkpool
   lb_work=${lb_pool[0]}
   lb_pool=("${lb_pool[@]:1}")
-  lb_last=("$lb_work" "$lb_pidfile" "$lb_cancel" "$lb_out" "$lb_rcf" "$lb_out.pid")
+  lb_last=("$lb_work" "$lb_pidfile" "$lb_cancel" "$lb_rcf" "$lb_out.pid")
+  lb_lastout=$lb_out
   [ -d "$lb_work" ] || mkdir -p "$lb_work" "$lb_run" || { lb_fail "cannot create $lb_work"; return; }
   [ -e "$lb_cancel" ] && return 143
   lb_cd=$lb_work
@@ -589,19 +574,19 @@ lb_job() {
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "$lb_scope $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -d "$lb_cdir" ] || mkdir -p "$lb_cdir" "$lb_jc/.busy" "$lb_jc/.used" || { lb_fail "cannot create $lb_cdir"; return; }
-  if [ -e "$lb_rcf" ] || [ -e "$lb_out.pid" ]; then rm -f "$lb_rcf" "$lb_out.pid"; fi
-  : > "$lb_out" || { lb_fail "cannot create $lb_out"; return; }
+  lb_seg=$((lb_cap / @OUT_PARTS@))
+  [ "$lb_seg" -gt 0 ] || lb_seg=1
+  lb_c=("$lb_out".[1-9]*)
+  if [ -e "$lb_rcf" ] || [ -e "$lb_out.pid" ] || [ -e "${lb_c[0]}" ]; then rm -f "$lb_rcf" "$lb_out.pid" "$lb_out".[1-9]*; fi
+  : > "$lb_out.0" || { lb_fail "cannot create $lb_out.0"; return; }
   printf '\036LB-RUN\n'
-  # tee copies the output to the worker's stdout and the job's file. Its
-  # own stdout (fd 9 once it runs) is a pipe that nothing writes to: read
-  # sees it close when tee (and head) are done.
+  # tee copies the output to the worker's stdout and to lb_keep, which
+  # keeps it on the host. Their own stdout (fd 9 for tee once it runs) is a
+  # pipe that nothing writes to: read sees it close when both are done.
   exec {lb_o}>&1
   coproc lb_co {
-    trap '' INT HUP XFSZ
-    if [ -n "$lb_fsz" ] && ulimit -f $((lb_cap / 1024)) 2>/dev/null; then
-      exec tee -p /dev/null "$lb_out" 9>&1 >&"$lb_o" 2>/dev/null
-    fi
-    exec tee -p /dev/null >(echo "$BASHPID" > "$lb_out.pid"; exec head -c "$lb_cap" 9>&1 >> "$lb_out" 2>/dev/null) 9>&1 >&"$lb_o" 2>/dev/null
+    trap '' INT HUP
+    exec tee -p /dev/null >(lb_keep) 9>&1 >&"$lb_o" 2>/dev/null
   }
   lb_tee=$lb_co_PID
   exec {lb_tfd}>&"${lb_co[1]}" {lb_dfd}<&"${lb_co[0]}" {lb_co[1]}>&- {lb_co[0]}<&- {lb_o}>&-
@@ -625,7 +610,7 @@ lb_job() {
   lb_pid=$!
   set +m
   exec {lb_tfd}>&-
-  printf '%s\n%s\n%s\n%s\n' "$lb_pid" "$lb_tee" "$lb_work" "$lb_cd" > "$lb_pidfile"
+  printf '%s\n%s\n%s\n%s\n%s\n' "$lb_pid" "$lb_tee" "$lb_work" "$lb_cd" "$lb_seg" > "$lb_pidfile"
   [ -e "$lb_cancel" ] && lb_kill "$lb_pid"
   wait "$lb_pid"
   lb_rc=$?
@@ -641,6 +626,86 @@ lb_job() {
   [ -n "$lb_repo" ] && touch "$lb_cache/lb-used" 2>/dev/null
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && lb_collect </dev/null
   return "$lb_rc"
+}
+# Copy the job's output (stdin) to its parts on the host, $lb_seg bytes each:
+# part n is $lb_out.n, and once part n has its first byte, part
+# n-@OUT_PARTS@ goes. The byte that starts a part is read with a builtin, so
+# the end of the output costs no process.
+lb_keep() {
+  local lb_k=0 lb_c
+  echo "$BASHPID" > "$lb_out.pid"
+  # On a write error it stops; `tee -p` carries on without it.
+  head -c "$lb_seg" 2>/dev/null >> "$lb_out.0" || return
+  while LC_ALL=C IFS= read -r -d '' -n 1 lb_c; do
+    lb_k=$((lb_k + 1))
+    [ "$lb_k" -ge @OUT_PARTS@ ] && rm -f "$lb_out.$((lb_k - @OUT_PARTS@))"
+    {
+      if [ -n "$lb_c" ]; then printf '%s' "$lb_c"; else printf '\0'; fi
+      head -c $((lb_seg - 1))
+    } 2>/dev/null >> "$lb_out.$lb_k" || return
+  done
+}
+# Send the job's output from byte $lb_off on, following it while process $1
+# can still add to it. Output whose part is already gone is reported as
+# LB-SKIP <bytes>, so the daemon's count of bytes stays right.
+lb_send() {
+  local lb_w=$1 lb_f lb_k lb_p lb_lo lb_sz lb_tp lb_cfd lb_ffd lb_live lb_next
+  while :; do
+    lb_lo=
+    for lb_f in "$lb_out".[0-9]*; do
+      [ -e "$lb_f" ] || continue
+      lb_f=${lb_f##*.}
+      { [ -z "$lb_lo" ] || [ "$lb_f" -lt "$lb_lo" ]; } && lb_lo=$lb_f
+    done
+    [ -n "$lb_lo" ] || return 0
+    if [ "$lb_off" -lt $((lb_lo * lb_seg)) ]; then
+      printf '\036LB-SKIP %d\n' $((lb_lo * lb_seg - lb_off))
+      lb_off=$((lb_lo * lb_seg))
+    fi
+    lb_k=$((lb_off / lb_seg)) lb_p=$((lb_off % lb_seg))
+    lb_f="$lb_out.$lb_k"
+    # Whether anything can still write, then whether the part is full.
+    lb_live=
+    kill -0 "$lb_w" 2>/dev/null && lb_live=1
+    lb_next=
+    [ -s "$lb_out.$((lb_k + 1))" ] && lb_next=1
+    if ! { exec {lb_cfd}< "$lb_f"; } 2>/dev/null; then
+      # Not started yet, or just removed (the next pass skips it).
+      [ -n "$lb_live" ] || return 0
+      lb_nap 0.1
+      continue
+    fi
+    if [ -n "$lb_next" ] || [ -z "$lb_live" ]; then
+      tail -c +$((lb_p + 1)) <&"$lb_cfd" 2>/dev/null
+      exec {lb_cfd}<&-
+      [ -n "$lb_next" ] || return 0
+      lb_off=$(((lb_k + 1) * lb_seg))
+      continue
+    fi
+    # The part being written. The file can lag behind what the daemon got:
+    # `tail -c +N` of a shorter file would start at its end.
+    lb_sz=$(stat -c %s -- "$lb_f" 2>/dev/null || echo 0)
+    while [ "$lb_sz" -lt "$lb_p" ] && kill -0 "$lb_w" 2>/dev/null; do
+      lb_nap 0.05
+      lb_sz=$(stat -c %s -- "$lb_f" 2>/dev/null || echo 0)
+    done
+    # By name: not every tail follows its standard input. Only a part three
+    # behind the newest goes, so this one stays while it is read.
+    exec {lb_cfd}<&-
+    exec {lb_ffd}< <(exec tail -c +$((lb_p + 1)) -s 0.1 -f --pid="$lb_w" -- "$lb_f" 2>/dev/null)
+    lb_tp=$!
+    head -c $((lb_seg - lb_p)) <&"$lb_ffd"
+    exec {lb_ffd}<&-
+    kill "$lb_tp" 2>/dev/null
+    wait "$lb_tp" 2>/dev/null
+    # Full, or final once nothing writes any more. A part removed meanwhile was full.
+    lb_sz=$(stat -c %s -- "$lb_f" 2>/dev/null || echo "$lb_seg")
+    if [ "$lb_sz" -gt "$lb_p" ]; then
+      lb_off=$((lb_k * lb_seg + lb_sz))
+    else
+      lb_nap 0.1
+    fi
+  done
 }
 # Whether the job's shell runs to the end of the command, so that its EXIT
 # trap can write the exit code: the command can't replace that shell (exec)
@@ -691,14 +756,22 @@ lb_attach() {
   lb_out="$lb_run/$lb_id.out"
   lb_rcf="$lb_run/$lb_id.rc"
   printf '\036LB-START\n'
-  local lb_pid= lb_tee= lb_wp= lb_tp lb_fp lb_sz lb_boot lb_rc=
+  local lb_pid= lb_tee= lb_seg= lb_wp= lb_tp lb_fp lb_boot lb_rc= lb_c
   lb_work= lb_cd=
-  [ -r "$lb_pidfile" ] && { read -r lb_pid; read -r lb_tee; read -r lb_work; read -r lb_cd; } < "$lb_pidfile"
-  if [ -z "$lb_pid" ] || [ ! -f "$lb_out" ]; then
+  [ -r "$lb_pidfile" ] && { read -r lb_pid; read -r lb_tee; read -r lb_work; read -r lb_cd; read -r lb_seg; } < "$lb_pidfile"
+  if [ -z "$lb_seg" ] && [ -f "$lb_out" ]; then
+    # Started by an older worker: one file that keeps the first bytes. What
+    # writes it still has it open, so a rename doesn't stop it.
+    mv -f -- "$lb_out" "$lb_out.0" 2>/dev/null
+    lb_seg=@NO_CAP@
+  fi
+  lb_c=("$lb_out".[0-9]*)
+  if [ -z "$lb_pid" ] || [ -z "$lb_seg" ] || [ ! -e "${lb_c[0]}" ]; then
     printf '\036LB-GONE\n'
     return 0
   fi
-  lb_last=("$lb_pidfile" "$lb_cancel" "$lb_out" "$lb_rcf" "$lb_out.pid")
+  lb_last=("$lb_pidfile" "$lb_cancel" "$lb_rcf" "$lb_out.pid")
+  lb_lastout=$lb_out
   [ -n "$lb_work" ] && lb_last+=("$lb_work")
   lb_boot=$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)
   if [ "$(stat -c %Y "$lb_pidfile" 2>/dev/null || echo 0)" -lt "${lb_boot:-0}" ]; then
@@ -706,11 +779,11 @@ lb_attach() {
     lb_pid= lb_tee=
   fi
   [ -r "$lb_out.pid" ] && read -r lb_wp < "$lb_out.pid"
-  # Without head (ulimit -f caps the file), tee writes the file.
+  # An older worker's tee may write the file itself (under ulimit -f).
   [ -n "$lb_wp" ] || lb_wp=$lb_tee
   [ -n "$lb_pid" ] || lb_wp=
-  # Follow the output file while something can still add to it: the
-  # process writing it, or (once that stopped at the size cap) the job.
+  # Follow the output while something can still add to it: the process
+  # writing it, or (an older worker's, that stopped at the size cap) the job.
   lb_fp=
   if [ -n "$lb_wp" ] && kill -0 "$lb_wp" 2>/dev/null; then
     lb_fp=$lb_wp
@@ -720,14 +793,7 @@ lb_attach() {
   lb_held=
   printf '\036LB-RUN\n'
   if [ -n "$lb_fp" ]; then
-    # The file can lag behind what the daemon got: `tail -c +N` of a
-    # shorter file would start at its end.
-    lb_sz=$(stat -c %s -- "$lb_out" 2>/dev/null || echo 0)
-    while [ "$lb_sz" -lt "$lb_off" ] && kill -0 "$lb_fp" 2>/dev/null; do
-      lb_nap 0.05
-      lb_sz=$(stat -c %s -- "$lb_out" 2>/dev/null || echo 0)
-    done
-    tail -c +$((lb_off + 1)) -s 0.1 -f --pid="$lb_fp" -- "$lb_out" 2>/dev/null &
+    lb_send "$lb_fp" &
     lb_tp=$!
     while [ ! -e "$lb_rcf" ] && kill -0 "$lb_pid" 2>/dev/null; do lb_nap 0.2; done
     lb_killgrp "$lb_pid"
@@ -735,7 +801,7 @@ lb_attach() {
     wait "$lb_tp"
   else
     [ -n "$lb_pid" ] && [ -e "$lb_rcf" ] && lb_killgrp "$lb_pid"
-    tail -c +$((lb_off + 1)) -- "$lb_out" 2>/dev/null
+    lb_send ""
   fi
   printf '\036LB-RAN\n'
   lb_held_note
@@ -761,7 +827,7 @@ lb_startup_clean() {
     find "$lb_run" -mindepth 1 -maxdepth 1 -name '*.rc' -mmin +1440 2>/dev/null | while IFS= read -r lb_f; do
       lb_j=${lb_f%.rc} lb_w=
       { read -r lb_w; read -r lb_w; read -r lb_w; } < "$lb_j.pid"
-      rm -f "$lb_j.pid" "$lb_j.out" "$lb_j.out.pid" "$lb_j.cancel" "$lb_f"
+      rm -f "$lb_j.pid" "$lb_j.out" "$lb_j.out".[0-9]* "$lb_j.out.pid" "$lb_j.cancel" "$lb_f"
       case "$lb_w" in "$lb_base/work/"?*) rm -rf "$lb_w" ;; esac
     done
     if [ -d "$lb_store/refs/lb" ]; then
@@ -775,7 +841,6 @@ lb_startup_clean() {
 # snapshot lock this worker may hold and stop before the job runs.
 trap 'lb_unlock; exit 141' PIPE
 lb_mkpool 2>/dev/null
-@FSZ_CHECK@
 lb_startup_clean
 printf '\036LB-READY\n'
 while IFS= read -r lb_line; do
@@ -784,7 +849,8 @@ while IFS= read -r lb_line; do
     *) printf '\036LB-BADLINE\n'; break ;;
   esac
   lb_trash+=("${lb_last[@]}")
-  lb_last=()
+  [ -n "$lb_lastout" ] && lb_trash+=("$lb_lastout".[0-9]*)
+  lb_last=() lb_lastout=
   lb_op=
   eval "${lb_line#LB1 }"
   case "$lb_op" in
@@ -946,7 +1012,7 @@ if [ -n "$lb_p" ] && [ ! -e "$lb_run/{id}.rc" ] && [ "$(stat -c %Y "$lb_run/{id}
 else
   echo "lb-cancel nothing running"
 fi
-rm -f "$lb_run/{id}.pid" "$lb_run/{id}.out" "$lb_run/{id}.out.pid" "$lb_run/{id}.rc" "$lb_run/{id}.cancel" || exit 1
+rm -f "$lb_run/{id}.pid" "$lb_run/{id}.out" "$lb_run/{id}.out".[0-9]* "$lb_run/{id}.out.pid" "$lb_run/{id}.rc" "$lb_run/{id}.cancel" || exit 1
 case "$lb_w" in "$lb_base/work/"?*) rm -rf "$lb_w" ;; esac
 echo "lb-discard-done"
 }}
@@ -971,6 +1037,9 @@ pub enum Marker {
     Ran,
     /// There is no job to attach to (it never started, or the host lost it).
     Gone,
+    /// This many bytes of the command's output are missing here: the host
+    /// no longer had them when a restarted daemon picked the job up.
+    Skip(u64),
     Exit(i32),
     Pong(String),
     /// The worker read something that isn't one of our lines and gave up.
@@ -1005,6 +1074,8 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
         Some(Marker::Ran)
     } else if rest == "LB-GONE" {
         Some(Marker::Gone)
+    } else if let Some(n) = rest.strip_prefix("LB-SKIP ") {
+        n.trim().parse().ok().map(Marker::Skip)
     } else if rest == "LB-READY" {
         Some(Marker::Ready)
     } else if rest == "LB-BADLINE" {
@@ -1371,7 +1442,8 @@ mod tests {
         assert_eq!(exit_codes(&out), vec![3], "{out}");
         let run = dir.path().join("run");
         let read = |n: &str| std::fs::read_to_string(run.join(n)).unwrap();
-        assert_eq!(read("f1.out"), "one\ntwo\n");
+        wait_for_writer(dir.path(), "f1");
+        assert_eq!(read("f1.out.0"), "one\ntwo\n");
         assert_eq!(read("f1.rc"), "3\n");
         let pidfile = read("f1.pid");
         let work = pidfile.lines().nth(2).unwrap();
@@ -1387,32 +1459,84 @@ mod tests {
             &[job_line(&job("f2", "true")), job_line(&job("f3", "true"))],
         );
         assert_eq!(exit_codes(&out), vec![0, 0]);
-        assert!(!run.join("f2.out").exists() && run.join("f3.out").exists());
+        assert!(!run.join("f2.out.0").exists() && run.join("f3.out.0").exists());
     }
 
     #[test]
-    fn output_kept_on_the_host_has_a_cap() {
-        // Linux caps the file with `ulimit -f` (whole KiB), Windows with `head`.
+    fn output_kept_on_the_host_keeps_the_newest_parts() {
         for os in [Os::Linux, Os::Windows] {
             let dir = tempfile::tempdir().unwrap();
             let b = base(&dir);
+            // Four parts of 10 bytes; 126 bytes of output fill parts 0 to 12.
             let line = job_line(&JobLine {
-                out_cap: 2048,
-                ..job("c1", "printf '%3000s' '' | tr ' ' a; sleep 0.2; echo more")
+                out_cap: 40,
+                ..job(
+                    "c1",
+                    "printf '%s' {a..y}{a..b}; sleep 0.2; printf '%s\\n' $(printf %s {a..y})",
+                )
             });
             let out = run_worker_no_gc_on(os, false, &b, &[line]);
-            assert_eq!(
-                text_of(&out),
-                format!("{}more\n", "a".repeat(3000)),
-                "{os:?}"
-            );
+            let all: String = ('a'..='y')
+                .flat_map(|c| [c, 'a', c, 'b'])
+                .collect::<String>()
+                + &('a'..='y').collect::<String>()
+                + "\n";
+            assert_eq!(text_of(&out), all, "{os:?} {out}");
             assert_eq!(exit_codes(&out), vec![0], "{os:?}");
-            let kept = std::fs::read_to_string(dir.path().join("run/c1.out")).unwrap();
-            assert_eq!(kept, "a".repeat(2048), "{os:?}");
-            // Only Windows has a head process whose pid attach follows.
-            let head_pid = dir.path().join("run/c1.out.pid").exists();
-            assert_eq!(head_pid, os == Os::Windows, "{os:?}");
+            let kept = kept_parts(dir.path(), "c1");
+            let n: Vec<u64> = kept.iter().map(|p| p.0).collect();
+            assert_eq!(n, [9, 10, 11, 12], "{os:?}");
+            let joined: Vec<u8> = kept.into_iter().flat_map(|p| p.1).collect();
+            assert_eq!(joined, all.as_bytes()[90..], "{os:?}");
         }
+        // Bytes that start a part are read one at a time: NUL bytes too.
+        let dir = tempfile::tempdir().unwrap();
+        let line = job_line(&JobLine {
+            out_cap: 4,
+            ..job("z1", "printf 'a\\0b\\0\\0c\\0'")
+        });
+        run_worker_no_gc(&base(&dir), &[line]);
+        let joined: Vec<u8> = kept_parts(dir.path(), "z1")
+            .into_iter()
+            .flat_map(|p| p.1)
+            .collect();
+        // Seven parts of one byte: the last four are kept.
+        assert_eq!(joined, b"a\0b\0\0c\0"[3..]);
+    }
+
+    /// Wait until the process that keeps job `id`'s output on the host is done.
+    fn wait_for_writer(base: &Path, id: &str) {
+        let pidfile = base.join(format!("run/{id}.out.pid"));
+        let t = std::time::Instant::now();
+        loop {
+            let pid = std::fs::read_to_string(&pidfile).unwrap_or_default();
+            if !pid.trim().is_empty() && !Path::new(&format!("/proc/{}", pid.trim())).exists() {
+                return;
+            }
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(10),
+                "writer still runs"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The parts of job `id`'s output kept on the host, `(n, bytes)` in
+    /// order, once nothing writes them any more.
+    fn kept_parts(base: &Path, id: &str) -> Vec<(u64, Vec<u8>)> {
+        wait_for_writer(base, id);
+        let prefix = format!("{id}.out.");
+        let mut parts: Vec<(u64, Vec<u8>)> = std::fs::read_dir(base.join("run"))
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                let n = name.strip_prefix(&prefix)?.parse().ok()?;
+                Some((n, std::fs::read(e.path()).unwrap()))
+            })
+            .collect();
+        parts.sort();
+        parts
     }
 
     #[test]
@@ -1439,7 +1563,8 @@ mod tests {
                     let run = dir.path().join("run");
                     let got = std::fs::read_to_string(run.join("r1.rc")).unwrap();
                     assert_eq!(got, format!("{rc}\n"), "{os:?} {low} {cmd}");
-                    let kept = std::fs::read_to_string(run.join("r1.out")).unwrap();
+                    wait_for_writer(dir.path(), "r1");
+                    let kept = std::fs::read_to_string(run.join("r1.out.0")).unwrap();
                     assert_eq!(kept, text, "{os:?} {low} {cmd}");
                 }
             }
@@ -1492,17 +1617,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn attach_picks_up_a_job_whose_worker_died() {
+    /// Start `line` on a worker and kill the worker once the job printed
+    /// the line `until`, as when its daemon goes away. The job keeps running.
+    fn start_then_drop(base: &str, line: &str, until: &str) {
         use std::io::{BufRead, Write};
-        let dir = tempfile::tempdir().unwrap();
-        let b = base(&dir);
-        let go = dir.path().join("go");
-        let cmd = format!(
-            "echo one; while [ ! -e '{g}' ]; do sleep 0.05; done; echo two; exit 5",
-            g = go.display()
-        );
-        // The first worker starts the job and dies, as when its daemon goes.
         let mut first = Command::new("bash")
             .arg("-s")
             .stdin(Stdio::piped())
@@ -1515,25 +1633,35 @@ mod tests {
                 (worker_script(&WorkerScript {
                     host: "h1",
                     os: Os::Linux,
-                    base_dir: &b,
+                    base_dir: base,
                     wid: "w1",
                     low_cpu_priority: false,
                     cache_max_kb: 1 << 30,
                     prune_mirrors_days: 14,
-                }) + &job_line(&job("a1", &cmd)))
+                }) + line)
                     .as_bytes(),
             )
             .unwrap();
         let mut lines = std::io::BufReader::new(first.stdout.take().unwrap()).lines();
         for l in lines.by_ref() {
-            if l.unwrap() == "one" {
+            if l.unwrap() == until {
                 break;
             }
         }
         first.kill().unwrap();
         first.wait().unwrap();
-        drop(lines);
-        drop(stdin);
+    }
+
+    #[test]
+    fn attach_picks_up_a_job_whose_worker_died() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let go = dir.path().join("go");
+        let cmd = format!(
+            "echo one; while [ ! -e '{g}' ]; do sleep 0.05; done; echo two; exit 5",
+            g = go.display()
+        );
+        start_then_drop(&b, &job_line(&job("a1", &cmd)), "one");
         // Another worker follows it from where the daemon got to.
         let g = go.clone();
         let opener = std::thread::spawn(move || {
@@ -1556,6 +1684,104 @@ mod tests {
         );
         assert_eq!(entries(&dir.path().join("run")), 0);
         assert_eq!(entries(&dir.path().join("work")), 0);
+    }
+
+    /// `echo one`, then once `go` exists, `n` lines `line00000` to
+    /// `line<n-1>` (10 bytes each), one every `nap` seconds; then exit `code`.
+    fn lines_after_go(go: &Path, n: u32, nap: &str, code: i32) -> (String, String) {
+        let cmd = format!(
+            "echo one; while [ ! -e '{g}' ]; do sleep 0.05; done; for i in $(seq 0 {last}); do printf 'line%05d\\n' $i; sleep {nap}; done; exit {code}",
+            g = go.display(),
+            last = n - 1,
+        );
+        let all =
+            "one\n".to_string() + &(0..n).map(|i| format!("line{i:05}\n")).collect::<String>();
+        (cmd, all)
+    }
+
+    #[test]
+    fn attach_reports_output_the_host_no_longer_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let go = dir.path().join("go");
+        let (cmd, all) = lines_after_go(&go, 10, "0", 3);
+        // Four parts of 10 bytes: of the 104 bytes, the host keeps 70 on.
+        let line = job_line(&JobLine {
+            out_cap: 40,
+            ..job("s1", &cmd)
+        });
+        start_then_drop(&b, &line, "one");
+        std::fs::write(&go, "").unwrap();
+        wait_for_writer(dir.path(), "s1");
+        let out = run_worker_no_gc(&b, &[attach_line("s1", 4, &[], 0)]);
+        assert_eq!(text_of(&out), all[70..], "{out:?}");
+        assert_eq!(
+            markers(&out)[1..6],
+            [
+                Marker::Start,
+                Marker::Run,
+                Marker::Skip(66),
+                Marker::Ran,
+                Marker::Exit(3)
+            ],
+            "{out:?}"
+        );
+        // Picked up from inside the kept output, nothing is missing.
+        let out = run_worker(&b, &[attach_line("s1", 85, &[], 0)]);
+        assert_eq!(text_of(&out), all[85..], "{out:?}");
+        assert!(!markers(&out).iter().any(|m| matches!(m, Marker::Skip(_))));
+        assert_eq!(entries(&dir.path().join("run")), 0);
+    }
+
+    #[test]
+    fn attach_follows_a_job_across_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let go = dir.path().join("go");
+        // 404 bytes through parts of 100 bytes while the worker follows.
+        let (cmd, all) = lines_after_go(&go, 40, "0.02", 5);
+        let line = job_line(&JobLine {
+            out_cap: 400,
+            ..job("f1", &cmd)
+        });
+        start_then_drop(&b, &line, "one");
+        let g = go.clone();
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(g, "").unwrap();
+        });
+        let out = run_worker(&b, &[attach_line("f1", 4, &[], 0)]);
+        opener.join().unwrap();
+        assert_eq!(text_of(&out), all[4..], "{out:?}");
+        assert!(!markers(&out).iter().any(|m| matches!(m, Marker::Skip(_))));
+        assert_eq!(exit_codes(&out), vec![5], "{out:?}");
+        assert_eq!(entries(&dir.path().join("run")), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_picks_up_a_job_an_older_worker_started() {
+        use std::os::unix::process::CommandExt;
+        // Its output is one file with the first bytes, its pidfile has no
+        // part size, and the writer has stopped: the job is followed.
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let mut job = Command::new("bash")
+            .process_group(0)
+            .args(["-c", "sleep 0.5; echo 0 > \"$0/l1.rc\""])
+            .arg(&run)
+            .spawn()
+            .unwrap();
+        std::fs::write(run.join("l1.pid"), format!("{}\n\n\n\n", job.id())).unwrap();
+        std::fs::write(run.join("l1.out"), "first\nsecond\n").unwrap();
+        // Reaped as soon as it ends: a zombie would still count as running.
+        let reaper = std::thread::spawn(move || job.wait().unwrap());
+        let out = run_worker(&base(&dir), &[attach_line("l1", 6, &[], 0)]);
+        reaper.join().unwrap();
+        assert_eq!(text_of(&out), "second\n", "{out:?}");
+        assert_eq!(exit_codes(&out), vec![0], "{out:?}");
+        assert_eq!(entries(&run), 0);
     }
 
     #[test]
@@ -1781,7 +2007,7 @@ mod tests {
         std::fs::create_dir_all(&run).unwrap();
         std::fs::create_dir_all(format!("{work}/sub")).unwrap();
         let out = run_bash(&format!(
-            "set -m; {sleep} </dev/null >/dev/null 2>&1 & printf '%s\\n\\n%s\\n%s\\n' $! {work} {work} > {b}/run/d1.pid; echo hi > {b}/run/d1.out; : > {b}/run/d1.out.pid"
+            "set -m; {sleep} </dev/null >/dev/null 2>&1 & printf '%s\\n\\n%s\\n%s\\n' $! {work} {work} > {b}/run/d1.pid; echo hi > {b}/run/d1.out.0; echo hi > {b}/run/d1.out.1; : > {b}/run/d1.out.pid"
         ));
         assert!(out.is_empty(), "{out}");
         // Another job's files stay.
@@ -1815,7 +2041,7 @@ mod tests {
         let out = run_bash(&discard_script(Os::Linux, &b, "d2"));
         assert!(out.contains("lb-cancel nothing running"), "{out}");
         assert!(out.contains("lb-discard-done"), "{out}");
-        assert!(!run.join("d2.rc").exists() && !run.join("d2.out").exists());
+        assert!(!run.join("d2.rc").exists() && !run.join("d2.out.0").exists());
         assert!(!run.join("d2.pid").exists() && !Path::new(&work).exists());
         // Nothing of it at all: still fine.
         let out = run_bash(&discard_script(Os::Linux, &b, "d3"));
@@ -2197,9 +2423,7 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            [
-                ".busy", ".evicted", ".fsz", ".used", "busy", "default", "fresh"
-            ]
+            [".busy", ".evicted", ".used", "busy", "default", "fresh"]
         );
         assert!(jc.join(".busy/live").exists() && !jc.join(".busy/dead").exists());
         assert!(!jc.join(".used/gone").exists() && !jc.join(".used/old1").exists());
