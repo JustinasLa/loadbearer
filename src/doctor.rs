@@ -57,6 +57,27 @@ pub fn unit_path() -> PathBuf {
     crate::config::home_dir().join(".config/systemd/user/loadbearer.service")
 }
 
+/// What is wrong with an installed unit written by an older `lb`, if
+/// anything: such a unit kills the jobs on this machine at every restart,
+/// or drops `--secret` values.
+pub fn unit_problem(unit: &str) -> Option<&'static str> {
+    let has = |line: &str| unit.lines().any(|l| l.trim() == line);
+    if has("KillMode=mixed") {
+        Some(
+            "the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)",
+        )
+    } else if !unit
+        .lines()
+        .any(|l| l.trim().starts_with("FileDescriptorStoreMax="))
+    {
+        Some(
+            "the systemd unit doesn't keep --secret values across a daemon restart (no FileDescriptorStoreMax)",
+        )
+    } else {
+        None
+    }
+}
+
 /// `lb doctor` warns below this much free disk (MB).
 const LOW_DISK_MB: u64 = 5 * 1024;
 
@@ -236,7 +257,7 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
                     v == mine,
                     format!("lb {mine}, daemon {v}"),
                     Some(
-                        "systemctl --user restart loadbearer (the daemon keeps running the old binary until restarted)"
+                        "lb restart  # the daemon keeps running the old binary until restarted"
                             .into(),
                     ),
                 ));
@@ -282,21 +303,7 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
     // A unit installed by an older lb kills the jobs on this machine at
     // every restart, and drops --secret values.
     if let Ok(unit) = std::fs::read_to_string(unit_path()) {
-        let has = |line: &str| unit.lines().any(|l| l.trim() == line);
-        let problem = if has("KillMode=mixed") {
-            Some(
-                "the systemd unit stops the jobs on this machine at every daemon restart (KillMode=mixed)",
-            )
-        } else if !unit
-            .lines()
-            .any(|l| l.trim().starts_with("FileDescriptorStoreMax="))
-        {
-            Some(
-                "the systemd unit doesn't keep --secret values across a daemon restart (no FileDescriptorStoreMax)",
-            )
-        } else {
-            None
-        };
+        let problem = unit_problem(&unit);
         checks.push(check(
             "service",
             problem.is_none(),

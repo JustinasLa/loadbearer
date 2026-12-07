@@ -30,8 +30,8 @@ pub fn version_warning(daemon: &str) -> Option<String> {
     let mine = env!("CARGO_PKG_VERSION");
     (daemon != mine).then(|| {
         format!(
-            "lb: warning: daemon is {daemon}, lb is {mine}: restart loadbearer.service \
-             (`systemctl --user restart loadbearer`) so both run the same version"
+            "lb: warning: daemon is {daemon}, lb is {mine}: restart the daemon \
+             (`lb restart`) so both run the same version"
         )
     })
 }
@@ -421,6 +421,11 @@ impl Client {
         self.get("/hosts").await
     }
 
+    /// What the daemon did with the jobs the one before it left running.
+    pub async fn recovery(&self) -> Result<crate::api::Recovery> {
+        self.get("/recovery").await
+    }
+
     pub async fn set_host(&self, name: &str, enabled: bool) -> Result<HostInfo> {
         let action = if enabled { "enable" } else { "drain" };
         self.json(self.req(Method::POST, &format!("/hosts/{name}/{action}")))
@@ -464,7 +469,7 @@ mod tests {
         assert!(
             w.contains("daemon is 0.0.1")
                 && w.contains(concat!("lb is ", env!("CARGO_PKG_VERSION")))
-                && w.contains("restart loadbearer"),
+                && w.contains("`lb restart`"),
             "{w}"
         );
     }
