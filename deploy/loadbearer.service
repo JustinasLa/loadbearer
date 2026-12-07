@@ -18,7 +18,7 @@ Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # SIGTERM goes to lb alone: it saves its state and exits, leaving running jobs
 # running on every host (this one too), and the next daemon picks them up.
 # So systemd must not kill what is left in the unit: jobs on this machine run
-# in it. `systemctl --user stop` therefore doesn't stop jobs; `lb cancel` does.
+# in it. On `systemctl --user stop` (not restart) lb itself stops the jobs.
 KillMode=process
 # lb keeps --secret values in a memfd that it hands to systemd here, so the
 # next daemon gets them back after a restart or crash; never on disk.

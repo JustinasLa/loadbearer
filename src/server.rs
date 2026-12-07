@@ -5,7 +5,7 @@ use crate::api::{
     JobSpec, MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
 };
 use crate::config::Config;
-use crate::daemon::{ApiErr, Daemon};
+use crate::daemon::{ApiErr, Daemon, Shutdown};
 use crate::secretstore::SecretStore;
 use crate::snapshot::MAX_SNAPSHOT;
 use anyhow::{Context, Result};
@@ -469,8 +469,10 @@ pub async fn start_with(
 /// Keep it under `TimeoutStopSec` in deploy/loadbearer.service.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
-/// `lb serve`: run until SIGINT/SIGTERM, then save the state and leave the
-/// running jobs running for the next daemon. A second signal exits at once.
+/// `lb serve`: run until SIGINT/SIGTERM, then save the state. A restart
+/// (SIGTERM, unless systemd is stopping the unit) leaves the running jobs
+/// running for the next daemon; a real stop (`systemctl stop`, Ctrl-C)
+/// kills them and queues them again. A second signal exits at once.
 pub async fn serve(cfg: Config) -> Result<()> {
     if cfg.hosts.is_empty() {
         anyhow::bail!("the config has no [[host]] entries");
@@ -478,16 +480,32 @@ pub async fn serve(cfg: Config) -> Result<()> {
     let (addr, d) = start_with(cfg, SecretStore::from_systemd()).await?;
     tracing::info!("loadbearer listening on http://{addr}");
     let mut stop = stop_signals()?;
-    stop.recv().await;
-    tracing::info!("shutting down");
+    let (how, why) = match stop.recv().await {
+        Sig::Int => (Shutdown::Stop, "Ctrl-C".to_string()),
+        Sig::Term => crate::stopkind::on_sigterm().await,
+    };
+    match how {
+        Shutdown::Stop => {
+            tracing::info!("stopping: {why}; running jobs are stopped and queued again")
+        }
+        Shutdown::Restart => tracing::info!("shutting down: {why}; running jobs keep running"),
+    }
     tokio::select! {
-        _ = d.shutdown(SHUTDOWN_GRACE) => {}
+        _ = d.shutdown_as(how, SHUTDOWN_GRACE) => {}
         _ = stop.recv() => d.flush(),
     }
     Ok(())
 }
 
-/// Ctrl-C, and on Unix also SIGTERM (what systemd sends on stop/restart).
+/// Which signal stopped the daemon.
+enum Sig {
+    /// SIGINT: Ctrl-C in a terminal.
+    Int,
+    /// SIGTERM: what systemd sends on stop and restart alike.
+    Term,
+}
+
+/// Ctrl-C, and on Unix also SIGTERM.
 struct StopSignals {
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
@@ -501,14 +519,17 @@ fn stop_signals() -> Result<StopSignals> {
 }
 
 impl StopSignals {
-    async fn recv(&mut self) {
+    async fn recv(&mut self) -> Sig {
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = self.term.recv() => {}
+            _ = tokio::signal::ctrl_c() => Sig::Int,
+            _ = self.term.recv() => Sig::Term,
         }
         #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            Sig::Int
+        }
     }
 }
 
