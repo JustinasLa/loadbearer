@@ -925,6 +925,39 @@ main </dev/null 2>&1
     )
 }
 
+/// Script that gets rid of an attempt the daemon lost touch with (its host
+/// couldn't be reached, or the daemon gave up on it there): kills what is
+/// left of it, as `cancel_script` does and with the same output, then
+/// deletes its run files and work dir, so nothing of it is left to run
+/// alongside the job's next attempt or to be picked up by mistake. Prints
+/// `lb-discard-done` once the files are gone.
+pub fn discard_script(os: Os, base_dir: &str, job_id: &str) -> String {
+    format!(
+        r#"main() {{
+lb_base={base}
+lb_run="$lb_base/run"
+{kill}
+lb_boot=$(awk '/^btime/ {{print $2}}' /proc/stat 2>/dev/null)
+lb_p= lb_w=
+[ -r "$lb_run/{id}.pid" ] && {{ read -r lb_p; read -r lb_w; read -r lb_w; }} < "$lb_run/{id}.pid"
+if [ -n "$lb_p" ] && [ ! -e "$lb_run/{id}.rc" ] && [ "$(stat -c %Y "$lb_run/{id}.pid" 2>/dev/null || echo 0)" -ge "${{lb_boot:-0}}" ]; then
+  lb_kill "$lb_p"
+  echo "lb-cancel signalled"
+else
+  echo "lb-cancel nothing running"
+fi
+rm -f "$lb_run/{id}.pid" "$lb_run/{id}.out" "$lb_run/{id}.out.pid" "$lb_run/{id}.rc" "$lb_run/{id}.cancel" || exit 1
+case "$lb_w" in "$lb_base/work/"?*) rm -rf "$lb_w" ;; esac
+echo "lb-discard-done"
+}}
+main </dev/null 2>&1
+"#,
+        base = sh_path(base_dir),
+        id = job_id,
+        kill = kill_fn(os)
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marker {
     /// The worker is set up, or done tidying after a job, and waiting for a line.
@@ -1735,6 +1768,58 @@ mod tests {
         let out = run_bash(&cancel_script(Os::Linux, &b, "old", false));
         assert!(out.contains("lb-cancel signalled"), "{out}");
         assert!(!alive(&sleep));
+    }
+
+    #[test]
+    fn discard_kills_the_attempt_and_removes_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = base(&dir);
+        let run = dir.path().join("run");
+        // An attempt still running, as a daemon that gave up on it left it.
+        let sleep = format!("sleep 46.{}", std::process::id());
+        let work = format!("{b}/work/w9.1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::create_dir_all(format!("{work}/sub")).unwrap();
+        let out = run_bash(&format!(
+            "set -m; {sleep} </dev/null >/dev/null 2>&1 & printf '%s\\n\\n%s\\n%s\\n' $! {work} {work} > {b}/run/d1.pid; echo hi > {b}/run/d1.out; : > {b}/run/d1.out.pid"
+        ));
+        assert!(out.is_empty(), "{out}");
+        // Another job's files stay.
+        std::fs::write(run.join("other.out"), "x").unwrap();
+        let alive = |p: &str| {
+            !Command::new("pgrep")
+                .args(["-f", p])
+                .output()
+                .unwrap()
+                .stdout
+                .is_empty()
+        };
+        assert!(alive(&sleep));
+        let out = run_bash(&discard_script(Os::Linux, &b, "d1"));
+        assert!(out.contains("lb-cancel signalled"), "{out}");
+        assert!(out.contains("lb-discard-done"), "{out}");
+        assert!(!alive(&sleep));
+        let left: Vec<_> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["other.out"]);
+        assert!(!Path::new(&work).exists());
+
+        // An attempt that ended meanwhile: nothing to kill, files still go.
+        let out = run_worker_no_gc(&b, &[job_line(&job("d2", "exit 4"))]);
+        assert_eq!(exit_codes(&out), vec![4], "{out}");
+        let pidfile = std::fs::read_to_string(run.join("d2.pid")).unwrap();
+        let work = pidfile.lines().nth(2).unwrap().to_string();
+        assert!(Path::new(&work).is_dir());
+        let out = run_bash(&discard_script(Os::Linux, &b, "d2"));
+        assert!(out.contains("lb-cancel nothing running"), "{out}");
+        assert!(out.contains("lb-discard-done"), "{out}");
+        assert!(!run.join("d2.rc").exists() && !run.join("d2.out").exists());
+        assert!(!run.join("d2.pid").exists() && !Path::new(&work).exists());
+        // Nothing of it at all: still fine.
+        let out = run_bash(&discard_script(Os::Linux, &b, "d3"));
+        assert!(out.contains("lb-discard-done"), "{out}");
     }
 
     fn dir_wait(path: &str) -> String {

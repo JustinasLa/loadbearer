@@ -241,6 +241,11 @@ pub struct Config {
     /// elsewhere (0: run it again right away).
     #[serde(default = "default_reconnect_secs")]
     pub reconnect_secs: u64,
+    /// After a daemon restart, how long a running job waits for its host to
+    /// be reachable again, to be picked up there, before it runs again
+    /// elsewhere (0: at once).
+    #[serde(default = "default_unreachable_grace")]
+    pub unreachable_grace_secs: u64,
     #[serde(default)]
     pub state_dir: Option<String>,
     /// Largest log a job may write on the daemon, in MB (0: no cap). Past
@@ -302,6 +307,9 @@ fn default_max_retries() -> u32 {
 }
 fn default_reconnect_secs() -> u64 {
     600
+}
+fn default_unreachable_grace() -> u64 {
+    1800
 }
 fn default_max_log_mb() -> u64 {
     100
@@ -521,6 +529,7 @@ mod tests {
         assert_eq!(cfg.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(cfg.probe_interval_secs, 10);
         assert_eq!(cfg.reconnect_secs, 600);
+        assert_eq!(cfg.unreachable_grace_secs, 1800);
         assert!(cfg.token.is_none());
         let h = &cfg.hosts[0];
         assert_eq!(h.os, Os::Linux);

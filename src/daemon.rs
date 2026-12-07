@@ -2,7 +2,7 @@
 
 use crate::api::{
     FREE_RESTART_RERUNS, GpuInfo, GpuVendor, HostInfo, HostStatus, Job, JobSpec, JobState,
-    Priority, RecoverState, RecoveredJob, Recovery, SECRET_MASK, now_ms,
+    Priority, RecoverState, RecoveredJob, Recovery, SECRET_MASK, WaitingJob, now_ms,
 };
 use crate::config::{Config, GPU_TAG, HostConfig, is_safe_name};
 use crate::joblog::JobLog;
@@ -187,6 +187,15 @@ struct AttemptRt {
     /// stops being only output: after the command, or once the log is full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     log_other: Option<u64>,
+    /// Since when (unix ms) its host couldn't be reached to pick it up after
+    /// a restart (0: it could, or nobody tried yet). Kept across restarts so
+    /// `unreachable_grace_secs` counts from the first failure.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unreachable_since: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Error returned to API callers.
@@ -602,6 +611,8 @@ impl HostRt {
             last_probe_secs_ago: self.probed_at.map(|t| t.elapsed().as_secs()),
             idle_workers: self.idle.len() as u32,
             session_mode: self.mode.map(|m| m.as_str().to_string()),
+            waiting_jobs: Vec::new(),
+            left_behind: Vec::new(),
         }
     }
 }
@@ -647,7 +658,8 @@ struct Inner {
     recovery: HashMap<String, RecoverState>,
     /// (job, host) pairs where what is left of an attempt the daemon lost
     /// touch with still has to be killed. The job doesn't go back to that
-    /// host until it is, so two copies never run there.
+    /// host until it is, so two copies never run there. Saved in
+    /// left_behind.json, so a restart doesn't forget them.
     cleanups: BTreeSet<(String, usize)>,
     /// Running attempts, by job id (saved in `attempts.json`).
     attempts: HashMap<String, AttemptRt>,
@@ -832,6 +844,7 @@ impl Daemon {
         }
         // Read before anything is dispatched, so a drained host gets nothing.
         let drained = load_drained(&state_dir, &cfg);
+        let cleanups = load_cleanups(&state_dir, &cfg);
         let hosts = cfg
             .hosts
             .iter()
@@ -861,7 +874,7 @@ impl Daemon {
             secrets_dirty: false,
             interrupted: Vec::new(),
             recovery: HashMap::new(),
-            cleanups: BTreeSet::new(),
+            cleanups,
             attempts: HashMap::new(),
             attempts_dirty: false,
             attempts_seq: 0,
@@ -935,6 +948,10 @@ impl Daemon {
         for id in interrupted {
             let d = self.clone();
             tokio::spawn(async move { d.recover(id).await });
+        }
+        let cleanups = self.lock().cleanups.clone();
+        for key in cleanups {
+            self.spawn_cleanup(key);
         }
         let d = self.clone();
         tokio::spawn(async move { d.probe_loop().await });
@@ -1054,6 +1071,7 @@ impl Daemon {
                 started_at: None,
                 finished_at: None,
                 reconnecting_since: None,
+                reconnecting_until: None,
             };
             let seq = inner.next_seq;
             inner.next_seq += 1;
@@ -1381,7 +1399,31 @@ impl Daemon {
     }
 
     pub fn hosts(&self) -> Vec<HostInfo> {
-        self.lock().hosts.iter().map(|h| h.info()).collect()
+        let inner = self.lock();
+        let mut infos: Vec<HostInfo> = inner.hosts.iter().map(|h| h.info()).collect();
+        // Only running attempts can be reconnecting.
+        for id in inner.attempts.keys() {
+            let Some(job) = inner.jobs.get(id) else {
+                continue;
+            };
+            if job.reconnecting_since.is_some()
+                && let Some(host) = &job.host
+                && let Some(info) = infos.iter_mut().find(|i| &i.name == host)
+            {
+                info.waiting_jobs.push(WaitingJob {
+                    id: id.clone(),
+                    until: job.reconnecting_until,
+                });
+            }
+        }
+        for (id, hi) in &inner.cleanups {
+            infos[*hi].left_behind.push(id.clone());
+        }
+        for info in &mut infos {
+            info.waiting_jobs
+                .sort_by(|a, b| (a.until, &a.id).cmp(&(b.until, &b.id)));
+        }
+        infos
     }
 
     pub fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> Result<HostInfo, ApiErr> {
@@ -2023,6 +2065,7 @@ impl Daemon {
                 since: now_ms(),
                 in_setup: false,
                 log_other: None,
+                unreachable_since: 0,
             };
             inner.attempts.insert(id.clone(), rt);
             inner.attempts_dirty = true;
@@ -2750,6 +2793,7 @@ impl Daemon {
             let host = &mut inner.hosts[hi];
             host.release(job);
             job.reconnecting_since = None;
+            job.reconnecting_until = None;
             if inner.stopping && o.exit.is_none() {
                 // The attempt may still be running there. The job stays
                 // `running` in jobs.json (and its output offset in
@@ -3192,7 +3236,7 @@ impl Daemon {
                 &id,
                 &format!("[lb] host {host_name:?} is no longer configured; cannot pick the job up or stop it there\n"),
             );
-            self.rerun_after_restart(&id, None).await;
+            self.rerun_after_restart(&id, None, false).await;
             return;
         };
         self.reattach(&id, hi, stop_rx, Reattach::Restart).await;
@@ -3247,7 +3291,9 @@ impl Daemon {
         let host_name = self.lock().hosts[hi].cfg.name.clone();
         let window = Duration::from_secs(self.cfg.reconnect_secs);
         let max_pause = Duration::from_secs(self.cfg.probe_interval_secs);
+        let restart = matches!(why, Reattach::Restart);
         let (mut last, mut give_up_at) = match why {
+            // Set once the host can't be reached (`unreachable_grace_secs`).
             Reattach::Restart => (None, None),
             Reattach::Dropped(o) => (Some(o), Some(Instant::now() + window)),
         };
@@ -3268,6 +3314,7 @@ impl Daemon {
                 since: now_ms(),
                 in_setup: false,
                 log_other: None,
+                unreachable_since: 0,
             });
             let timeout_at = job.spec.timeout_secs.map(|s| {
                 let end = rt.since.saturating_add(s.saturating_mul(1000));
@@ -3323,7 +3370,7 @@ impl Daemon {
                                 job.attempts
                             ),
                         );
-                        self.rerun_after_restart(id, Some(hi)).await;
+                        self.rerun_after_restart(id, Some(hi), false).await;
                     }
                     // A lost connection after all: run it again.
                     Some(_) => self.finish_attempt(id, hi, Outcome { ran: true, ..o }),
@@ -3342,6 +3389,16 @@ impl Daemon {
                 waiting = false;
                 pause = Duration::from_secs(1).min(max_pause);
                 give_up_at = give_up_at.map(|_| Instant::now() + window);
+                if restart {
+                    self.host_reached(id);
+                }
+            }
+            if restart {
+                // After a restart the window counts from the first failed
+                // try, across restarts (`unreachable_since`).
+                let until = self.host_unreachable(id);
+                give_up_at =
+                    Some(Instant::now() + Duration::from_millis(until.saturating_sub(now_ms())));
             }
             if !waiting {
                 waiting = true;
@@ -3351,7 +3408,10 @@ impl Daemon {
                     s => s.to_string(),
                 };
                 let until = match give_up_at {
-                    Some(_) => format!("for up to {}s", self.cfg.reconnect_secs),
+                    Some(end) => format!(
+                        "for up to {}, then it runs again elsewhere",
+                        fmt_span(end.saturating_duration_since(Instant::now()).as_secs())
+                    ),
                     None => format!("until it answers, at least every {}s", max_pause.as_secs()),
                 };
                 self.note(
@@ -3361,8 +3421,26 @@ impl Daemon {
                     ),
                 );
             }
-            self.set_reconnecting(id);
+            let until_ms = give_up_at.map(|end| {
+                now_ms() + end.saturating_duration_since(Instant::now()).as_millis() as u64
+            });
+            self.set_reconnecting(id, until_ms);
             last = last.map(|_| o);
+            if restart
+                && let Some(end) = give_up_at
+                && Instant::now() >= end
+            {
+                self.note(
+                    id,
+                    &format!(
+                        "[lb] {host_name} stayed unreachable for {} after the daemon restarted; giving up on attempt {} there\n",
+                        fmt_span(self.cfg.unreachable_grace_secs),
+                        job.attempts
+                    ),
+                );
+                self.rerun_after_restart(id, Some(hi), true).await;
+                return;
+            }
             if let Some(end) = give_up_at
                 && Instant::now() >= end
             {
@@ -3427,22 +3505,62 @@ impl Daemon {
         );
     }
 
-    /// Show the job as reconnecting (`lb status`).
-    fn set_reconnecting(&self, id: &str) {
+    /// Show the job as reconnecting (`lb status`), and when (unix ms) the
+    /// daemon gives up on its host.
+    fn set_reconnecting(&self, id: &str, until: Option<u64>) {
         {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let Some(job) = inner.jobs.get_mut(id) else {
                 return;
             };
-            if job.state != JobState::Running || job.reconnecting_since.is_some() {
+            if job.state != JobState::Running {
                 return;
             }
-            job.reconnecting_since = Some(now_ms());
+            // Recomputed each try; only a real change is news.
+            let moved = match (job.reconnecting_until, until) {
+                (Some(a), Some(b)) => a.abs_diff(b) > 1000,
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if job.reconnecting_since.is_some() && !moved {
+                return;
+            }
+            job.reconnecting_since.get_or_insert_with(now_ms);
+            job.reconnecting_until = until;
             inner.dirty = true;
             inner.notify_job(id);
         }
         self.bump();
+    }
+
+    /// After a restart, `reattach` reached the job's host: its grace for an
+    /// unreachable host starts again the next time it can't be reached.
+    fn host_reached(&self, id: &str) {
+        let mut inner = self.lock();
+        if let Some(rt) = inner.attempts.get_mut(id)
+            && rt.unreachable_since != 0
+        {
+            rt.unreachable_since = 0;
+            inner.attempts_dirty = true;
+        }
+    }
+
+    /// After a restart, `reattach` can't reach the job's host: note since
+    /// when, and return when (unix ms) it gives up on the host.
+    fn host_unreachable(&self, id: &str) -> u64 {
+        let now = now_ms();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let since = match inner.attempts.get_mut(id) {
+            Some(rt) if rt.unreachable_since == 0 => {
+                rt.unreachable_since = now;
+                inner.attempts_dirty = true;
+                now
+            }
+            Some(rt) => rt.unreachable_since,
+            None => now,
+        };
+        since.saturating_add(self.cfg.unreachable_grace_secs.saturating_mul(1000))
     }
 
     /// A worker reached the job's host again.
@@ -3453,6 +3571,7 @@ impl Daemon {
             let Some(job) = inner.jobs.get_mut(id) else {
                 return;
             };
+            job.reconnecting_until = None;
             if job.reconnecting_since.take().is_none() {
                 return;
             }
@@ -3463,35 +3582,56 @@ impl Daemon {
     }
 
     /// Kill what is left of an attempt on host `hi` in the background, now
-    /// or once the host answers. The job can't go back to that host until
-    /// then.
+    /// or once the host answers, and delete its files there. The job can't
+    /// go back to that host until then. Saved in left_behind.json, so a
+    /// daemon that stops first leaves it to the next one.
     fn cleanup_later(self: &Arc<Self>, hi: usize, id: &str) {
         let key = (id.to_string(), hi);
-        if !self.lock().cleanups.insert(key.clone()) {
-            return; // one is already on its way
+        {
+            let mut inner = self.lock();
+            if !inner.cleanups.insert(key.clone()) {
+                return; // one is already on its way
+            }
+            save_cleanups(&self.state_dir, &inner);
         }
+        self.spawn_cleanup(key);
+    }
+
+    fn spawn_cleanup(self: &Arc<Self>, key: (String, usize)) {
         let d = self.clone();
         tokio::spawn(async move {
-            d.stop_left_behind(&key.0, key.1).await;
-            d.lock().cleanups.remove(&key);
-            d.wake.notify_one();
+            if d.stop_left_behind(&key.0, key.1).await {
+                let mut inner = d.lock();
+                inner.cleanups.remove(&key);
+                save_cleanups(&d.state_dir, &inner);
+                drop(inner);
+                d.wake.notify_one();
+            }
         });
     }
 
-    /// Kill what is left of a job's attempt on a host (and drop its cancel
-    /// flag), retrying while the host can't be reached. Gives up when the
-    /// daemon stops.
-    async fn stop_left_behind(&self, id: &str, hi: usize) {
+    /// Kill what is left of a job's attempt on a host and delete its run
+    /// files and work dir (and its cancel flag), retrying while the host
+    /// can't be reached. Returns false if the daemon stops first.
+    async fn stop_left_behind(&self, id: &str, hi: usize) -> bool {
         let host = self.lock().hosts[hi].cfg.clone();
-        let script = script::cancel_script(host.os, &host.base_dir(), id, false);
+        let script = script::discard_script(host.os, &host.base_dir(), id);
         let mut waiting = false;
         loop {
             let res = self.ctl_script(hi, &script, Duration::from_secs(30)).await;
             match res {
-                Ok(o) if o.stdout.contains("lb-cancel ") => {
-                    let line = format!("[lb] {} on {}\n", o.stdout.trim(), host.name);
-                    self.note(id, &line);
-                    return;
+                Ok(o) if o.stdout.contains("lb-discard-done") => {
+                    let kill = o
+                        .stdout
+                        .lines()
+                        .find(|l| l.starts_with("lb-cancel "))
+                        .unwrap_or("lb-cancel done");
+                    let line = format!(
+                        "[lb] {kill} on {}; deleted the attempt's files there\n",
+                        host.name
+                    );
+                    self.note_if_known(id, &line);
+                    return true;
                 }
                 res => {
                     if !waiting {
@@ -3500,7 +3640,7 @@ impl Daemon {
                             Ok(o) => last_line(o.stderr.trim()).to_string(),
                             Err(e) => format!("{e:#}"),
                         };
-                        self.note(
+                        self.note_if_known(
                             id,
                             &format!(
                                 "[lb] cannot reach {} to stop what is left of the job ({why}); retrying\n",
@@ -3509,11 +3649,21 @@ impl Daemon {
                         );
                     }
                     if self.lock().stopping {
-                        return;
+                        return false;
                     }
                     tokio::time::sleep(Duration::from_secs(self.cfg.probe_interval_secs)).await;
+                    if self.lock().stopping {
+                        return false;
+                    }
                 }
             }
+        }
+    }
+
+    /// `note`, unless the job is gone from the daemon (no log to write to).
+    fn note_if_known(&self, id: &str, text: &str) {
+        if self.lock().jobs.contains_key(id) {
+            self.note(id, text);
         }
     }
 
@@ -3522,8 +3672,12 @@ impl Daemon {
     /// room there, and queue it again, unless it has no retries left or
     /// lost its `--secret` values, or was cancelled meanwhile. The first
     /// `FREE_RESTART_RERUNS` such reruns of a job don't use a retry.
-    async fn rerun_after_restart(self: &Arc<Self>, id: &str, hi: Option<usize>) {
-        if let Some(hi) = hi {
+    ///
+    /// `unreachable`: host `hi` stayed out of reach for `unreachable_grace_secs`.
+    /// The attempt may still run there, so it is killed once the host is back
+    /// (`cleanup_later`), and this rerun uses a retry, like a lost connection.
+    async fn rerun_after_restart(self: &Arc<Self>, id: &str, hi: Option<usize>, unreachable: bool) {
+        if let Some(hi) = hi.filter(|_| !unreachable) {
             // The host answered just now; a failure here leaves at most a
             // stray process, which the attempt's own end would kill anyway.
             let host = self.lock().hosts[hi].cfg.clone();
@@ -3558,36 +3712,59 @@ impl Daemon {
         let Some(job) = inner.jobs.get_mut(id) else {
             return;
         };
+        job.reconnecting_since = None;
+        job.reconnecting_until = None;
         if in_setup {
             // Its command never ran; this attempt doesn't count.
             job.attempts = job.attempts.saturating_sub(1);
         }
+        let attempt = job.attempts;
         if let Some(hi) = hi {
             inner.hosts[hi].release(job);
         }
+        let left_on = hi
+            .filter(|_| unreachable)
+            .map(|hi| inner.hosts[hi].cfg.name.clone());
+        let job = inner.jobs.get_mut(id).expect("present");
         if job.state != JobState::Running {
             set_recovery(inner, id, RecoverState::Lost);
+            drop(guard);
+            if let Some(hi) = hi.filter(|_| unreachable) {
+                self.cleanup_later(hi, id);
+            }
             return; // cancelled meanwhile
         }
         // The job didn't fail; the daemon just wasn't there to see what
         // happened to it. Up to FREE_RESTART_RERUNS such reruns don't use a
-        // retry (one in setup never counted).
-        let free = !in_setup && job.restart_reruns < FREE_RESTART_RERUNS;
+        // retry (one in setup never counted). Giving up on an unreachable
+        // host is different: the attempt may well still be running there.
+        let free = !in_setup && left_on.is_none() && job.restart_reruns < FREE_RESTART_RERUNS;
         if free {
             job.restart_reruns += 1;
         }
         let kept = inner.secrets.contains_key(id);
-        let (note, state) = match restart_blocker(
-            job,
-            kept,
-            &self.secrets_lost,
-            self.cfg.max_retries,
-        ) {
+        let grace = fmt_span(self.cfg.unreachable_grace_secs);
+        let blocker = restart_blocker(job, kept, &self.secrets_lost, self.cfg.max_retries).map(
+            |(kind, why)| match &left_on {
+                Some(host) if kind == "daemon_restart" => (
+                    "host_unreachable",
+                    format!(
+                        "{host} could not be reached for {grace} after the daemon restarted, and the job has no retries left; what is left of attempt {attempt} there is stopped once {host} is back"
+                    ),
+                ),
+                _ => (kind, why),
+            },
+        );
+        let (note, state) = match blocker {
             None => {
                 job.state = JobState::Queued;
                 let reruns = job.restart_reruns;
                 inner.enqueue(id.to_string());
-                let note = if in_setup {
+                let note = if let Some(host) = &left_on {
+                    format!(
+                        "[lb] requeued, using a retry; what is left of attempt {attempt} on {host} is stopped once {host} is back, and the job doesn't run there before that\n"
+                    )
+                } else if in_setup {
                     "[lb] requeued after the daemon restart\n".to_string()
                 } else if free {
                     format!(
@@ -3617,7 +3794,24 @@ impl Daemon {
         inner.notify_job(id);
         drop(guard);
         self.bump();
+        if let Some(hi) = hi.filter(|_| unreachable) {
+            self.cleanup_later(hi, id);
+        }
         self.wake.notify_one();
+    }
+}
+
+/// A span of seconds for people: `45s`, `30m`, `1h30m`, `2d3h`.
+fn fmt_span(secs: u64) -> String {
+    let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, _) if s == 0 => format!("{m}m"),
+        (0, 0, _) => format!("{m}m{s}s"),
+        (0, _, 0) => format!("{h}h"),
+        (0, _, _) => format!("{h}h{m}m"),
+        (_, 0, _) => format!("{d}d"),
+        _ => format!("{d}d{h}h"),
     }
 }
 
@@ -3676,6 +3870,8 @@ fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
         "jobs.json.tmp",
         "drained.json",
         "drained.json.tmp",
+        "left_behind.json",
+        "left_behind.json.tmp",
     ] {
         out.push((state_dir.join(f), false));
     }
@@ -3994,6 +4190,47 @@ fn load_drained(state_dir: &Path, cfg: &Config) -> BTreeSet<String> {
         .collect()
 }
 
+/// Pending cleanups from left_behind.json: a JSON list of `[host, job id]`.
+/// Hosts no longer in the config are dropped (nothing can reach them).
+fn load_cleanups(state_dir: &Path, cfg: &Config) -> BTreeSet<(String, usize)> {
+    let Ok(bytes) = std::fs::read(state_dir.join("left_behind.json")) else {
+        return BTreeSet::new();
+    };
+    let Ok(pairs) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
+        warn!("ignoring unreadable left_behind.json");
+        return BTreeSet::new();
+    };
+    pairs
+        .into_iter()
+        .filter_map(|(host, id)| {
+            let hi = cfg.hosts.iter().position(|h| h.name == host);
+            if hi.is_none() {
+                warn!("job {id} left an attempt on {host}, which is not in the config any more: nothing can stop it there");
+            }
+            Some((id, hi?))
+        })
+        .collect()
+}
+
+/// Save the pending cleanups (see `load_cleanups`): a temp file, renamed.
+fn save_cleanups(state_dir: &Path, inner: &Inner) {
+    let pairs: Vec<(&str, &str)> = inner
+        .cleanups
+        .iter()
+        .map(|(id, hi)| (inner.hosts[*hi].cfg.name.as_str(), id.as_str()))
+        .collect();
+    let res = serde_json::to_vec(&pairs)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            let tmp = state_dir.join("left_behind.json.tmp");
+            write_private(&tmp, &bytes)?;
+            std::fs::rename(&tmp, state_dir.join("left_behind.json"))
+        });
+    if let Err(e) = res {
+        warn!("cannot save left_behind.json: {e}");
+    }
+}
+
 /// Save the drained hosts the way jobs.json is saved: a temp file, renamed.
 fn save_drained(state_dir: &Path, drained: &BTreeSet<String>) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(drained).map_err(std::io::Error::other)?;
@@ -4080,6 +4317,7 @@ fn load_attempts(state_dir: &Path, inner: &mut Inner) {
             since: now_ms(),
             in_setup: false,
             log_other: None,
+            unreachable_since: 0,
         });
         let log = state_dir.join("logs").join(format!("{id}.log"));
         rt.offset = output_in_log(&rt, &log);
@@ -4290,6 +4528,7 @@ mod tests {
             since: 0,
             in_setup: false,
             log_other,
+            unreachable_since: 0,
         };
         assert_eq!(output_in_log(&rt(Some(10)), &log), 25);
         // No count (old attempts.json, or the command ended): the offset.
