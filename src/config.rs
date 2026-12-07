@@ -236,6 +236,11 @@ pub struct Config {
     /// How many times a job is requeued after a transport failure.
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    /// How long a job whose host dropped its connection mid-run waits for
+    /// the host to come back, to be picked up there, before it runs again
+    /// elsewhere (0: run it again right away).
+    #[serde(default = "default_reconnect_secs")]
+    pub reconnect_secs: u64,
     #[serde(default)]
     pub state_dir: Option<String>,
     /// Largest log a job may write on the daemon, in MB (0: no cap). Past
@@ -294,6 +299,9 @@ fn default_offline_after() -> u32 {
 }
 fn default_max_retries() -> u32 {
     2
+}
+fn default_reconnect_secs() -> u64 {
+    600
 }
 fn default_max_log_mb() -> u64 {
     100
@@ -512,6 +520,7 @@ mod tests {
         let cfg = Config::parse("[[host]]\nname = \"a\"\n").unwrap();
         assert_eq!(cfg.listen.to_string(), DEFAULT_LISTEN);
         assert_eq!(cfg.probe_interval_secs, 10);
+        assert_eq!(cfg.reconnect_secs, 600);
         assert!(cfg.token.is_none());
         let h = &cfg.hosts[0];
         assert_eq!(h.os, Os::Linux);
