@@ -1146,9 +1146,25 @@ async fn run(ctx: &Ctx, a: RunArgs) -> R<i32> {
     Ok(code)
 }
 
+/// A job's state for tables: `reconnecting` is a running job whose host
+/// the daemon is reconnecting to (`state` stays `running` in JSON).
+fn state_label(j: &Job) -> &'static str {
+    match (j.state, j.reconnecting_since) {
+        (JobState::Running, Some(_)) => "reconnecting",
+        (s, _) => s.as_str(),
+    }
+}
+
 fn job_summary(j: &Job) -> String {
     let host = j.host.as_deref().unwrap_or("-");
     let mut s = format!("job {} on {host}: {}", j.id, j.state.as_str());
+    if let (JobState::Running, Some(t)) = (j.state, j.reconnecting_since) {
+        let secs = crate::api::now_ms().saturating_sub(t) as f64 / 1000.0;
+        s += &format!(
+            " (lost its connection to {host}; reconnecting for {})",
+            fmt_secs(Some(secs))
+        );
+    }
     if let Some(c) = j.exit_code {
         s += &format!(" (exit {c}, {})", fmt_secs(j.duration_secs()));
     }
@@ -1642,7 +1658,7 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
     for j in &jobs {
         let mut row = vec![
             j.id.clone(),
-            j.state.as_str().into(),
+            state_label(j).into(),
             j.host.clone().unwrap_or("-".into()),
             j.exit_code.map(|c| c.to_string()).unwrap_or("-".into()),
             fmt_secs(j.duration_secs()),
