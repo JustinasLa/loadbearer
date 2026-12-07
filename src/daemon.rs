@@ -135,6 +135,17 @@ struct Assignment {
     reply: oneshot::Sender<Outcome>,
 }
 
+/// Why the daemon is shutting down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shutdown {
+    /// It comes back soon (`systemctl restart`, a reboot): running jobs
+    /// keep running and the next daemon picks them up.
+    Restart,
+    /// A real stop (`systemctl stop`, Ctrl-C): running jobs are killed and
+    /// queued again, as if the daemon had never started them.
+    Stop,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Cancel,
@@ -611,6 +622,9 @@ struct Inner {
     last_snapshots: HashMap<String, String>,
     /// Shutting down: start nothing new.
     stopping: bool,
+    /// Shutting down for a real stop: running jobs are killed, not left
+    /// for the next daemon.
+    stop_jobs: bool,
     /// Shut down: jobs.json has its final state and is not written again.
     stopped: bool,
     /// Hosts drained with `lb drain`, saved in drained.json so they stay
@@ -799,6 +813,7 @@ impl Daemon {
             attempts_dirty: false,
             last_snapshots: HashMap::new(),
             stopping: false,
+            stop_jobs: false,
             stopped: false,
             drained,
         };
@@ -2549,7 +2564,12 @@ impl Daemon {
                     rt.in_setup = true;
                     inner.attempts_dirty = true;
                 }
-                let note = if o.ran {
+                let note = if o.ran && inner.stop_jobs {
+                    format!(
+                        "[lb] the daemon is stopping; stopping the job on {}\n",
+                        host.cfg.name
+                    )
+                } else if o.ran {
                     format!(
                         "[lb] the daemon is stopping; the job keeps running on {} and the daemon picks it up again when it is back\n",
                         host.cfg.name
@@ -2735,10 +2755,16 @@ impl Daemon {
     /// up where this one left them. A job still in its setup (cloning,
     /// receiving its snapshot) is stopped instead and runs again.
     pub async fn shutdown(self: &Arc<Self>, grace: Duration) {
+        self.shutdown_as(Shutdown::Restart, grace).await;
+    }
+
+    /// `shutdown`, for a restart or for a real stop (see [`Shutdown`]).
+    pub async fn shutdown_as(self: &Arc<Self>, how: Shutdown, grace: Duration) {
         let mut events = self.subscribe();
         let running: Vec<String> = {
             let mut inner = self.lock();
             inner.stopping = true;
+            inner.stop_jobs = how == Shutdown::Stop;
             for h in &mut inner.hosts {
                 // Idle workers delete their dirs and exit.
                 h.idle.clear();
@@ -2748,7 +2774,7 @@ impl Daemon {
             }
             inner.stops.keys().cloned().collect()
         };
-        if !running.is_empty() {
+        if !running.is_empty() && how == Shutdown::Restart {
             info!(
                 jobs = running.len(),
                 "leaving the running jobs running for the next daemon"
@@ -2772,8 +2798,107 @@ impl Daemon {
                 break;
             }
         }
+        if how == Shutdown::Stop {
+            self.stop_left_running(running, deadline).await;
+        }
         self.flush();
         self.lock().stopped = true;
+    }
+
+    /// For a real stop: kill each job that `shutdown` left running on its
+    /// host and queue it again, without using a retry. A job whose host
+    /// doesn't confirm the kill before `deadline` stays `running`, so the
+    /// next daemon picks it up as after a restart.
+    async fn stop_left_running(self: &Arc<Self>, ids: Vec<String>, deadline: Instant) {
+        let targets: Vec<(String, usize)> = {
+            let inner = self.lock();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let job = inner.jobs.get(&id)?;
+                    if job.state != JobState::Running {
+                        return None;
+                    }
+                    let host = job.host.as_deref()?;
+                    let hi = inner.hosts.iter().position(|h| h.cfg.name == host)?;
+                    Some((id, hi))
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        info!(jobs = targets.len(), "stopping the running jobs");
+        // Each host gets at least a few seconds: the kill itself waits up to
+        // 5 s for the job to end.
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(8));
+        let mut set = tokio::task::JoinSet::new();
+        for (id, hi) in targets {
+            let d = self.clone();
+            set.spawn(async move {
+                let host = d.lock().hosts[hi].cfg.clone();
+                let script = script::cancel_script(host.os, &host.base_dir(), &id, false);
+                let res = tokio::time::timeout(left, d.ctl_script(hi, &script, left)).await;
+                match res {
+                    Ok(Ok(o)) if o.stdout.contains("lb-cancel ") => {
+                        d.note(&id, &format!("[lb] {} on {}\n", o.stdout.trim(), host.name));
+                        d.requeue_stopped(&id);
+                    }
+                    res => {
+                        let why = match res {
+                            Ok(Ok(o)) => last_line(o.stderr.trim()).to_string(),
+                            Ok(Err(e)) => format!("{e:#}"),
+                            Err(_) => "timed out".into(),
+                        };
+                        d.note(
+                            &id,
+                            &format!(
+                                "[lb] cannot stop the job on {} ({why}); it keeps running there and the daemon picks it up when it is back\n",
+                                host.name
+                            ),
+                        );
+                    }
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// A job a real stop killed: queue it again. The stop was planned, so
+    /// the attempt doesn't count against its retries. Its `--secret` values
+    /// don't outlive a stop, so a job with any fails instead.
+    fn requeue_stopped(&self, id: &str) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.attempts.remove(id);
+        inner.attempts_dirty = true;
+        let Some(job) = inner.jobs.get_mut(id) else {
+            return;
+        };
+        if job.state != JobState::Running {
+            return;
+        }
+        job.attempts = job.attempts.saturating_sub(1);
+        job.exit_code = None;
+        let note = if job.spec.secrets.is_empty() {
+            job.state = JobState::Queued;
+            inner.enqueue(id.to_string());
+            "[lb] the daemon was stopped; the job is queued again and runs when the daemon is back\n"
+                .to_string()
+        } else {
+            let why = "the daemon was stopped while the job ran, and --secret values don't outlive a stop (only a restart); submit it again";
+            job.state = JobState::Error;
+            job.error_kind = Some("secrets_lost".into());
+            job.error = Some(why.into());
+            job.finished_at = Some(now_ms());
+            format!("[lb] {why}\n")
+        };
+        self.note_locked(inner, id, &note);
+        inner.dirty = true;
+        inner.notify_job(id);
+        drop(guard);
+        self.bump();
     }
 
     /// A job that was running when the last daemon stopped: pick it up on

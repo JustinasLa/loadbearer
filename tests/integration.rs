@@ -1421,6 +1421,70 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_stop_stops_running_jobs_and_queues_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("h", 2, bash())], "");
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 1).await;
+    // Both jobs wait for `go`, which appears only once the next daemon runs.
+    let go = dir.path().join("go");
+    let tag = format!("sleep 0.{}1", std::process::id());
+    let wait_go = format!("while [ ! -e '{}' ]; do {tag}; done", go.display());
+    let mut s = spec(&format!("echo run; {wait_go}; echo done"));
+    // No retries: the stop must not use one.
+    s.retries = Some(0);
+    let id = c1.submit(&s).await.unwrap().id;
+    let mut s = spec(&format!("{wait_go}; echo \"token has ${{#TOKEN}} chars\""));
+    s.secrets.0.insert("TOKEN".into(), "abcdef".into());
+    let secret_id = c1.submit(&s).await.unwrap().id;
+    let t = Instant::now();
+    while !log(&c1, &id).await.contains("run") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_running(&c1, &secret_id).await;
+
+    first
+        .shutdown_as(loadbearer::daemon::Shutdown::Stop, Duration::from_secs(15))
+        .await;
+    // Nothing of either job is left running.
+    let t = Instant::now();
+    while pgrep(&tag) {
+        assert!(t.elapsed() < Duration::from_secs(5), "the jobs still run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let saved = saved_jobs(dir.path());
+    let j = saved.iter().find(|j| j.id == id).unwrap();
+    assert_eq!(j.state, JobState::Queued, "{j:?}");
+    assert_eq!(j.attempts, 0, "{j:?}");
+    // Its --secret value doesn't outlive a stop.
+    let j = saved.iter().find(|j| j.id == secret_id).unwrap();
+    assert_eq!(j.state, JobState::Error, "{j:?}");
+    assert_eq!(j.error_kind.as_deref(), Some("secrets_lost"), "{j:?}");
+    let attempts = std::fs::read_to_string(dir.path().join("state/attempts.json")).unwrap();
+    assert_eq!(attempts.trim(), "{}", "{attempts}");
+
+    // The next daemon runs it again from the start, as a first attempt.
+    std::fs::write(&go, "").unwrap();
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    let done = wait_done(&c, &id, 30).await;
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    assert_eq!(done.attempts, 1, "{done:?}");
+    let text = log(&c, &id).await;
+    assert!(text.contains("stopping the job on h"), "{text}");
+    assert!(text.contains("lb-cancel signalled on h"), "{text}");
+    assert!(text.contains("queued again"), "{text}");
+    assert_eq!(text.matches("done\n").count(), 1, "{text}");
+    assert!(!text.contains("picking the job up"), "{text}");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_outlive_a_restart_in_the_secret_store() {

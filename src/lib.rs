@@ -17,5 +17,6 @@ pub mod script;
 pub mod secretstore;
 pub mod server;
 pub mod snapshot;
+pub mod stopkind;
 pub mod transport;
 pub mod worker;
