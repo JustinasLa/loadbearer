@@ -1498,7 +1498,8 @@ mod tests {
             .into_iter()
             .flat_map(|p| p.1)
             .collect();
-        assert_eq!(joined, b"a\0b\0\0c\0"[4..]);
+        // Seven parts of one byte: the last four are kept.
+        assert_eq!(joined, b"a\0b\0\0c\0"[3..]);
     }
 
     /// Wait until the process that keeps job `id`'s output on the host is done.
