@@ -168,7 +168,7 @@ Default path `~/.config/loadbearer/config.toml` (override with `--config` or `LB
 | `probe_interval_secs` | 10 | Seconds between probes. |
 | `probe_timeout_secs` | 20 | Probe timeout. |
 | `offline_after` | 3 | Failed probes before an online host goes offline. |
-| `max_retries` | 2 | Reruns after a lost connection, or after a daemon restart found nothing of the job left to pick up. |
+| `max_retries` | 2 | Reruns after a lost connection, or after a daemon restart found nothing of the job left to pick up once its 3 free reruns are used (see Daemon restarts). |
 | `state_dir` | `~/.local/state/loadbearer` | Logs, `jobs.json`, ssh sockets. |
 | `max_log_mb` | 100 | Largest log one job may write on the daemon (0: no cap). Past half of it, output goes to a ring file that keeps the newest bytes, and when the job ends the log gets a line saying how much was cut, then that tail. The job keeps running and keeps its exit code. |
 | `min_free_disk_mb` | 1024 | A host with less free disk than this (on its `base_dir` filesystem) gets no new jobs. Running jobs carry on. |

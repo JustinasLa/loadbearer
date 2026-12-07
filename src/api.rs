@@ -72,7 +72,7 @@ pub struct JobSpec {
     pub shard: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards: Option<u32>,
-    /// Reruns after a lost connection or a daemon restart (default: config max_retries).
+    /// Reruns after a lost connection, or after a daemon restart found the job gone once its 3 free restart reruns are used (default: config max_retries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
     /// Free-form label shared by jobs submitted together (batch/shard).
