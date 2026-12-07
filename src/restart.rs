@@ -103,7 +103,7 @@ pub async fn run(ctx: &Ctx) -> R<i32> {
         Plan::Manual => {
             let pid = old_pid.map_or_else(|| "?".to_string(), |p| p.to_string());
             let fix = format!(
-                "stop it (Ctrl-C in its terminal, or `kill {pid}`) and run `lb serve` again; running jobs keep running and the new daemon picks them up, but queued jobs lose their --secret values. `lb init --keep-config` runs it as a systemd user service, which `lb restart` can restart and which keeps them"
+                "stop it with `kill {pid}` (SIGTERM, which leaves its running jobs running) and run `lb serve` again; the new daemon picks the running jobs up, but queued jobs lose their --secret values. `lb init --keep-config` runs it as a systemd user service, which `lb restart` can restart and which keeps them"
             );
             if ctx.json {
                 print_json(&Report {
