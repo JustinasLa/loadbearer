@@ -3577,7 +3577,12 @@ impl Daemon {
             job.restart_reruns += 1;
         }
         let kept = inner.secrets.contains_key(id);
-        let (note, state) = match restart_blocker(job, kept, &self.secrets_lost, self.cfg.max_retries) {
+        let (note, state) = match restart_blocker(
+            job,
+            kept,
+            &self.secrets_lost,
+            self.cfg.max_retries,
+        ) {
             None => {
                 job.state = JobState::Queued;
                 let reruns = job.restart_reruns;
@@ -4413,18 +4418,18 @@ mod tests {
         .unwrap();
         // The first attempt vanished: with no retries, it may not run again...
         assert!(!may_retry(&job, 2));
-        assert!(restart_blocker(&job, false, 2).is_some());
+        assert!(restart_blocker(&job, false, "lost", 2).is_some());
         // ...unless that rerun is a free one.
         job.restart_reruns = 1;
         assert!(may_retry(&job, 2));
-        assert!(restart_blocker(&job, false, 2).is_none());
+        assert!(restart_blocker(&job, false, "lost", 2).is_none());
         // Its next attempt, lost to a dropped connection, counts as usual.
         job.attempts = 2;
         assert!(!may_retry(&job, 2));
         // With all its free reruns used, it ends.
         job.restart_reruns = FREE_RESTART_RERUNS;
         job.attempts = FREE_RESTART_RERUNS + 1;
-        let (kind, why) = restart_blocker(&job, false, 2).unwrap();
+        let (kind, why) = restart_blocker(&job, false, "lost", 2).unwrap();
         assert_eq!(kind, "daemon_restart");
         assert!(why.contains("already ran again 3 times"), "{why}");
         // Saved without the field while it is 0, and read back with it.
