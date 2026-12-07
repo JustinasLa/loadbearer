@@ -27,8 +27,8 @@ pub const OUT_LINE: usize = 32 * 1024;
 pub const DATA_LINE: usize = 24 * 1024;
 /// Seconds between job cache size checks on a host.
 const CACHE_GC_EVERY: u64 = 300;
-/// Whole seconds a worker waits (1 to 2 in practice) for a job's output to
-/// drain once the job has ended. A process the job left running (one that
+/// Seconds a worker waits for a job's output to drain once the job has
+/// ended. A process the job left running (one that
 /// escaped the kill, as on Windows) can hold the output open; after that the
 /// worker stops waiting for it.
 const TEE_WAIT_SECS: u32 = 2;
@@ -178,6 +178,8 @@ fn startup_prio(os: Os, low_cpu_priority: bool) -> String {
 }
 
 /// Runs `$lb_cmd` inside the job's subshell (the process in the pidfile).
+/// The subshell itself, or (`lb_plain`) its EXIT trap, writes the exit code
+/// to the job's `.rc` file.
 fn exec_cmd(os: Os, low_cpu_priority: bool) -> String {
     let eval = "eval \"$lb_cmd\"";
     if !low_cpu_priority {
@@ -201,6 +203,29 @@ fn nap_fn(os: Os) -> &'static str {
 lb_nap() { read -r -t "$1" -u "$lb_napfd"; return 0; }"#
         }
         Os::Windows => r#"lb_nap() { sleep "$1"; }"#,
+    }
+}
+
+/// Sets `lb_fsz` when the host enforces `ulimit -f` (Linux does; Git Bash
+/// can't set it, and a host might ignore it). The job's output then goes
+/// straight from `tee` to its file, capped by the limit, instead of through
+/// a `head` process: one process fewer per job. The test writes 2 KiB under
+/// a 1 KiB limit to `jobcache/.fsz`, once per host: later workers only read
+/// it. Two workers testing at once can each see a short file and use `head`.
+fn fsz_check(os: Os) -> &'static str {
+    match os {
+        Os::Linux => {
+            r#"lb_x="$lb_jc/.fsz" lb_fsz=
+IFS= read -r -N 2048 lb_fsz 2>/dev/null < "$lb_x"
+if [ "${#lb_fsz}" != 1024 ]; then
+  printf -v lb_fsz '%2048s' ''
+  ( trap '' XFSZ; ulimit -f 1 && printf '%s' "$lb_fsz" > "$lb_x" ) 2>/dev/null
+  lb_fsz=
+  IFS= read -r -N 2048 lb_fsz 2>/dev/null < "$lb_x"
+fi
+[ "${#lb_fsz}" = 1024 ] && lb_fsz=1 || lb_fsz="""#
+        }
+        Os::Windows => "lb_fsz=",
     }
 }
 
@@ -263,7 +288,7 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.wid)
     );
     s += &format!("lb_cache_max={}\n", p.cache_max_kb);
-    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lockdir=\nlb_used=\nlb_held=\n";
+    s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lockdir=\nlb_used=\nlb_held=\nlb_pruned=0\n";
     s += match p.os {
         Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
         Os::Windows => "lb_alt=\n",
@@ -278,8 +303,9 @@ pub fn worker_script(p: &WorkerScript) -> String {
     s += &WORKER_BODY
         .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
-        .replace("@GC_AT@", &(3 * POOL).to_string())
+        .replace("@GC_AT@", &(6 * POOL).to_string())
         .replace("@TEE_WAIT@", &TEE_WAIT_SECS.to_string())
+        .replace("@FSZ_CHECK@", fsz_check(p.os))
         .replace("@OUT_LINE@", &OUT_LINE.to_string())
         .replace("@CACHE_GC_EVERY@", &CACHE_GC_EVERY.to_string())
         .replace(
@@ -300,7 +326,13 @@ pub fn worker_script(p: &WorkerScript) -> String {
 /// stdin as commands once the loop is over.
 ///
 /// The worker keeps a pool of empty work dirs (one `mkdir` per POOL jobs) and
-/// removes finished ones in batches (`lb_gc`), so a job itself costs one fork.
+/// removes finished ones in batches (`lb_gc`), so a job itself costs few
+/// processes: the job's subshell and the `tee` coproc that copies its output
+/// to the job's file on the host (plus `head`, which caps that copy, where
+/// `ulimit -f` can't). Each one costs tens of milliseconds on Git Bash, so
+/// the rest is builtins: the EXIT trap of the job's subshell writes the exit
+/// code, and the worker waits for `tee` with `read -t` on a pipe only `tee`
+/// (and `head`) holds open, instead of polling with `sleep`.
 /// `lb_job` returns the job's exit code; it never exits the worker. A
 /// cancelled or timed-out job (the cancel flag is set) reports 143 on every
 /// OS: on Windows the killed process tree's own code is 0 or 1.
@@ -389,8 +421,12 @@ lb_cache_evict() {
   rmdir .lock
 }
 lb_prune() {
-  local lb_c="$lb_base/cache" lb_m
+  local lb_c="$lb_base/cache" lb_m lb_now
   [ @PRUNE_MIN@ -gt 0 ] && [ -d "$lb_c" ] || return 0
+  # At most once an hour per worker, and per host (.lb-pruned).
+  printf -v lb_now '%(%s)T' -1
+  [ "$lb_now" -ge "$lb_pruned" ] && [ $((lb_now - lb_pruned)) -lt 3600 ] && return 0
+  lb_pruned=$lb_now
   [ -n "$(find "$lb_c/.lb-pruned" -mmin -60 2>/dev/null)" ] && return 0
   : > "$lb_c/.lb-pruned"
   for lb_m in "$lb_c"/*.git; do
@@ -553,23 +589,39 @@ lb_job() {
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "$lb_scope $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
   [ -d "$lb_cdir" ] || mkdir -p "$lb_cdir" "$lb_jc/.busy" "$lb_jc/.used" || { lb_fail "cannot create $lb_cdir"; return; }
-  rm -f "$lb_rcf" "$lb_out.pid"
+  if [ -e "$lb_rcf" ] || [ -e "$lb_out.pid" ]; then rm -f "$lb_rcf" "$lb_out.pid"; fi
   : > "$lb_out" || { lb_fail "cannot create $lb_out"; return; }
   printf '\036LB-RUN\n'
-  exec {lb_tfd}> >(trap '' INT HUP; exec tee -p /dev/null >(echo "$BASHPID" > "$lb_out.pid"; exec head -c "$lb_cap" >> "$lb_out" 2>/dev/null) 2>/dev/null)
-  lb_tee=$!
+  # tee copies the output to the worker's stdout and the job's file. Its
+  # own stdout (fd 9 once it runs) is a pipe that nothing writes to: read
+  # sees it close when tee (and head) are done.
+  exec {lb_o}>&1
+  coproc lb_co {
+    trap '' INT HUP XFSZ
+    if [ -n "$lb_fsz" ] && ulimit -f $((lb_cap / 1024)) 2>/dev/null; then
+      exec tee -p /dev/null "$lb_out" 9>&1 >&"$lb_o" 2>/dev/null
+    fi
+    exec tee -p /dev/null >(echo "$BASHPID" > "$lb_out.pid"; exec head -c "$lb_cap" 9>&1 >> "$lb_out" 2>/dev/null) 9>&1 >&"$lb_o" 2>/dev/null
+  }
+  lb_tee=$lb_co_PID
+  exec {lb_tfd}>&"${lb_co[1]}" {lb_dfd}<&"${lb_co[0]}" {lb_co[1]}>&- {lb_co[0]}<&- {lb_o}>&-
   set -m
   (
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
     export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus" LB_CACHE="$lb_cdir"
     eval "$lb_env"
-    (
-    @EXEC@
-    )
-    lb_r=$?
-    printf '%d\n' "$lb_r" 2>/dev/null > "$lb_rcf"
-    exit "$lb_r"
-  ) </dev/null >&"$lb_tfd" 2>&1 {lb_tfd}>&- &
+    if lb_plain; then
+      trap 'printf "%d\n" "$?" 2>/dev/null > "$lb_rcf"' EXIT
+      @EXEC@
+    else
+      (
+      @EXEC@
+      )
+      lb_r=$?
+      printf '%d\n' "$lb_r" 2>/dev/null > "$lb_rcf"
+      exit "$lb_r"
+    fi
+  ) </dev/null >&"$lb_tfd" 2>&1 {lb_tfd}>&- {lb_dfd}<&- &
   lb_pid=$!
   set +m
   exec {lb_tfd}>&-
@@ -581,7 +633,7 @@ lb_job() {
   [ -e "$lb_rcf" ] || printf '%d\n' "$lb_rc" 2>/dev/null > "$lb_rcf"
   lb_killgrp "$lb_pid"
   lb_held=
-  lb_teewait "$lb_tee"
+  lb_teedone
   printf '\036LB-RAN\n'
   lb_held_note
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
@@ -590,6 +642,31 @@ lb_job() {
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && lb_collect </dev/null
   return "$lb_rc"
 }
+# Whether the job's shell runs to the end of the command, so that its EXIT
+# trap can write the exit code: the command can't replace that shell (exec)
+# or its trap. Otherwise (or when it may: the words show up anywhere) the
+# command gets a subshell of its own.
+lb_plain() {
+  case "$lb_cmd" in *exec*|*trap*|*source*|*eval*|*.[[:space:]]*|.) return 1 ;; esac
+  [ "$lb_need_nice" != 1 ]
+}
+# Wait for the job's tee coproc to end, up to @TEE_WAIT@ seconds.
+lb_teedone() {
+  local lb_x lb_r
+  while :; do
+    IFS= read -r -t @TEE_WAIT@ -u "$lb_dfd" lb_x
+    lb_r=$?
+    [ "$lb_r" = 0 ] || break
+  done
+  if [ "$lb_r" -gt 128 ]; then
+    kill "$lb_tee" 2>/dev/null
+    lb_held=1
+  fi
+  exec {lb_dfd}<&-
+  wait "$lb_tee" 2>/dev/null
+  return 0
+}
+# lb_teedone for a tee started by another worker: poll for it.
 lb_teewait() {
   local lb_i=0 lb_t0=$SECONDS
   while kill -0 "$1" 2>/dev/null; do
@@ -629,6 +706,8 @@ lb_attach() {
     lb_pid= lb_tee=
   fi
   [ -r "$lb_out.pid" ] && read -r lb_wp < "$lb_out.pid"
+  # Without head (ulimit -f caps the file), tee writes the file.
+  [ -n "$lb_wp" ] || lb_wp=$lb_tee
   [ -n "$lb_pid" ] || lb_wp=
   # Follow the output file while something can still add to it: the
   # process writing it, or (once that stopped at the size cap) the job.
@@ -696,6 +775,7 @@ lb_startup_clean() {
 # snapshot lock this worker may hold and stop before the job runs.
 trap 'lb_unlock; exit 141' PIPE
 lb_mkpool 2>/dev/null
+@FSZ_CHECK@
 lb_startup_clean
 printf '\036LB-READY\n'
 while IFS= read -r lb_line; do
@@ -1221,12 +1301,16 @@ mod tests {
     /// A worker as the daemon runs it, without the closing `gc` line: what
     /// a worker whose daemon went away leaves behind.
     fn run_worker_no_gc(base: &str, lines: &[String]) -> String {
+        run_worker_no_gc_on(Os::Linux, false, base, lines)
+    }
+
+    fn run_worker_no_gc_on(os: Os, low_cpu_priority: bool, base: &str, lines: &[String]) -> String {
         let mut script = worker_script(&WorkerScript {
             host: "h1",
-            os: Os::Linux,
+            os,
             base_dir: base,
             wid: "w1",
-            low_cpu_priority: false,
+            low_cpu_priority,
             cache_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         });
@@ -1275,20 +1359,104 @@ mod tests {
 
     #[test]
     fn output_kept_on_the_host_has_a_cap() {
+        // Linux caps the file with `ulimit -f` (whole KiB), Windows with `head`.
+        for os in [Os::Linux, Os::Windows] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = base(&dir);
+            let line = job_line(&JobLine {
+                out_cap: 2048,
+                ..job("c1", "printf '%3000s' '' | tr ' ' a; sleep 0.2; echo more")
+            });
+            let out = run_worker_no_gc_on(os, false, &b, &[line]);
+            assert_eq!(
+                text_of(&out),
+                format!("{}more\n", "a".repeat(3000)),
+                "{os:?}"
+            );
+            assert_eq!(exit_codes(&out), vec![0], "{os:?}");
+            let kept = std::fs::read_to_string(dir.path().join("run/c1.out")).unwrap();
+            assert_eq!(kept, "a".repeat(2048), "{os:?}");
+            // Only Windows has a head process whose pid attach follows.
+            let head_pid = dir.path().join("run/c1.out.pid").exists();
+            assert_eq!(head_pid, os == Os::Windows, "{os:?}");
+        }
+    }
+
+    #[test]
+    fn the_rc_file_holds_the_commands_exit_code() {
+        let cases = [
+            // The job's shell writes it from its EXIT trap: subshells and
+            // command substitutions don't, an external last command does.
+            ("x=$(echo a); (exit 3); sh -c 'exit 6'", 6, ""),
+            ("echo a; exit 4", 4, "a\n"),
+            ("false", 1, ""),
+            // Commands that could replace the shell or its trap get a
+            // subshell of their own.
+            ("exec sh -c 'exit 7'", 7, ""),
+            ("trap 'echo bye' EXIT; exit 5", 5, "bye\n"),
+        ];
+        for os in [Os::Linux, Os::Windows] {
+            for low in [false, true] {
+                for (cmd, rc, text) in cases {
+                    // A worker keeps only its last job's files.
+                    let dir = tempfile::tempdir().unwrap();
+                    let out =
+                        run_worker_no_gc_on(os, low, &base(&dir), &[job_line(&job("r1", cmd))]);
+                    assert_eq!(exit_codes(&out), vec![rc], "{os:?} {low} {cmd} {out}");
+                    let run = dir.path().join("run");
+                    let got = std::fs::read_to_string(run.join("r1.rc")).unwrap();
+                    assert_eq!(got, format!("{rc}\n"), "{os:?} {low} {cmd}");
+                    let kept = std::fs::read_to_string(run.join("r1.out")).unwrap();
+                    assert_eq!(kept, text, "{os:?} {low} {cmd}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_that_keeps_the_output_open_is_given_up_on() {
+        // setsid puts it out of reach of the job's group kill (once it has
+        // run: the job waits for that).
         let dir = tempfile::tempdir().unwrap();
-        let b = base(&dir);
-        let line = job_line(&JobLine {
-            out_cap: 10,
-            ..job(
-                "c1",
-                "printf '%s' 0123456789abcdefghij; sleep 0.2; echo more",
-            )
-        });
-        let out = run_worker_no_gc(&b, &[line]);
-        assert_eq!(text_of(&out), "0123456789abcdefghijmore\n", "{out}");
-        assert_eq!(exit_codes(&out), vec![0]);
-        let kept = std::fs::read_to_string(dir.path().join("run/c1.out")).unwrap();
-        assert_eq!(kept, "0123456789");
+        let start = std::time::Instant::now();
+        let out = run_worker(
+            &base(&dir),
+            &[
+                job_line(&job(
+                    "h1",
+                    "setsid sh -c ': > up; exec sleep 6' & until [ -e up ]; do sleep 0.01; done; echo first",
+                )),
+                job_line(&job("h2", "echo second")),
+            ],
+        );
+        let took = start.elapsed().as_secs_f64();
+        assert!(
+            (f64::from(TEE_WAIT_SECS) - 0.5..5.0).contains(&took),
+            "{took} {out}"
+        );
+        assert!(out.contains("still holds its output"), "{out}");
+        assert_eq!(text_of(&out).matches("second").count(), 1, "{out}");
+        assert_eq!(exit_codes(&out), vec![0, 0], "{out}");
+    }
+
+    /// Per-job cost of the worker script (`cargo test --release -- --ignored
+    /// --nocapture job_overhead`). Hosts without cargo: see the PR that
+    /// added it for running generated scripts with `lb each`.
+    #[test]
+    #[ignore]
+    fn job_overhead() {
+        const N: usize = 300;
+        for os in [Os::Linux, Os::Windows] {
+            let dir = tempfile::tempdir().unwrap();
+            let lines: Vec<String> = (0..N)
+                .map(|i| job_line(&job(&format!("j{i}"), "echo x")))
+                .collect();
+            let start = std::time::Instant::now();
+            let out = run_worker_with(os, true, &base(&dir), &lines);
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / N as f64;
+            assert_eq!(exit_codes(&out), vec![0; N]);
+            println!("{os:?} script: {ms:.2} ms per job");
+        }
     }
 
     #[test]
@@ -1944,7 +2112,9 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            [".busy", ".evicted", ".used", "busy", "default", "fresh"]
+            [
+                ".busy", ".evicted", ".fsz", ".used", "busy", "default", "fresh"
+            ]
         );
         assert!(jc.join(".busy/live").exists() && !jc.join(".busy/dead").exists());
         assert!(!jc.join(".used/gone").exists() && !jc.join(".used/old1").exists());
