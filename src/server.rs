@@ -505,7 +505,7 @@ enum Sig {
     Term,
 }
 
-/// Ctrl-C, and on Unix also SIGTERM (what systemd sends on stop/restart).
+/// Ctrl-C, and on Unix also SIGTERM.
 struct StopSignals {
     #[cfg(unix)]
     term: tokio::signal::unix::Signal,
