@@ -77,6 +77,11 @@ pub enum Cmd {
         after_help = "Examples:\n  lb serve\n  RUST_LOG=debug lb serve --config ./config.toml"
     )]
     Serve,
+    /// Restart the daemon, keeping running jobs; report which ones it picked back up.
+    #[command(
+        after_help = "Examples:\n  lb restart\n  lb restart --json\n\nUnder the systemd user service (`lb init`) it runs `systemctl --user restart loadbearer`,\nwhich keeps running jobs and the --secret values of queued ones, waits for the new daemon\nand lists the running jobs it couldn't pick back up. A unit from an older lb is refused\n(exit 78: run `lb init --keep-config`). A daemon run another way (`lb serve` in a\nterminal) isn't touched: it says what to do and exits 1."
+    )]
+    Restart,
     /// Run one job and stream its output; exits with the job's exit code.
     #[command(
         after_help = "Examples:\n  lb run -- 'cargo test --release'\n  lb run --here -- 'cargo test'          # your working tree, uncommitted changes included\n  lb run --repo https://github.com/me/app.git --rev main --requires cargo --timeout 30m -- 'cargo test'\n  lb run --detach --name nightly -- './bench.sh'"
@@ -557,7 +562,7 @@ impl From<ClientError> for Fail {
     }
 }
 
-type R<T> = Result<T, Fail>;
+pub(crate) type R<T> = Result<T, Fail>;
 
 pub struct Ctx {
     pub json: bool,
@@ -644,6 +649,7 @@ pub async fn run_cli(cli: Cli) -> i32 {
     let res = match cli.cmd {
         Cmd::Serve => serve(&ctx).await,
         Cmd::Init(a) => crate::init::run(&ctx, a).await,
+        Cmd::Restart => crate::restart::run(&ctx).await,
         Cmd::Run(a) => run(&ctx, a).await,
         Cmd::Batch(a) => batch(&ctx, a).await,
         Cmd::Shard(a) => shard(&ctx, a).await,
@@ -756,7 +762,7 @@ fn colab(ctx: &Ctx, c: ColabCmd) -> R<i32> {
                 );
             }
             println!(
-                "\nNext:\n  1. systemctl --user restart loadbearer\n  2. Open {} in Colab (File > Upload notebook) and pick a GPU or CPU runtime.\n  3. In Colab Secrets (key icon) add LB_COLAB = the output of `lb colab secret`, with notebook access on.\n  4. Run the cell, then: lb run --requires {} --gpus 1 -- nvidia-smi",
+                "\nNext:\n  1. lb restart\n  2. Open {} in Colab (File > Upload notebook) and pick a GPU or CPU runtime.\n  3. In Colab Secrets (key icon) add LB_COLAB = the output of `lb colab secret`, with notebook access on.\n  4. Run the cell, then: lb run --requires {} --gpus 1 -- nvidia-smi",
                 r.notebook.display(),
                 a.name
             );

@@ -58,6 +58,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_SNAPSHOT as usize + 1)),
         )
         .route("/hosts", get(hosts))
+        .route("/recovery", get(recovery))
         .route("/hosts/{name}/drain", post(drain))
         .route("/hosts/{name}/enable", post(enable))
         .layer(middleware::from_fn_with_state(d.clone(), auth))
@@ -146,11 +147,17 @@ async fn health(State(d): D) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "started_ms": d.started_ms,
         "hosts": d.cfg.hosts.len(),
         "state_dir": d.state_dir.display().to_string(),
         "state_dir_free_mb": disk.map(|x| x.0),
         "state_dir_total_mb": disk.map(|x| x.1),
     }))
+}
+
+async fn recovery(State(d): D) -> Json<crate::api::Recovery> {
+    Json(d.recovery())
 }
 
 async fn submit(State(d): D, Json(spec): Json<JobSpec>) -> Res<(StatusCode, Json<Job>)> {

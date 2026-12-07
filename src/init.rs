@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// The unit in the repo, embedded so a prebuilt binary can install it.
 pub const UNIT_TEMPLATE: &str = include_str!("../deploy/loadbearer.service");
-const UNIT_NAME: &str = "loadbearer";
+pub(crate) const UNIT_NAME: &str = "loadbearer";
 
 /// One `--host [NAME=]ALIAS[:OS]`.
 #[derive(Debug, Clone, PartialEq)]

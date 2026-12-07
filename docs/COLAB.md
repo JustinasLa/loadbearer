@@ -8,7 +8,7 @@ On the machine that runs the daemon:
 
 ```sh
 lb colab setup                      # keys, tunnel permission, [[host]] colab, notebook
-systemctl --user restart loadbearer
+lb restart                          # load the new [[host]]
 lb colab secret                     # copy this value (it holds private keys)
 ```
 

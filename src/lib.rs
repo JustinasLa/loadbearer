@@ -12,6 +12,7 @@ pub mod init;
 pub mod joblog;
 pub mod outfiles;
 pub mod probe;
+pub mod restart;
 pub mod scheduler;
 pub mod script;
 pub mod secretstore;
