@@ -1532,7 +1532,18 @@ async fn a_killed_daemon_leaves_no_repeated_or_missing_output() {
     s.retries = Some(0);
     let id = c.submit(&s).await.unwrap().id;
     let t = Instant::now();
-    while !log(&c, &id).await.contains("line 100\n") {
+    // Killed before it saved the job, the daemon would leave nothing to
+    // pick up: wait for jobs.json (saved every 2 s) to have it running.
+    let saved_running = || {
+        std::fs::read(dir.path().join("state/jobs.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<Job>>(&b).ok())
+            .is_some_and(|js| {
+                js.iter()
+                    .any(|j| j.id == id && j.state == JobState::Running)
+            })
+    };
+    while !saved_running() || !log(&c, &id).await.contains("line 100\n") {
         assert!(t.elapsed() < Duration::from_secs(20), "never got going");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
