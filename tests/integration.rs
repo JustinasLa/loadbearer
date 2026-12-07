@@ -2164,7 +2164,8 @@ async fn a_job_whose_host_stays_unreachable_after_a_restart_runs_elsewhere() {
         text.contains("requeued, using a retry; what is left of attempt 1 on away is stopped once away is back"),
         "{text}"
     );
-    assert!(text.ends_with("moved to h\n"), "{text}");
+    // (The cleanup on `away` may add its own lines after the output.)
+    assert!(text.contains("moved to h\n"), "{text}");
     // Without retries it ends instead.
     let done = wait_done(&c, "b6b6b6b6", 30).await;
     assert_eq!(done.state, JobState::Error, "{done:?}");
