@@ -234,6 +234,11 @@ pub struct Job {
     /// Host of the current or last attempt.
     pub host: Option<String>,
     pub attempts: u32,
+    /// Attempts that vanished from their host while the daemon was down
+    /// (the host rebooted, the job was killed) and were run again without
+    /// using one of the job's retries. At most `FREE_RESTART_RERUNS`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub restart_reruns: u32,
     #[serde(default)]
     pub hosts_tried: Vec<String>,
     /// GPU indices the current or last attempt held, numbered as the
@@ -256,6 +261,15 @@ pub struct Job {
     pub submitted_at: u64,
     pub started_at: Option<u64>,
     pub finished_at: Option<u64>,
+}
+
+/// How many times a job runs again after a daemon restart without using a
+/// retry (see `Job::restart_reruns`); later reruns use retries as usual, so
+/// a job whose host keeps rebooting with the daemon can't loop forever.
+pub const FREE_RESTART_RERUNS: u32 = 3;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Job {

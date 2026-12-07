@@ -1597,6 +1597,12 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
             println!("{}", job_summary(&j));
             println!("command: {}", j.spec.command);
             println!("attempts: {} ({})", j.attempts, j.hosts_tried.join(", "));
+            if j.restart_reruns > 0 {
+                println!(
+                    "restart reruns: {} (ran again after a daemon restart found it gone; not counted against --retries)",
+                    j.restart_reruns
+                );
+            }
             if j.spec.priority() != Priority::Normal {
                 println!("priority: {}", j.spec.priority().as_str());
             }

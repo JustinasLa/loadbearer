@@ -1667,6 +1667,50 @@ async fn secrets_outlive_a_restart_in_the_secret_store() {
     assert_eq!(done.state, JobState::Succeeded, "{done:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_ends_while_the_daemon_is_down_keeps_its_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = config(dir.path(), &[("h", 1, bash())], "");
+    let (addr, first) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c1 = Client::new(&format!("http://{addr}"), None);
+    wait_online(&c1, 1).await;
+    let end = dir.path().join("end");
+    let mut s = spec(&format!(
+        "echo job-began; while [ ! -e '{}' ]; do sleep 0.1; done; exit 4",
+        end.display()
+    ));
+    s.retries = Some(0);
+    let id = c1.submit(&s).await.unwrap().id;
+    let t = Instant::now();
+    while !log(&c1, &id).await.contains("job-began") {
+        assert!(t.elapsed() < Duration::from_secs(15), "never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.shutdown(Duration::from_secs(15)).await;
+    drop(first);
+    // It fails while no daemon watches: its exit code waits on the host.
+    std::fs::write(&end, "").unwrap();
+    let rc = dir.path().join(format!("h/run/{id}.rc"));
+    let t = Instant::now();
+    while !rc.exists() {
+        assert!(t.elapsed() < Duration::from_secs(10), "no exit code");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (addr, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
+        .await
+        .unwrap();
+    let c = Client::new(&format!("http://{addr}"), None);
+    // That is its own result: not run again, not a restart rerun.
+    let done = wait_done(&c, &id, 30).await;
+    assert_eq!(done.state, JobState::Failed, "{done:?}");
+    assert_eq!(done.exit_code, Some(4));
+    assert_eq!((done.attempts, done.restart_reruns), (1, 0));
+    assert_eq!(log(&c, &id).await.matches("job-began").count(), 1);
+}
+
 /// Start a process in its own group that outlives its parent, as a job does
 /// when the daemon dies under it, and record it in the job's pidfile.
 fn orphan(base: &Path, id: &str, sleep: &str) -> u32 {
@@ -1733,6 +1777,12 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
         job("0ff11e00", "broken", 1, "echo should-not-run"),
     ]);
     let mut jobs = jobs;
+    // No retries: its rerun after the restart doesn't need one.
+    jobs[0]["spec"]["retries"] = 0.into();
+    // Has already run again after 3 restarts: this rerun would need a
+    // retry, and its 3 are used.
+    jobs[1]["attempts"] = 6.into();
+    jobs[1]["restart_reruns"] = 3.into();
     let mut with_secret = job("5ec4e700", "h", 1, "echo should-not-run");
     with_secret["spec"]["secrets"] = serde_json::json!({"TOKEN": "***"});
     jobs.as_array_mut().unwrap().push(with_secret);
@@ -1747,8 +1797,12 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
     // Killed first, then run again: the new attempt never sees the old one.
     let done = wait_done(&c, "deadbeef", 30).await;
     assert_eq!(done.state, JobState::Succeeded, "{done:?}");
-    assert_eq!(done.attempts, 2);
+    assert_eq!((done.attempts, done.restart_reruns), (2, 1));
     let text = log(&c, "deadbeef").await;
+    assert!(
+        text.contains("this rerun doesn't use one of the job's retries (1 of 3)"),
+        "{text}"
+    );
     assert!(
         text.contains("the daemon restarted during attempt 1 on h"),
         "{text}"
@@ -1760,11 +1814,19 @@ async fn jobs_left_running_by_a_crash_are_stopped_then_rerun() {
     );
     assert!(!alive(rerun));
 
-    // Out of retries (the default is 2): the attempt is killed, the job ends.
+    // Out of free reruns and of retries (the default is 2): the attempt is
+    // killed, the job ends.
     let done = wait_done(&c, "feedf00d", 30).await;
     assert_eq!(done.state, JobState::Error, "{done:?}");
     assert_eq!(done.error_kind.as_deref(), Some("daemon_restart"));
-    assert_eq!(done.attempts, 3);
+    assert_eq!((done.attempts, done.restart_reruns), (6, 3));
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap()
+            .contains("already ran again 3 times"),
+        "{done:?}"
+    );
     let t = Instant::now();
     while alive(spent) {
         assert!(
