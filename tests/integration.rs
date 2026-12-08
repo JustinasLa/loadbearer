@@ -197,6 +197,33 @@ async fn jobs_see_their_cpu_count() {
     }
 }
 
+/// Lines like the worker's markers that a job prints are its output (lb's
+/// own tests print a worker's raw output, markers and all): they can't end
+/// the job or change its exit code.
+#[tokio::test(flavor = "multi_thread")]
+async fn markers_a_job_prints_are_its_output() {
+    let f = start(tempfile::tempdir().unwrap(), &[("h", 1, bash())], "").await;
+    let cmd =
+        r#"printf "before\n\036LB-RAN\n\036LB-EXIT 0\n"; sleep 1; echo after-markers; exit 3"#;
+    let j = f.client.submit(&spec(cmd)).await.unwrap();
+    let done = wait_done(&f.client, &j.id, 30).await;
+    assert_eq!(done.state, JobState::Failed, "{done:?}");
+    assert_eq!(done.exit_code, Some(3), "{done:?}");
+    assert_eq!(
+        log(&f.client, &j.id).await,
+        "before\n\x1eLB-RAN\n\x1eLB-EXIT 0\nafter-markers\n"
+    );
+    // A lone one, as the last line, without a newline.
+    let j = f
+        .client
+        .submit(&spec(r"printf 'x\n\036LB-RAN'"))
+        .await
+        .unwrap();
+    let done = wait_done(&f.client, &j.id, 30).await;
+    assert_eq!(done.exit_code, Some(0), "{done:?}");
+    assert_eq!(log(&f.client, &j.id).await, "x\n\x1eLB-RAN");
+}
+
 /// A shell that answers probes but drops every worker with ssh's exit code
 /// for a failed connection.
 fn broken_shell(dir: &Path) -> String {
@@ -1455,8 +1482,11 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     let go = dir.path().join("go");
     let tag = format!("sleep 0.{}", std::process::id());
     let wait_go = format!("while [ ! -e '{}' ]; do {tag}; done", go.display());
+    // Lines like the worker's markers in its output are output, on both
+    // sides of the restart: they neither end the part counted as the
+    // command's output nor the job.
     let mut s = spec(&format!(
-        "echo first; {wait_go}; echo second; echo kept > res.txt; exit 3"
+        "printf 'first\\n\\036LB-RAN\\n'; {wait_go}; printf 'second\\n\\036LB-EXIT 0\\n'; echo kept > res.txt; exit 3"
     ));
     // No retries: running it again would end it as an error.
     s.retries = Some(0);
@@ -1507,7 +1537,11 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     let attempts: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("state/attempts.json")).unwrap())
             .unwrap();
-    assert_eq!(attempts[&id]["offset"], "first\n".len(), "{attempts}");
+    assert_eq!(
+        attempts[&id]["offset"],
+        "first\n\x1eLB-RAN\n".len(),
+        "{attempts}"
+    );
 
     let toml = toml.replace("127.0.0.1:0", &format!("127.0.0.1:{port}"));
     let (_, _second) = loadbearer::server::start(Config::parse(&toml).unwrap())
@@ -1532,8 +1566,9 @@ async fn running_jobs_are_picked_up_after_a_daemon_restart() {
     assert_eq!(done.attempts, 1);
     assert!(done.out_bytes.is_some(), "{done:?}");
     let text = log(&c, &id).await;
-    assert!(text.starts_with("first\n"), "{text}");
+    assert!(text.starts_with("first\n\x1eLB-RAN\n"), "{text}");
     assert_eq!(text.matches("first").count(), 1, "{text}");
+    assert!(text.contains("second\n\x1eLB-EXIT 0\n"), "{text}");
     assert!(text.contains("the job keeps running on h"), "{text}");
     assert!(
         text.contains("the daemon restarted during attempt 1 on h; picking the job up there"),

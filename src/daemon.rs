@@ -2374,6 +2374,9 @@ impl Daemon {
             // The session's own connection attempt will fail and be reported.
             debug!(host = %cfg.name, "ssh master: {e:#}");
         }
+        // Each session's markers carry a nonce of its own, so a job's output
+        // can't pass for them (see `script`).
+        let nonce = script::new_nonce();
         let prelude = script::worker_script(&WorkerScript {
             host: &cfg.name,
             os: cfg.os,
@@ -2383,14 +2386,13 @@ impl Daemon {
             cache_max_kb: cfg.cache_max_kb(),
             snapshot_max_kb: self.cfg.snapshot_max_kb(),
             prune_mirrors_days: self.cfg.prune_mirrors_days,
+            nonce: &nonce,
         });
         let spawn = |launch: Launch| {
-            Session::spawn(transport::command(
-                &cfg,
-                &self.mux_dir(),
-                Mux::Job(mux),
-                launch,
-            ))
+            Session::spawn(
+                transport::command(&cfg, &self.mux_dir(), Mux::Job(mux), launch),
+                &nonce,
+            )
         };
 
         // Find out (once per host) how its shell takes job lines.
@@ -2402,7 +2404,7 @@ impl Daemon {
             match known {
                 Some(m) => m,
                 None => {
-                    let found = match self.detect(&cfg, mux, &prelude).await {
+                    let found = match self.detect(&cfg, mux, &prelude, &nonce).await {
                         Detect::Stream(launch, s) => {
                             sess = Some(*s);
                             ready = true;
@@ -2562,7 +2564,8 @@ impl Daemon {
 
     /// Try the ways of starting a streaming worker in turn. A worker passes
     /// if it reports ready and then answers a line sent a moment later.
-    async fn detect(&self, cfg: &HostConfig, mux: usize, prelude: &str) -> Detect {
+    /// `prelude` is the worker script, made with `nonce`.
+    async fn detect(&self, cfg: &HostConfig, mux: usize, prelude: &str, nonce: &str) -> Detect {
         let mut ways = vec![Launch::Plain];
         if cfg.os == crate::config::Os::Windows
             && !cfg.is_local()
@@ -2572,21 +2575,21 @@ impl Daemon {
         }
         for launch in ways {
             let cmd = transport::command(cfg, &self.mux_dir(), Mux::Job(mux), launch);
-            let mut s = match Session::spawn(cmd) {
+            let mut s = match Session::spawn(cmd, nonce) {
                 Ok(s) => s,
                 Err(e) => {
                     let failed = Outcome::failed(format!("cannot start transport: {e}"));
                     return Detect::Unreachable(failed);
                 }
             };
-            let nonce = format!("{:x}", now_ms());
+            let ping = format!("{:x}", now_ms());
             let passed = s.send(prelude).await.is_ok()
                 && s.wait_marker(WORKER_READY).await == Some(Marker::Ready)
                 && {
                     tokio::time::sleep(PING_SETTLE).await;
-                    s.send(&script::ping_line(&nonce)).await.is_ok()
+                    s.send(&script::ping_line(&ping)).await.is_ok()
                 }
-                && s.wait_marker(WORKER_PONG).await == Some(Marker::Pong(nonce));
+                && s.wait_marker(WORKER_PONG).await == Some(Marker::Pong(ping));
             if passed {
                 return Detect::Stream(launch, Box::new(s));
             }
