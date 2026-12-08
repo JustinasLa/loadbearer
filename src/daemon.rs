@@ -1795,6 +1795,7 @@ impl Daemon {
                         job.error =
                             Some("no eligible host had room before the queue timeout".into());
                         job.finished_at = Some(now);
+                        journal_error(job);
                         changed_ids.push(key.id);
                     } else {
                         let mut any_claim = false;
@@ -1936,6 +1937,24 @@ impl Daemon {
         self.bump();
     }
 
+    /// Something happened to a job that matters after its log is pruned (a
+    /// lost connection, a requeue, a failed cancel): note `reason` in its
+    /// log as an `[lb]` line and say the same in the daemon's journal.
+    fn event_locked(&self, inner: &mut Inner, id: &str, host: &str, lvl: Lvl, reason: &str) {
+        let attempt = inner.jobs.get(id).map_or(0, |j| j.attempts);
+        journal(lvl, id, host, attempt, reason);
+        self.note_locked(inner, id, &format!("[lb] {reason}\n"));
+    }
+
+    fn event(&self, id: &str, host: &str, lvl: Lvl, reason: &str) {
+        {
+            let mut inner = self.lock();
+            self.event_locked(&mut inner, id, host, lvl, reason);
+            inner.notify_job(id);
+        }
+        self.bump();
+    }
+
     fn grow(inner: &mut Inner, path: &Path, id: &str, n: usize) {
         match inner.log_len.get_mut(id) {
             Some(len) => *len += n as u64,
@@ -2016,10 +2035,8 @@ impl Daemon {
             )
         };
         if job.attempts > 1 {
-            self.note(
-                &id,
-                &format!("[lb] attempt {} on host {}\n", job.attempts, host.name),
-            );
+            let reason = format!("attempt {} on host {}", job.attempts, host.name);
+            self.event(&id, &host.name, Lvl::Info, &reason);
         }
         let mut env = Vec::new();
         if !job.gpu_ids.is_empty() {
@@ -2621,7 +2638,9 @@ impl Daemon {
                 }
                 _ = tokio::time::sleep_until(timeout_at.unwrap_or(far).into()), if timeout_at.is_some() && stop.is_none() => {
                     stop = Some(Stop::Timeout);
-                    self.note(&id, &format!("[lb] timed out after {}s\n", timeout_secs.unwrap_or(0)));
+                    let host = self.lock().hosts[hi].cfg.name.clone();
+                    let reason = format!("timed out after {}s", timeout_secs.unwrap_or(0));
+                    self.event(&id, &host, Lvl::Warn, &reason);
                     self.remote_cancel(hi, &id, true);
                     kill_at = Some(Instant::now() + KILL_GRACE);
                 }
@@ -2792,11 +2811,13 @@ impl Daemon {
         let d = self.clone();
         tokio::spawn(async move {
             let res = d.ctl_script(hi, &script, Duration::from_secs(30)).await;
-            let line = match res {
-                Ok(o) => format!("[lb] {} on {}\n", o.stdout.trim(), host.name),
-                Err(e) => format!("[lb] cancel on {} failed: {e:#}\n", host.name),
-            };
-            d.note(&id, &line);
+            match res {
+                Ok(o) => d.note(&id, &format!("[lb] {} on {}\n", o.stdout.trim(), host.name)),
+                Err(e) => {
+                    let reason = format!("cancel on {} failed: {e:#}", host.name);
+                    d.event(&id, &host.name, Lvl::Warn, &reason);
+                }
+            }
         });
     }
 
@@ -2861,7 +2882,16 @@ impl Daemon {
                 (Some(Stop::Cancel), _) => JobState::Cancelled,
                 (Some(Stop::Timeout), _) => JobState::TimedOut,
                 (_, Some(0)) => JobState::Succeeded,
-                (_, Some(_)) => JobState::Failed,
+                (_, Some(code)) => {
+                    if code == script::SETUP_FAILED && !o.ran {
+                        let why = format!(
+                            "setup failed on {} (exit {code}; the job's log says why)",
+                            host.cfg.name
+                        );
+                        journal(Lvl::Warn, id, &host.cfg.name, job.attempts, &why);
+                    }
+                    JobState::Failed
+                }
                 (None | Some(Stop::Detach), None) => {
                     let msg = if o.gone {
                         // Reconnected, but the job is gone (the host rebooted).
@@ -2875,9 +2905,12 @@ impl Daemon {
                         reprobe = true;
                         msg
                     };
+                    journal(Lvl::Warn, id, &host.cfg.name, job.attempts, &msg);
                     notes += &format!("[lb] {msg}\n");
                     if may_retry(job, retries_default) {
-                        notes += "[lb] requeued on another host\n";
+                        let requeued = "requeued on another host";
+                        journal(Lvl::Warn, id, &host.cfg.name, job.attempts, requeued);
+                        notes += &format!("[lb] {requeued}\n");
                         requeue = true;
                         JobState::Queued
                     } else {
@@ -2895,6 +2928,9 @@ impl Daemon {
             job.state = state;
             if state.is_done() {
                 job.finished_at = Some(now);
+            }
+            if state == JobState::Error {
+                journal_error(job);
             }
             if requeue {
                 inner.enqueue(id.to_string());
@@ -3180,13 +3216,11 @@ impl Daemon {
                             Ok(Err(e)) => format!("{e:#}"),
                             Err(_) => "timed out".into(),
                         };
-                        d.note(
-                            &id,
-                            &format!(
-                                "[lb] cannot stop the job on {} ({why}); it keeps running there and the daemon picks it up when it is back\n",
-                                host.name
-                            ),
+                        let reason = format!(
+                            "cannot stop the job on {} ({why}); it keeps running there and the daemon picks it up when it is back",
+                            host.name
                         );
+                        d.event(&id, &host.name, Lvl::Warn, &reason);
                     }
                 }
             });
@@ -3221,6 +3255,7 @@ impl Daemon {
             job.error_kind = Some("secrets_lost".into());
             job.error = Some(why.into());
             job.finished_at = Some(now_ms());
+            journal_error(job);
             format!("[lb] {why}\n")
         };
         self.note_locked(inner, id, &note);
@@ -3244,20 +3279,20 @@ impl Daemon {
             let host_name = job.host.clone().unwrap_or_default();
             let attempt = job.attempts;
             let hi = inner.hosts.iter().position(|h| h.cfg.name == host_name);
-            let note = format!(
-                "[lb] the daemon restarted during attempt {attempt} on {host_name}; picking the job up there\n"
+            let reason = format!(
+                "the daemon restarted during attempt {attempt} on {host_name}; picking the job up there"
             );
-            self.note_locked(&mut inner, &id, &note);
+            self.event_locked(&mut inner, &id, &host_name, Lvl::Info, &reason);
             inner.notify_job(&id);
             let rx = inner.stops.get(&id).map(|tx| tx.subscribe());
             (hi, host_name, rx)
         };
         self.bump();
         let (Some(hi), Some(stop_rx)) = (hi, stop_rx) else {
-            self.note(
-                &id,
-                &format!("[lb] host {host_name:?} is no longer configured; cannot pick the job up or stop it there\n"),
+            let reason = format!(
+                "host {host_name:?} is no longer configured; cannot pick the job up or stop it there"
             );
+            self.event(&id, &host_name, Lvl::Warn, &reason);
             self.rerun_after_restart(&id, None, false).await;
             return;
         };
@@ -3284,11 +3319,12 @@ impl Daemon {
                 job.reconnecting_since = Some(now_ms());
                 inner.dirty = true;
             }
-            let note = format!(
-                "[lb] {msg}; the job may still be running there: reconnecting for up to {}s (`lb cancel {id}` gives up on it)\n",
+            let reason = format!(
+                "{msg}; the job may still be running there: reconnecting for up to {}s (`lb cancel {id}` gives up on it)",
                 self.cfg.reconnect_secs
             );
-            self.note_locked(inner, id, &note);
+            let host = inner.hosts[hi].cfg.name.clone();
+            self.event_locked(inner, id, &host, Lvl::Warn, &reason);
             inner.notify_job(id);
         }
         self.bump();
@@ -3373,13 +3409,11 @@ impl Daemon {
             if o.gone {
                 match last {
                     None => {
-                        self.note(
-                            id,
-                            &format!(
-                                "[lb] nothing of attempt {} is left on {host_name} to pick up\n",
-                                job.attempts
-                            ),
+                        let reason = format!(
+                            "nothing of attempt {} is left on {host_name} to pick up",
+                            job.attempts
                         );
+                        self.event(id, &host_name, Lvl::Info, &reason);
                         self.rerun_after_restart(id, Some(hi), false).await;
                     }
                     // A lost connection after all: run it again.
@@ -3424,12 +3458,10 @@ impl Daemon {
                     ),
                     None => format!("until it answers, at least every {}s", max_pause.as_secs()),
                 };
-                self.note(
-                    id,
-                    &format!(
-                        "[lb] cannot reach {host_name} to pick the job up ({why}); trying again {until} (`lb cancel {id}` gives up on it)\n"
-                    ),
+                let reason = format!(
+                    "cannot reach {host_name} to pick the job up ({why}); trying again {until} (`lb cancel {id}` gives up on it)"
                 );
+                self.event(id, &host_name, Lvl::Warn, &reason);
             }
             let until_ms = give_up_at.map(|end| {
                 now_ms() + end.saturating_duration_since(Instant::now()).as_millis() as u64
@@ -3440,27 +3472,23 @@ impl Daemon {
                 && let Some(end) = give_up_at
                 && Instant::now() >= end
             {
-                self.note(
-                    id,
-                    &format!(
-                        "[lb] {host_name} stayed unreachable for {} after the daemon restarted; giving up on attempt {} there\n",
-                        fmt_span(self.cfg.unreachable_grace_secs),
-                        job.attempts
-                    ),
+                let reason = format!(
+                    "{host_name} stayed unreachable for {} after the daemon restarted; giving up on attempt {} there",
+                    fmt_span(self.cfg.unreachable_grace_secs),
+                    job.attempts
                 );
+                self.event(id, &host_name, Lvl::Warn, &reason);
                 self.rerun_after_restart(id, Some(hi), true).await;
                 return;
             }
             if let Some(end) = give_up_at
                 && Instant::now() >= end
             {
-                self.note(
-                    id,
-                    &format!(
-                        "[lb] {host_name} stayed unreachable for {}s; giving up on attempt {} there\n",
-                        self.cfg.reconnect_secs, job.attempts
-                    ),
+                let reason = format!(
+                    "{host_name} stayed unreachable for {}s; giving up on attempt {} there",
+                    self.cfg.reconnect_secs, job.attempts
                 );
+                self.event(id, &host_name, Lvl::Warn, &reason);
                 // A lost connection: run it again (if it may), and kill what
                 // is left there once the host is back.
                 let o = last.take().unwrap_or_default();
@@ -3497,10 +3525,11 @@ impl Daemon {
     /// killed once the host is back.
     fn give_up_reattach(self: &Arc<Self>, id: &str, hi: usize, stop: Stop, timeout: Option<u64>) {
         match stop {
-            Stop::Timeout => self.note(
-                id,
-                &format!("[lb] timed out after {}s\n", timeout.unwrap_or(0)),
-            ),
+            Stop::Timeout => {
+                let host = self.lock().hosts[hi].cfg.name.clone();
+                let reason = format!("timed out after {}s", timeout.unwrap_or(0));
+                self.event(id, &host, Lvl::Warn, &reason);
+            }
             Stop::Cancel => self.note(id, "[lb] cancel requested\n"),
             Stop::Detach => {}
         }
@@ -3650,13 +3679,13 @@ impl Daemon {
                             Ok(o) => last_line(o.stderr.trim()).to_string(),
                             Err(e) => format!("{e:#}"),
                         };
-                        self.note_if_known(
-                            id,
-                            &format!(
-                                "[lb] cannot reach {} to stop what is left of the job ({why}); retrying\n",
-                                host.name
-                            ),
+                        let reason = format!(
+                            "cannot reach {} to stop what is left of the job ({why}); retrying",
+                            host.name
                         );
+                        let attempt = self.lock().jobs.get(id).map_or(0, |j| j.attempts);
+                        journal(Lvl::Warn, id, &host.name, attempt, &reason);
+                        self.note_if_known(id, &format!("[lb] {reason}\n"));
                     }
                     if self.lock().stopping {
                         return false;
@@ -3696,18 +3725,15 @@ impl Daemon {
                 Ok(o) if o.stdout.contains("lb-cancel ") => {
                     self.note(id, &format!("[lb] {} on {}\n", o.stdout.trim(), host.name));
                 }
-                Ok(o) => self.note(
-                    id,
-                    &format!(
-                        "[lb] cleanup on {} failed: {}\n",
-                        host.name,
-                        last_line(o.stderr.trim())
-                    ),
-                ),
-                Err(e) => self.note(
-                    id,
-                    &format!("[lb] cleanup on {} failed: {e:#}\n", host.name),
-                ),
+                Ok(o) => {
+                    let why = last_line(o.stderr.trim());
+                    let reason = format!("cleanup on {} failed: {why}", host.name);
+                    self.event(id, &host.name, Lvl::Warn, &reason);
+                }
+                Err(e) => {
+                    let reason = format!("cleanup on {} failed: {e:#}", host.name);
+                    self.event(id, &host.name, Lvl::Warn, &reason);
+                }
             }
         }
         let mut guard = self.lock();
@@ -3765,27 +3791,32 @@ impl Daemon {
                 _ => (kind, why),
             },
         );
-        let (note, state) = match blocker {
+        let (reason, lvl, state) = match blocker {
             None => {
                 job.state = JobState::Queued;
                 let reruns = job.restart_reruns;
                 inner.enqueue(id.to_string());
-                let note = if let Some(host) = &left_on {
+                let reason = if let Some(host) = &left_on {
                     format!(
-                        "[lb] requeued, using a retry; what is left of attempt {attempt} on {host} is stopped once {host} is back, and the job doesn't run there before that\n"
+                        "requeued, using a retry; what is left of attempt {attempt} on {host} is stopped once {host} is back, and the job doesn't run there before that"
                     )
                 } else if in_setup {
-                    "[lb] requeued after the daemon restart\n".to_string()
+                    "requeued after the daemon restart".to_string()
                 } else if free {
                     format!(
-                        "[lb] requeued after the daemon restart; this rerun doesn't use one of the job's retries ({reruns} of {FREE_RESTART_RERUNS})\n"
+                        "requeued after the daemon restart; this rerun doesn't use one of the job's retries ({reruns} of {FREE_RESTART_RERUNS})"
                     )
                 } else {
                     format!(
-                        "[lb] requeued after the daemon restart; the job already ran again {FREE_RESTART_RERUNS} times after restarts, so this rerun uses a retry\n"
+                        "requeued after the daemon restart; the job already ran again {FREE_RESTART_RERUNS} times after restarts, so this rerun uses a retry"
                     )
                 };
-                (note, RecoverState::Rerun)
+                let lvl = if left_on.is_some() || (!free && !in_setup) {
+                    Lvl::Warn
+                } else {
+                    Lvl::Info
+                };
+                (reason, Some(lvl), RecoverState::Rerun)
             }
             Some((kind, why)) => {
                 if free {
@@ -3795,11 +3826,20 @@ impl Daemon {
                 job.error_kind = Some(kind.into());
                 job.error = Some(why.clone());
                 job.finished_at = Some(now_ms());
-                (format!("[lb] {why}\n"), RecoverState::Lost)
+                journal_error(job);
+                (why, None, RecoverState::Lost)
             }
         };
         set_recovery(inner, id, state);
-        self.note_locked(inner, id, &note);
+        match lvl {
+            // Its host is the one the job last ran on, if any.
+            Some(lvl) => {
+                let host = hi.map(|hi| inner.hosts[hi].cfg.name.clone());
+                let host = host.as_deref().unwrap_or("-");
+                self.event_locked(inner, id, host, lvl, &reason);
+            }
+            None => self.note_locked(inner, id, &format!("[lb] {reason}\n")),
+        }
         inner.dirty = true;
         inner.notify_job(id);
         drop(guard);
@@ -4271,6 +4311,7 @@ fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets, secrets_los
                 job.error_kind = Some("secrets_lost".into());
                 job.error = Some(secrets_lost.into());
                 job.finished_at = Some(now_ms());
+                journal_error(&job);
             }
             JobState::Queued => queue_it = true,
             JobState::Running => {
@@ -4507,6 +4548,34 @@ pub fn is_relative_path(p: &str) -> bool {
         && !p.starts_with('/')
         && !p.contains(['\\', ':', '\0', '\n'])
         && p.split('/').all(|c| c != "..")
+}
+
+/// How loud a job event is in the daemon's journal.
+#[derive(Clone, Copy)]
+enum Lvl {
+    Info,
+    Warn,
+}
+
+/// One line in the daemon's journal about a job. Only for the unusual (not
+/// each start or success), so a busy daemon's journal stays readable.
+fn journal(lvl: Lvl, id: &str, host: &str, attempt: u32, reason: &str) {
+    match lvl {
+        Lvl::Info => info!(job = %id, host = %host, attempt, reason, "job event"),
+        Lvl::Warn => warn!(job = %id, host = %host, attempt, reason, "job event"),
+    }
+}
+
+/// A job just ended in `error`: say so in the journal, with why.
+fn journal_error(job: &Job) {
+    warn!(
+        job = %job.id,
+        host = %job.host.as_deref().unwrap_or("-"),
+        attempt = job.attempts,
+        kind = job.error_kind.as_deref().unwrap_or(""),
+        reason = job.error.as_deref().unwrap_or(""),
+        "job ended in error"
+    );
 }
 
 /// What the daemon says when it loses the connection an attempt ran on.
