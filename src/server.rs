@@ -1,8 +1,8 @@
 //! HTTP JSON API served by `lb serve`.
 
 use crate::api::{
-    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION, HostInfo, Job,
-    JobSpec, MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
+    ApiError, HDR_BASE, HDR_BUILD, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION,
+    HostInfo, Job, JobSpec, MAX_WAIT_MS, WatchRequest, WatchResponse, WatchUpdate,
 };
 use crate::config::Config;
 use crate::daemon::{ApiErr, Daemon, Shutdown};
@@ -68,10 +68,15 @@ pub fn router(d: Arc<Daemon>) -> Router {
 }
 
 async fn version_header(mut resp: Response) -> Response {
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         HDR_VERSION,
-        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        HeaderValue::from_static(crate::version::SEMVER),
     );
+    let unknown = HeaderValue::from_static(crate::version::UNKNOWN);
+    // `LB_BUILD` set by hand at build time could hold anything.
+    let build = crate::version::BUILD.map_or(Ok(unknown.clone()), HeaderValue::from_str);
+    h.insert(HDR_BUILD, build.unwrap_or(unknown));
     resp
 }
 
@@ -147,7 +152,8 @@ async fn health(State(d): D) -> Json<serde_json::Value> {
     let (secret_store, secret_store_detail) = d.secret_store_status();
     Json(serde_json::json!({
         "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::version::SEMVER,
+        "build": crate::version::BUILD,
         "pid": std::process::id(),
         "started_ms": d.started_ms,
         "hosts": d.cfg.hosts.len(),

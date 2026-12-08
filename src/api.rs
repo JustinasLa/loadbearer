@@ -515,6 +515,8 @@ pub const HDR_BASE: &str = "x-lb-base";
 /// On every daemon answer: the daemon's version, so `lb` can warn when it
 /// talks to a daemon from another release.
 pub const HDR_VERSION: &str = "x-lb-version";
+/// The daemon's build (git commit, see `version::BUILD`), or `unknown`.
+pub const HDR_BUILD: &str = "x-lb-build";
 /// Longest a request may ask the daemon to wait for news.
 pub const MAX_WAIT_MS: u64 = 25_000;
 

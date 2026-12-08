@@ -1,9 +1,10 @@
 //! HTTP client for the daemon API, used by the CLI.
 
 use crate::api::{
-    ApiError, HDR_BASE, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION, HostInfo, Job,
-    JobSpec, MAX_WAIT_MS, WatchItem, WatchRequest, WatchResponse,
+    ApiError, HDR_BASE, HDR_BUILD, HDR_DONE, HDR_HOST, HDR_NEXT_OFFSET, HDR_STATE, HDR_VERSION,
+    HostInfo, Job, JobSpec, MAX_WAIT_MS, WatchItem, WatchRequest, WatchResponse,
 };
+use crate::version::Build;
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,31 +26,26 @@ pub fn quiet_version_warning() {
     VERSION_NOTED.store(true, Ordering::Relaxed);
 }
 
-/// The warning to print when the daemon runs another version than this `lb`.
-pub fn version_warning(daemon: &str) -> Option<String> {
-    let mine = env!("CARGO_PKG_VERSION");
-    (daemon != mine).then(|| {
-        format!(
-            "lb: warning: daemon is {daemon}, lb is {mine}: restart the daemon \
-             (`lb restart`) so both run the same version"
-        )
+/// The warning to print when the daemon runs another build than this `lb`:
+/// another version, or the same version from another git commit.
+pub fn version_warning(daemon: &str, build: Build) -> Option<String> {
+    crate::version::mismatch(daemon, build).map(|m| {
+        format!("lb: warning: {m}: restart the daemon (`lb restart`) so both run the same build")
     })
 }
 
 /// Warn once on stderr when the daemon that answered `resp` runs another
-/// version. Daemons older than the version header send none and are skipped.
+/// build. Daemons older than the version header send none and are skipped;
+/// ones older than the build header count as another build.
 fn note_version(resp: &reqwest::Response) {
     if VERSION_NOTED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(v) = resp
-        .headers()
-        .get(HDR_VERSION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+    let Some(v) = header(HDR_VERSION) else {
         return;
     };
-    if let Some(w) = version_warning(v)
+    if let Some(w) = version_warning(v, Build::from_header(header(HDR_BUILD)))
         && !VERSION_NOTED.swap(true, Ordering::Relaxed)
     {
         eprintln!("{w}");
@@ -461,16 +457,23 @@ fn root_cause(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::version_warning;
+    use crate::version::{BUILD, Build, SEMVER, VERSION};
 
     #[test]
-    fn warns_only_on_another_version() {
-        assert_eq!(version_warning(env!("CARGO_PKG_VERSION")), None);
-        let w = version_warning("0.0.1").unwrap();
+    fn warns_only_on_another_build() {
+        assert_eq!(version_warning(SEMVER, Build::from_header(BUILD)), None);
+        let w = version_warning("0.0.1", Build::Unknown).unwrap();
         assert!(
-            w.contains("daemon is 0.0.1")
-                && w.contains(concat!("lb is ", env!("CARGO_PKG_VERSION")))
+            w.contains("daemon is 0.0.1,")
+                && w.contains(&format!("lb is {VERSION}:"))
                 && w.contains("`lb restart`"),
             "{w}"
         );
+        // Same version, another commit.
+        let w = version_warning(SEMVER, Build::Known("0000000"));
+        assert_eq!(w.is_some(), BUILD.is_some(), "{w:?}");
+        if let Some(w) = w {
+            assert!(w.contains(&format!("daemon is {SEMVER} (0000000)")), "{w}");
+        }
     }
 }

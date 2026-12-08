@@ -267,7 +267,23 @@ async fn token_is_enforced() {
             "{path} {}",
             r.status()
         );
+        // And which build, so two builds of one version are told apart.
+        let b = r.headers().get(loadbearer::api::HDR_BUILD);
+        assert_eq!(
+            b.and_then(|v| v.to_str().ok()),
+            Some(loadbearer::version::BUILD.unwrap_or(loadbearer::version::UNKNOWN)),
+            "{path}"
+        );
     }
+    let h = anon.health().await.unwrap();
+    assert_eq!(h["build"].as_str(), loadbearer::version::BUILD, "{h}");
+    assert_eq!(
+        loadbearer::version::mismatch(
+            h["version"].as_str().unwrap(),
+            loadbearer::version::Build::from_health(&h)
+        ),
+        None
+    );
 }
 
 /// Without a token, a request whose Host is a domain name (a web page that

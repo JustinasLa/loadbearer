@@ -70,6 +70,9 @@ struct Report {
     via: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+    /// The new daemon's git commit, when it reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
     /// The jobs that were running when the old daemon stopped.
     jobs: Vec<RecoveredJob>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,7 @@ pub async fn run(ctx: &Ctx) -> R<i32> {
                     restarted: false,
                     via: "manual",
                     version: None,
+                    build: None,
                     jobs: Vec::new(),
                     fix: Some(fix),
                 });
@@ -152,13 +156,17 @@ pub async fn run(ctx: &Ctx) -> R<i32> {
         ));
     }
 
-    let version = wait_for_new_daemon(&c, old_pid, old_started).await?;
+    let h = wait_for_new_daemon(&c, old_pid, old_started).await?;
+    let version = h["version"].as_str().map(String::from);
+    let build = h["build"].as_str().map(String::from);
     let jobs = wait_for_pickups(&c).await;
-    let mine = env!("CARGO_PKG_VERSION");
-    let fix = (version.as_deref() != Some(mine)).then(|| {
+    let fix = crate::version::mismatch(
+        version.as_deref().unwrap_or("?"),
+        crate::version::Build::from_health(&h),
+    )
+    .map(|m| {
         format!(
-            "the daemon runs lb {}, this is lb {mine}: the unit starts another lb binary. `lb init --keep-config` points it at this one",
-            version.as_deref().unwrap_or("?")
+            "{m}: the unit starts another lb binary. `lb init --keep-config` points it at this one"
         )
     });
     if ctx.json {
@@ -166,6 +174,7 @@ pub async fn run(ctx: &Ctx) -> R<i32> {
             restarted: true,
             via: "systemd",
             version,
+            build,
             jobs,
             fix,
         });
@@ -178,12 +187,13 @@ pub async fn run(ctx: &Ctx) -> R<i32> {
     Ok(exit::OK)
 }
 
-/// Wait until a daemon other than the old one answers. Returns its version.
+/// Wait until a daemon other than the old one answers. Returns its
+/// `/health`.
 async fn wait_for_new_daemon(
     c: &Client,
     old_pid: Option<u64>,
     old_started: Option<u64>,
-) -> R<Option<String>> {
+) -> R<serde_json::Value> {
     let give_up = Instant::now() + COME_BACK;
     loop {
         if let Ok(h) = c.health().await {
@@ -193,7 +203,7 @@ async fn wait_for_new_daemon(
             let same = old_started.is_some_and(|s| h["started_ms"].as_u64() == Some(s))
                 && old_pid.is_some_and(|p| h["pid"].as_u64() == Some(p));
             if !same {
-                return Ok(h["version"].as_str().map(String::from));
+                return Ok(h);
             }
         }
         if Instant::now() > give_up {
