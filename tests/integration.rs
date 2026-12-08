@@ -210,8 +210,43 @@ fn broken_shell(dir: &Path) -> String {
     format!("bash {}", p.display())
 }
 
+/// What the daemon logs (its journal under systemd), from every test in
+/// this binary: look for one job's lines with `job=ID`.
+static JOURNAL: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+struct JournalWriter;
+
+impl std::io::Write for JournalWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        JOURNAL.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Start capturing the daemon's log, and return the lines about job `id`.
+fn journal(id: &str) -> Vec<String> {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("loadbearer=info")
+            .with_ansi(false)
+            .with_writer(|| JournalWriter)
+            .try_init();
+    });
+    let needle = format!("job={id} ");
+    String::from_utf8_lossy(&JOURNAL.lock().unwrap())
+        .lines()
+        .filter(|l| l.contains(&needle))
+        .map(str::to_string)
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transport_failure_requeues_on_healthy_host() {
+    journal("");
     let dir = tempfile::tempdir().unwrap();
     let broken = broken_shell(dir.path());
     let f = start(dir, &[("broken", 4, broken), ("good", 1, bash())], "").await;
@@ -228,6 +263,31 @@ async fn transport_failure_requeues_on_healthy_host() {
     let text = log(&f.client, &j.id).await;
     assert!(text.contains("lost connection to broken"), "{text}");
     assert!(text.contains("hello from good"), "{text}");
+    // The journal says the same, so it outlives the job's log.
+    let lines = journal(&j.id);
+    let lost_reason = text
+        .lines()
+        .find(|l| l.starts_with("[lb] lost connection to broken"))
+        .unwrap();
+    let want = format!("host=broken attempt=1 reason={:?}", &lost_reason[5..]);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" WARN ") && l.contains(&want)),
+        "{want} in {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("reason=\"requeued on another host\"")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" INFO ") && l.contains("attempt 2 on host good")),
+        "{lines:#?}"
+    );
 
     // With no retries the job ends as a transport error.
     let mut s = spec("true");
@@ -237,6 +297,13 @@ async fn transport_failure_requeues_on_healthy_host() {
     let done = wait_done(&f.client, &j.id, 30).await;
     assert_eq!(done.state, JobState::Error);
     assert_eq!(done.error_kind.as_deref(), Some("transport"));
+    let lines = journal(&j.id);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("job ended in error") && l.contains("kind=\"transport\"")),
+        "{lines:#?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
