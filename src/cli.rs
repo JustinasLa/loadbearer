@@ -43,7 +43,7 @@ Agents: run `lb guide` for the full cheat sheet (recipes, exit codes, JSON shape
 #[derive(Parser, Debug)]
 #[command(
     name = "lb",
-    version,
+    version = crate::version::VERSION,
     about = "loadbearer: run CI jobs and simulations across your machines over SSH, split by capacity",
     after_help = EX_MAIN,
     arg_required_else_help = true

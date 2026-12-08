@@ -20,4 +20,5 @@ pub mod server;
 pub mod snapshot;
 pub mod stopkind;
 pub mod transport;
+pub mod version;
 pub mod worker;

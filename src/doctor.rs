@@ -53,6 +53,34 @@ fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
+/// Whether the daemon runs this build of lb: the same version and git
+/// commit, and (when it runs on this machine) not a binary that was
+/// replaced after it started.
+fn version_check(h: &serde_json::Value, base: &str) -> Check {
+    use crate::version::{Build, VERSION, describe, mismatch, stale_daemon};
+    let v = h["version"].as_str().unwrap_or("?");
+    let build = Build::from_health(h);
+    let differs = mismatch(v, build).is_some();
+    let stale = match (h["pid"].as_u64(), h["started_ms"].as_u64()) {
+        (Some(pid), Some(started)) if crate::version::is_local_url(base) => {
+            stale_daemon(pid, started)
+        }
+        _ => None,
+    };
+    let mut detail = format!("lb {VERSION}, daemon {}", describe(v, build));
+    if let Some(s) = &stale {
+        detail = format!("{detail}; {}", s.describe());
+    }
+    let unit = std::fs::read_to_string(unit_path()).ok();
+    let me = std::env::current_exe().ok();
+    check(
+        "version",
+        !differs && stale.is_none(),
+        detail,
+        Some(crate::version::restart_fix(unit.as_deref(), me.as_deref())),
+    )
+}
+
 pub fn unit_path() -> PathBuf {
     crate::config::home_dir().join(".config/systemd/user/loadbearer.service")
 }
@@ -251,16 +279,7 @@ pub async fn checks(ctx: &Ctx) -> Vec<Check> {
                     format!("{} (version {v})", c.base()),
                     None,
                 ));
-                let mine = env!("CARGO_PKG_VERSION");
-                checks.push(check(
-                    "version",
-                    v == mine,
-                    format!("lb {mine}, daemon {v}"),
-                    Some(
-                        "lb restart  # the daemon keeps running the old binary until restarted"
-                            .into(),
-                    ),
-                ));
+                checks.push(version_check(&h, c.base()));
                 // Whether queued --secret jobs outlive a restart. Run by
                 // hand (`none`) is a choice; under systemd without the store
                 // (`unavailable`) is a fault.
