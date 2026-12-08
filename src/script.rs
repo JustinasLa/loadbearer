@@ -10,11 +10,19 @@
 //!
 //! Everything sent to a worker is plain ASCII: on Windows hosts whose ssh
 //! default shell is PowerShell the lines pass through a text pipeline.
+//!
+//! The job's output and the worker's markers share the worker's stdout, so
+//! every marker carries the session's nonce (`\x1eLB:<nonce>-EXIT 0`): a
+//! random value the daemon makes for each worker session and that jobs
+//! don't see. Anything else, a marker a job printed included (lb's own tests
+//! print a worker's raw output), is the job's output.
 
 use crate::config::Os;
 
-/// Record separator: starts every marker line so it can't clash with output.
+/// Record separator: starts every marker.
 pub const MARK: u8 = 0x1e;
+/// Hex digits in a session's nonce.
+const NONCE_LEN: usize = 16;
 /// Exit code reported when setup (mkdir, git) fails before the command runs.
 pub const SETUP_FAILED: i32 = 125;
 /// Work dirs a worker creates per `mkdir`, and jobs it finishes per `rm`.
@@ -63,6 +71,9 @@ pub struct WorkerScript<'a> {
     pub snapshot_max_kb: u64,
     /// Delete `--repo` mirrors no job has used for this many days (0: never).
     pub prune_mirrors_days: u32,
+    /// The session's nonce (`new_nonce`): every marker the worker prints
+    /// carries it.
+    pub nonce: &'a str,
 }
 
 /// One job for a worker.
@@ -296,7 +307,12 @@ const LOCK_FN: &str = r#"lb_lock() {
 
 /// The script a worker runs: setup, then a loop that takes one line per job.
 pub fn worker_script(p: &WorkerScript) -> String {
-    let mut s = String::from("main() {\n");
+    // Set outside `main`, whose body a job could print, and unset in the
+    // job's subshell.
+    let mut s = format!(
+        "lb_mk={}\nmain() {{\n",
+        ansi_quote(&String::from_utf8_lossy(&marker_prefix(p.nonce)))
+    );
     s += &format!(
         "lb_base={}\nlb_host={}\nlb_wid={}\n",
         sh_path(p.base_dir),
@@ -502,9 +518,9 @@ lb_recv() {
   if [ -z "$lb_push" ]; then
     [ -r "$lb_store/lb-last-$lb_scope" ] && read -r lb_have < "$lb_store/lb-last-$lb_scope"
     if [ -n "$lb_have" ] && [ -f "$lb_store/refs/lb/$lb_have" ]; then
-      printf '\036LB-NEED %s %s\n' "$lb_snap" "$lb_have"
+      printf '%sNEED %s %s\n' "$lb_mk" "$lb_snap" "$lb_have"
     else
-      printf '\036LB-NEED %s\n' "$lb_snap"
+      printf '%sNEED %s\n' "$lb_mk" "$lb_snap"
     fi
   fi
   IFS= read -r lb_len || { lb_fail "no snapshot data"; return; }
@@ -579,13 +595,13 @@ lb_collect() (
   fi
   lb_err="$lb_run/$lb_id.tarerr"
   if command -v gzip >/dev/null 2>&1; then
-    printf '\036LB-OUT-BEGIN gz\n'
-    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | gzip -1 | base64 -w @OUT_LINE@ | awk '{print "\036LB-D " $0}'
-    printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+    printf '%sOUT-BEGIN gz\n' "$lb_mk"
+    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | gzip -1 | base64 -w @OUT_LINE@ | awk -v mk="$lb_mk" '{print mk "D " $0}'
+    printf '%sOUT-END %s\n' "$lb_mk" "${PIPESTATUS[0]}"
   else
-    printf '\036LB-OUT-BEGIN\n'
-    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | base64 -w @OUT_LINE@ | awk '{print "\036LB-D " $0}'
-    printf '\036LB-OUT-END %s\n' "${PIPESTATUS[0]}"
+    printf '%sOUT-BEGIN\n' "$lb_mk"
+    tar -chf - -- "${lb_m[@]}" 2>"$lb_err" | base64 -w @OUT_LINE@ | awk -v mk="$lb_mk" '{print mk "D " $0}'
+    printf '%sOUT-END %s\n' "$lb_mk" "${PIPESTATUS[0]}"
   fi
   cat "$lb_err" 2>/dev/null; rm -f "$lb_err"
 )
@@ -594,7 +610,7 @@ lb_job() {
   lb_cancel="$lb_run/$lb_id.cancel"
   lb_out="$lb_run/$lb_id.out"
   lb_rcf="$lb_run/$lb_id.rc"
-  printf '\036LB-START\n'
+  printf '%sSTART\n' "$lb_mk"
   [ "${#lb_pool[@]}" -gt 0 ] || lb_mkpool
   lb_work=${lb_pool[0]}
   lb_pool=("${lb_pool[@]:1}")
@@ -620,7 +636,7 @@ lb_job() {
   lb_c=("$lb_out".[1-9]*)
   if [ -e "$lb_rcf" ] || [ -e "$lb_out.pid" ] || [ -e "${lb_c[0]}" ]; then rm -f "$lb_rcf" "$lb_out.pid" "$lb_out".[1-9]*; fi
   : > "$lb_out.0" || { lb_fail "cannot create $lb_out.0"; return; }
-  printf '\036LB-RUN\n'
+  printf '%sRUN\n' "$lb_mk"
   # tee copies the output to the worker's stdout and to lb_keep, which
   # keeps it on the host. Their own stdout (fd 9 for tee once it runs) is a
   # pipe that nothing writes to: read sees it close when both are done.
@@ -633,6 +649,7 @@ lb_job() {
   exec {lb_tfd}>&"${lb_co[1]}" {lb_dfd}<&"${lb_co[0]}" {lb_co[1]}>&- {lb_co[0]}<&- {lb_o}>&-
   set -m
   (
+    unset lb_mk
     cd "$lb_cd" || { echo "loadbearer: cannot cd to $lb_cd"; exit @SETUP_FAILED@; }
     export LB_JOB_ID="$lb_id" LB_HOST="$lb_host" LB_SHARD="$lb_shard" LB_SHARDS="$lb_shards" LB_CPUS="$lb_cpus" LB_CACHE="$lb_cdir"
     eval "$lb_env"
@@ -660,7 +677,7 @@ lb_job() {
   lb_killgrp "$lb_pid"
   lb_held=
   lb_teedone
-  printf '\036LB-RAN\n'
+  printf '%sRAN\n' "$lb_mk"
   lb_held_note
   echo "$lb_id" 2>/dev/null > "$lb_jc/.used/$lb_scope"
   echo "- $$" 2>/dev/null > "$lb_jc/.busy/$lb_wid"
@@ -700,7 +717,7 @@ lb_send() {
     done
     [ -n "$lb_lo" ] || return 0
     if [ "$lb_off" -lt $((lb_lo * lb_seg)) ]; then
-      printf '\036LB-SKIP %d\n' $((lb_lo * lb_seg - lb_off))
+      printf '%sSKIP %d\n' "$lb_mk" $((lb_lo * lb_seg - lb_off))
       lb_off=$((lb_lo * lb_seg))
     fi
     lb_k=$((lb_off / lb_seg)) lb_p=$((lb_off % lb_seg))
@@ -839,7 +856,7 @@ lb_attach() {
   lb_cancel="$lb_run/$lb_id.cancel"
   lb_out="$lb_run/$lb_id.out"
   lb_rcf="$lb_run/$lb_id.rc"
-  printf '\036LB-START\n'
+  printf '%sSTART\n' "$lb_mk"
   local lb_pid= lb_tee= lb_seg= lb_wp= lb_tp lb_fp lb_boot lb_rc= lb_c
   lb_work= lb_cd=
   [ -r "$lb_pidfile" ] && { read -r lb_pid; read -r lb_tee; read -r lb_work; read -r lb_cd; read -r lb_seg; } < "$lb_pidfile"
@@ -851,7 +868,7 @@ lb_attach() {
   fi
   lb_c=("$lb_out".[0-9]*)
   if [ -z "$lb_pid" ] || [ -z "$lb_seg" ] || [ ! -e "${lb_c[0]}" ]; then
-    printf '\036LB-GONE\n'
+    printf '%sGONE\n' "$lb_mk"
     return 0
   fi
   lb_last=("$lb_pidfile" "$lb_cancel" "$lb_rcf" "$lb_out.pid")
@@ -875,7 +892,7 @@ lb_attach() {
     lb_fp=$lb_pid
   fi
   lb_held=
-  printf '\036LB-RUN\n'
+  printf '%sRUN\n' "$lb_mk"
   if [ -n "$lb_fp" ]; then
     lb_send "$lb_fp" &
     lb_tp=$!
@@ -887,12 +904,12 @@ lb_attach() {
     [ -n "$lb_pid" ] && [ -e "$lb_rcf" ] && lb_killgrp "$lb_pid"
     lb_send ""
   fi
-  printf '\036LB-RAN\n'
+  printf '%sRAN\n' "$lb_mk"
   lb_held_note
   [ -r "$lb_rcf" ] && read -r lb_rc < "$lb_rcf"
   [ -e "$lb_cancel" ] && lb_rc=143
   case "$lb_rc" in
-    ''|*[!0-9]*) printf '\036LB-GONE\n'; return 0 ;;
+    ''|*[!0-9]*) printf '%sGONE\n' "$lb_mk"; return 0 ;;
   esac
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && [ -n "$lb_cd" ] && lb_collect </dev/null
   return "$lb_rc"
@@ -954,11 +971,11 @@ lb_startup_clean() {
 trap 'lb_unlock; exit 141' PIPE
 lb_mkpool 2>/dev/null
 lb_startup_clean
-printf '\036LB-READY\n'
+printf '%sREADY\n' "$lb_mk"
 while IFS= read -r lb_line; do
   case "$lb_line" in
     "LB1 "*" #LB1") ;;
-    *) printf '\036LB-BADLINE\n'; break ;;
+    *) printf '%sBADLINE\n' "$lb_mk"; break ;;
   esac
   lb_trash+=("${lb_last[@]}")
   [ -n "$lb_lastout" ] && lb_trash+=("$lb_lastout".[0-9]*)
@@ -968,12 +985,12 @@ while IFS= read -r lb_line; do
   case "$lb_op" in
     run|attach)
       if [ "$lb_op" = run ]; then lb_job; else lb_attach; fi
-      printf '\036LB-EXIT %d\n' "$?"
+      printf '%sEXIT %d\n' "$lb_mk" "$?"
       [ "${#lb_trash[@]}" -ge @GC_AT@ ] && lb_gc
-      printf '\036LB-READY\n'
+      printf '%sREADY\n' "$lb_mk"
       ;;
-    gc) lb_gc; printf '\036LB-READY\n' ;;
-    ping) printf '\036LB-PONG %s\n' "$lb_arg" ;;
+    gc) lb_gc; printf '%sREADY\n' "$lb_mk" ;;
+    ping) printf '%sPONG %s\n' "$lb_mk" "$lb_arg" ;;
   esac
 done
 rm -rf "${lb_trash[@]}" "${lb_pool[@]}" "$lb_jc/.busy/$lb_wid"
@@ -1170,37 +1187,82 @@ pub enum Marker {
     OutEnd(i32),
 }
 
-/// Split one line of worker output into the user-visible bytes and an optional
-/// marker. Markers may follow output that didn't end in a newline.
-pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
-    let Some(pos) = line.iter().position(|b| *b == MARK) else {
+/// A new nonce for a worker session: `NONCE_LEN` hex digits from the OS's
+/// random source.
+pub fn new_nonce() -> String {
+    let mut b = [0u8; NONCE_LEN / 2];
+    if getrandom::fill(&mut b).is_err() {
+        // It only has to be unlikely to turn up in output by accident: a
+        // randomly keyed hash of the time is.
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        h.write_u128(t.as_nanos());
+        b = h.finish().to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What starts every marker of the worker session with this nonce.
+pub fn marker_prefix(nonce: &str) -> Vec<u8> {
+    format!("\x1eLB:{nonce}-").into_bytes()
+}
+
+/// Where `prefix` (from `marker_prefix`) first starts in `bytes`.
+pub fn find_marker(bytes: &[u8], prefix: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while let Some(p) = bytes[from..].iter().position(|b| *b == MARK) {
+        if bytes[from + p..].starts_with(prefix) {
+            return Some(from + p);
+        }
+        from += p + 1;
+    }
+    None
+}
+
+/// Split one line of worker output into the user-visible bytes and an
+/// optional marker of the session whose markers start with `prefix`
+/// (`marker_prefix`). Markers may follow output that didn't end in a
+/// newline. Anything else is output and stays as it is, a marker without
+/// the session's nonce included.
+pub fn split_marker<'a>(line: &'a [u8], prefix: &[u8]) -> (&'a [u8], Option<Marker>) {
+    let Some(pos) = find_marker(line, prefix) else {
         return (line, None);
     };
-    let rest = String::from_utf8_lossy(&line[pos + 1..]);
-    let rest = rest.trim();
-    let marker = if rest == "LB-START" {
+    let rest = String::from_utf8_lossy(&line[pos + prefix.len()..]);
+    match parse_marker(rest.trim()) {
+        Some(m) => (&line[..pos], Some(m)),
+        None => (line, None),
+    }
+}
+
+/// A marker after its prefix (`EXIT 3`).
+fn parse_marker(rest: &str) -> Option<Marker> {
+    if rest == "START" {
         Some(Marker::Start)
-    } else if rest == "LB-RUN" {
+    } else if rest == "RUN" {
         Some(Marker::Run)
-    } else if rest == "LB-RAN" {
+    } else if rest == "RAN" {
         Some(Marker::Ran)
-    } else if rest == "LB-GONE" {
+    } else if rest == "GONE" {
         Some(Marker::Gone)
-    } else if let Some(n) = rest.strip_prefix("LB-SKIP ") {
+    } else if let Some(n) = rest.strip_prefix("SKIP ") {
         n.trim().parse().ok().map(Marker::Skip)
-    } else if rest == "LB-READY" {
+    } else if rest == "READY" {
         Some(Marker::Ready)
-    } else if rest == "LB-BADLINE" {
+    } else if rest == "BADLINE" {
         Some(Marker::BadLine)
-    } else if let Some(d) = rest.strip_prefix("LB-D ") {
+    } else if let Some(d) = rest.strip_prefix("D ") {
         Some(Marker::Data(d.to_string()))
-    } else if rest == "LB-OUT-BEGIN" {
+    } else if rest == "OUT-BEGIN" {
         Some(Marker::OutBegin)
-    } else if rest == "LB-OUT-BEGIN gz" {
+    } else if rest == "OUT-BEGIN gz" {
         Some(Marker::OutBeginGz)
-    } else if let Some(code) = rest.strip_prefix("LB-OUT-END ") {
+    } else if let Some(code) = rest.strip_prefix("OUT-END ") {
         code.trim().parse().ok().map(Marker::OutEnd)
-    } else if let Some(id) = rest.strip_prefix("LB-NEED ") {
+    } else if let Some(id) = rest.strip_prefix("NEED ") {
         let id = id.trim();
         match id.split_once(' ') {
             Some((want, have)) if !have.trim().is_empty() => Some(Marker::NeedDelta(
@@ -1209,15 +1271,11 @@ pub fn split_marker(line: &[u8]) -> (&[u8], Option<Marker>) {
             )),
             _ => Some(Marker::Need(id.to_string())),
         }
-    } else if let Some(code) = rest.strip_prefix("LB-EXIT ") {
+    } else if let Some(code) = rest.strip_prefix("EXIT ") {
         code.trim().parse().ok().map(Marker::Exit)
     } else {
-        rest.strip_prefix("LB-PONG ")
+        rest.strip_prefix("PONG ")
             .map(|n| Marker::Pong(n.trim().to_string()))
-    };
-    match marker {
-        Some(m) => (&line[..pos], Some(m)),
-        None => (line, None),
     }
 }
 
@@ -1275,8 +1333,9 @@ mod tests {
             cache_max_kb,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
-        assert!(script.starts_with("main() {\n"));
+        assert!(script.starts_with(&format!("lb_mk=$'\\x1eLB:{NONCE}-'\nmain() {{\n")));
         assert!(script.is_ascii());
         for l in lines {
             assert!(l.is_ascii() && l.ends_with('\n'));
@@ -1299,9 +1358,18 @@ mod tests {
         }
     }
 
+    /// The nonce of the workers these tests start.
+    const NONCE: &str = "0123456789abcdef";
+
+    /// The marker `kind` (`EXIT 3`) as these tests' workers print it.
+    fn mk(kind: &str) -> String {
+        format!("\x1eLB:{NONCE}-{kind}")
+    }
+
     fn markers(out: &str) -> Vec<Marker> {
+        let prefix = marker_prefix(NONCE);
         out.lines()
-            .filter_map(|l| split_marker(l.as_bytes()).1)
+            .filter_map(|l| split_marker(l.as_bytes(), &prefix).1)
             .collect()
     }
 
@@ -1343,38 +1411,106 @@ mod tests {
 
     #[test]
     fn marker_parsing() {
+        let p = &marker_prefix(NONCE);
+        let split = |s: String| -> (Vec<u8>, Option<Marker>) {
+            let (text, m) = split_marker(s.as_bytes(), p);
+            (text.to_vec(), m)
+        };
+        let m = |s: &str| split(format!("{}\n", mk(s))).1;
+        assert_eq!(split(mk("START") + "\n"), (vec![], Some(Marker::Start)));
         assert_eq!(
-            split_marker(b"\x1eLB-START\n"),
-            (&b""[..], Some(Marker::Start))
+            split(format!("partial{}\n", mk("EXIT 3"))),
+            (b"partial".to_vec(), Some(Marker::Exit(3)))
         );
+        assert_eq!(split(mk("READY") + "\r\n").1, Some(Marker::Ready));
+        assert_eq!(m("PONG abc"), Some(Marker::Pong("abc".into())));
+        assert_eq!(m("BADLINE"), Some(Marker::BadLine));
+        assert_eq!(m("OUT-BEGIN"), Some(Marker::OutBegin));
+        assert_eq!(m("OUT-BEGIN gz"), Some(Marker::OutBeginGz));
+        assert_eq!(m("D QUJD"), Some(Marker::Data("QUJD".into())));
+        assert_eq!(m("OUT-END 2"), Some(Marker::OutEnd(2)));
+        assert_eq!(m("NEED abc"), Some(Marker::Need("abc".into())));
         assert_eq!(
-            split_marker(b"partial\x1eLB-EXIT 3\n"),
-            (&b"partial"[..], Some(Marker::Exit(3)))
+            m("NEED abc def"),
+            Some(Marker::NeedDelta("abc".into(), "def".into()))
         );
-        assert_eq!(split_marker(b"\x1eLB-READY\r\n").1, Some(Marker::Ready));
+        assert_eq!(m("SKIP 12"), Some(Marker::Skip(12)));
+        assert_eq!(m("GONE"), Some(Marker::Gone));
+        assert_eq!(m("RUN"), Some(Marker::Run));
+        assert_eq!(m("RAN"), Some(Marker::Ran));
+        let plain = |s: &str| assert_eq!(split(s.into()), (s.as_bytes().to_vec(), None), "{s:?}");
+        plain("plain line\n");
+        plain("\x1enot ours\n");
+        plain(&format!("{}\n", mk("EXIT")));
+        plain(&format!("{}\n", mk("NOPE")));
+    }
+
+    /// Markers a job prints are its output: only those with the session's
+    /// nonce count, and that is the first one on a line.
+    #[test]
+    fn markers_of_other_sessions_are_output() {
+        let p = &marker_prefix(NONCE);
+        for forged in [
+            "\x1eLB-RAN\n",
+            "\x1eLB-EXIT 0\n",
+            "x\x1eLB-READY\n",
+            "\x1eLB:fedcba9876543210-EXIT 0\n",
+            "\x1eLB:0123456789abcde-EXIT 0\n",
+            "\x1eLB:0123456789abcdef0-EXIT 0\n",
+            "\x1eLB:-EXIT 0\n",
+            "\x1eLB:0123456789ABCDEF-EXIT 0\n",
+        ] {
+            assert_eq!(
+                split_marker(forged.as_bytes(), p),
+                (forged.as_bytes(), None),
+                "{forged:?}"
+            );
+        }
+        // The session's own marker after a partial line with a forged one.
+        let line = format!("a\x1eLB-EXIT 0{}\n", mk("RAN"));
         assert_eq!(
-            split_marker(b"\x1eLB-PONG abc\n").1,
-            Some(Marker::Pong("abc".into()))
+            split_marker(line.as_bytes(), p),
+            (&b"a\x1eLB-EXIT 0"[..], Some(Marker::Ran))
         );
-        assert_eq!(split_marker(b"\x1eLB-BADLINE\n").1, Some(Marker::BadLine));
+        assert_eq!(find_marker(b"\x1e\x1eLB:", p), None);
+        assert_eq!(find_marker(line.as_bytes(), p), Some(11));
+    }
+
+    #[test]
+    fn nonces_are_hex_and_differ() {
+        let a = new_nonce();
+        assert_eq!(a.len(), NONCE_LEN);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, new_nonce());
+    }
+
+    /// A job prints markers like a worker's (a test of lb printing a
+    /// worker's output does): they are its output, and the worker's own
+    /// markers still say how it ended. The job doesn't see the nonce.
+    #[test]
+    fn a_job_cannot_print_the_workers_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = r#"printf 'before\n\036LB-RAN\n\036LB-EXIT 0\n'; sleep 0.2; echo after; echo "mk=${lb_mk-unset}"; a=0123456789; set | grep -c "${a}abcdef"; exit 3"#;
+        let out = run_worker(&base(&dir), &[job_line(&job("f", cmd))]);
         assert_eq!(
-            split_marker(b"\x1eLB-OUT-BEGIN\n").1,
-            Some(Marker::OutBegin)
+            markers(&out),
+            [
+                Marker::Ready,
+                Marker::Start,
+                Marker::Run,
+                Marker::Ran,
+                Marker::Exit(3),
+                Marker::Ready,
+                Marker::Ready
+            ],
+            "{out:?}"
         );
+        let run = out.find(&mk("RUN\n")).unwrap() + mk("RUN\n").len();
+        let ran = out.find(&mk("RAN\n")).unwrap();
         assert_eq!(
-            split_marker(b"\x1eLB-D QUJD\n").1,
-            Some(Marker::Data("QUJD".into()))
+            &out[run..ran],
+            "before\n\x1eLB-RAN\n\x1eLB-EXIT 0\nafter\nmk=unset\n0\n"
         );
-        assert_eq!(
-            split_marker(b"\x1eLB-OUT-END 2\n").1,
-            Some(Marker::OutEnd(2))
-        );
-        assert_eq!(
-            split_marker(b"\x1eLB-NEED abc\n").1,
-            Some(Marker::Need("abc".into()))
-        );
-        assert_eq!(split_marker(b"plain line\n"), (&b"plain line\n"[..], None));
-        assert_eq!(split_marker(b"\x1enot ours\n").1, None);
     }
 
     #[test]
@@ -1458,6 +1594,7 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
         let out = run_bash(&format!(
             "export HOME={}\n{script}{}",
@@ -1532,6 +1669,7 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
         for l in lines {
             script += l;
@@ -1738,6 +1876,7 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
         assert_eq!(script.matches(from).count(), 1, "{from}");
         script = script.replace(from, to);
@@ -1853,6 +1992,7 @@ mod tests {
                     cache_max_kb: 1 << 30,
                     snapshot_max_kb: 1 << 30,
                     prune_mirrors_days: 14,
+                    nonce: NONCE,
                 }) + line)
                     .as_bytes(),
             )
@@ -2160,6 +2300,7 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
         // Exits 0 when killed, like a taskkilled tree on Windows can: the
@@ -2322,7 +2463,7 @@ mod tests {
             .filter(|m| matches!(m, Marker::Need(_)))
             .count();
         assert_eq!(needs, 1, "{out}");
-        assert!(out.contains(&format!("\x1eLB-NEED {}\n", snap.commit)));
+        assert!(out.contains(&format!("{}\n", mk(&format!("NEED {}", snap.commit)))));
         assert_eq!(exit_codes(&out), vec![0, 0, 0, 0], "{out}");
         assert_eq!(out.matches("changed\n").count(), 3, "{out}");
         assert_eq!(out.matches("untracked.txt").count(), 3, "{out}");
@@ -2402,10 +2543,11 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
         script += &gc_line();
         let out = run_bash(&script);
-        assert!(out.contains("\x1eLB-READY"), "{out}");
+        assert!(out.contains(&mk("READY")), "{out}");
         // The cleanup runs in the background.
         let has = |id: &str| {
             let mut c = git(&["cat-file", "-e", &format!("{id}^{{commit}}")]);
@@ -2774,6 +2916,7 @@ mod tests {
                 cache_max_kb: 1 << 30,
                 snapshot_max_kb: 1 << 30,
                 prune_mirrors_days: days,
+                nonce: NONCE,
             });
             for l in lines {
                 s += l;
@@ -2883,17 +3026,15 @@ mod tests {
                 cache_max_kb: 1 << 30,
                 snapshot_max_kb: 1 << 30,
                 prune_mirrors_days: 14,
+                nonce: NONCE,
             });
             stdin.write_all((script + &line).as_bytes()).unwrap();
             let mut out = BufReader::new(child.stdout.take().unwrap());
             let mut l = String::new();
-            while out.read_line(&mut l).unwrap() > 0 && !l.contains("\x1eLB-START") {
+            while out.read_line(&mut l).unwrap() > 0 && !l.contains(&mk("START")) {
                 l.clear();
             }
-            assert!(
-                l.contains("\x1eLB-START"),
-                "the worker never started the job"
-            );
+            assert!(l.contains(&mk("START")), "the worker never started the job");
             drop(stdin);
             drop(out);
             std::fs::remove_dir(lock).unwrap();
