@@ -27,11 +27,18 @@ pub const OUT_LINE: usize = 32 * 1024;
 pub const DATA_LINE: usize = 24 * 1024;
 /// Seconds between job cache size checks on a host.
 const CACHE_GC_EVERY: u64 = 300;
-/// Seconds a worker waits for a job's output to drain once the job has
-/// ended. A process the job left running (one that
-/// escaped the kill, as on Windows) can hold the output open; after that the
-/// worker stops waiting for it.
-const TEE_WAIT_SECS: u32 = 2;
+/// Once a job has ended, the worker waits for the copy of its output (its
+/// `tee` and `lb_keep`) to finish, and looks at it every half second. A
+/// process the job left running (one that escaped the kill, as on Windows)
+/// can hold the output open forever, but on a busy host a copy that is only
+/// slow can also take seconds. So the worker stops waiting once the copy
+/// has made no progress for TEE_IDLE_SECS and some other process still holds
+/// its input (on Windows, where it can't tell, once it made no progress),
+/// or after TEE_HELD_SECS in all unless it knows nothing else holds the
+/// input, and after TEE_MAX_SECS in any case.
+const TEE_IDLE_SECS: u32 = 2;
+const TEE_HELD_SECS: u32 = 10;
+const TEE_MAX_SECS: u32 = 60;
 /// A job's output on its host is kept in this many parts of `out_cap / OUT_PARTS`
 /// bytes each (`run/<id>.out.<n>`): once one more starts, the oldest goes, so
 /// the host keeps the newest output (at least 3/4 of the cap) and never more
@@ -249,6 +256,31 @@ lb_killgrp() {
     }
 }
 
+/// `lb_heldopen <tee pid>`: whether a process other than the job's `tee`
+/// still holds tee's input (the job's output pipe) open, so that tee may
+/// never see its end. Linux looks through `/proc/*/fd` with builtins (only
+/// once the copy has stalled, so not for every job). It first checks that
+/// this works here: tee's fd 9 and lb_keep's stdout are the same pipe, held
+/// by two processes. Where it can't tell (Git Bash), the answer is yes.
+fn held_fn(os: Os) -> &'static str {
+    match os {
+        Os::Linux => {
+            r#"lb_heldopen() {
+  local lb_f lb_k=
+  kill -0 "$1" 2>/dev/null || return 1
+  [ -r "$lb_out.pid" ] && read -r lb_k < "$lb_out.pid"
+  [ -n "$lb_k" ] && [ "/proc/$1/fd/9" -ef "/proc/$lb_k/fd/1" ] || return 0
+  for lb_f in /proc/[0-9]*/fd/*; do
+    case $lb_f in "/proc/$1/"*) continue ;; esac
+    [ "$lb_f" -ef "/proc/$1/fd/0" ] && return 0
+  done
+  return 1
+}"#
+        }
+        Os::Windows => r#"lb_heldopen() { return 0; }"#,
+    }
+}
+
 const LOCK_FN: &str = r#"lb_lock() {
   lb_i=0
   until mkdir "$1" 2>/dev/null; do
@@ -285,13 +317,17 @@ pub fn worker_script(p: &WorkerScript) -> String {
     s += "\n";
     s += kill_fn(p.os);
     s += "\n";
+    s += held_fn(p.os);
+    s += "\n";
     s += LOCK_FN;
     s += "\n";
     s += &WORKER_BODY
         .replace("@EXEC@", &exec_cmd(p.os, p.low_cpu_priority))
         .replace("@SETUP_FAILED@", &SETUP_FAILED.to_string())
         .replace("@GC_AT@", &(6 * POOL).to_string())
-        .replace("@TEE_WAIT@", &TEE_WAIT_SECS.to_string())
+        .replace("@TEE_IDLE@", &(2 * TEE_IDLE_SECS).to_string())
+        .replace("@TEE_HELD@", &(2 * TEE_HELD_SECS).to_string())
+        .replace("@TEE_MAX@", &(2 * TEE_MAX_SECS).to_string())
         .replace("@OUT_PARTS@", &OUT_PARTS.to_string())
         .replace("@NO_CAP@", &NO_CAP.to_string())
         .replace("@OUT_LINE@", &OUT_LINE.to_string())
@@ -720,13 +756,15 @@ lb_plain() {
   case "$lb_cmd" in *exec*|*trap*|*source*|*eval*|*.[[:space:]]*|.) return 1 ;; esac
   [ "$lb_need_nice" != 1 ]
 }
-# Wait for the job's tee coproc to end, up to @TEE_WAIT@ seconds.
+# Wait for the job's tee coproc and lb_keep to end (see lb_copying).
 lb_teedone() {
-  local lb_x lb_r
+  local lb_x lb_r lb_cn=0 lb_ci=0 lb_cs= lb_cfree=
   while :; do
-    IFS= read -r -t @TEE_WAIT@ -u "$lb_dfd" lb_x
+    IFS= read -r -t 0.5 -u "$lb_dfd" lb_x
     lb_r=$?
-    [ "$lb_r" = 0 ] || break
+    [ "$lb_r" = 0 ] && continue
+    [ "$lb_r" -gt 128 ] && lb_copying "$lb_tee" && continue
+    break
   done
   if [ "$lb_r" -gt 128 ]; then
     kill "$lb_tee" 2>/dev/null
@@ -734,13 +772,14 @@ lb_teedone() {
   fi
   exec {lb_dfd}<&-
   wait "$lb_tee" 2>/dev/null
+  [ -n "$lb_cs" ] && rm -f "$lb_out.seen"
   return 0
 }
 # lb_teedone for a tee started by another worker: poll for it.
 lb_teewait() {
-  local lb_i=0 lb_t0=$SECONDS
+  local lb_i=0 lb_cn=0 lb_ci=0 lb_cs= lb_cfree=
   while kill -0 "$1" 2>/dev/null; do
-    if [ $((SECONDS - lb_t0)) -ge @TEE_WAIT@ ]; then
+    if [ $((lb_i % 10)) = 9 ] && ! lb_copying "$1"; then
       kill "$1" 2>/dev/null
       lb_held=1
       break
@@ -749,6 +788,46 @@ lb_teewait() {
     lb_i=$((lb_i+1))
   done
   wait "$1" 2>/dev/null
+  [ -n "$lb_cs" ] && rm -f "$lb_out.seen"
+  return 0
+}
+# Whether to keep waiting for the copy of the ended job's output (tee $1 and
+# lb_keep): called every half second while it runs, with the caller's
+# lb_cn (calls so far), lb_ci (calls without progress), lb_cs (what the copy
+# had done) and lb_cfree (nothing but tee holds its input). Builtins only,
+# but for the check of who holds tee's input (lb_heldopen) once it stalls.
+# What the copy has done: the parts it has kept, whether the newest one
+# changed since the last look (by its mtime against $lb_out.seen), and
+# where /proc has them (Linux), the bytes tee and lb_keep read and wrote.
+lb_copying() {
+  local lb_f lb_k= lb_n=-1 lb_s= lb_x
+  lb_cn=$((lb_cn + 1))
+  [ "$lb_cn" -lt @TEE_MAX@ ] || return 1
+  # Nothing else can write to tee, or tee is gone: it ends by itself.
+  [ -n "$lb_cfree" ] && return 0
+  kill -0 "$1" 2>/dev/null || return 0
+  for lb_f in "$lb_out".[0-9]*; do
+    lb_f=${lb_f##*.}
+    lb_s+=" $lb_f"
+    [ "$lb_f" -gt "$lb_n" ] 2>/dev/null && lb_n=$lb_f
+  done
+  [ -e "$lb_out.seen" ] && [ "$lb_out.$lb_n" -nt "$lb_out.seen" ] && lb_s+=" w$lb_cn"
+  echo 2>/dev/null > "$lb_out.seen"
+  [ -r "$lb_out.pid" ] && read -r lb_k < "$lb_out.pid"
+  for lb_f in "$1" $lb_k; do
+    lb_x=
+    [ -r "/proc/$lb_f/io" ] && read -r -d '' lb_x < "/proc/$lb_f/io"
+    lb_s+=" $lb_x"
+  done
+  if [ "$lb_s" != "$lb_cs" ]; then
+    lb_cs=$lb_s lb_ci=0
+  else
+    lb_ci=$((lb_ci + 1))
+  fi
+  [ "$lb_ci" -lt @TEE_IDLE@ ] && [ "$lb_cn" -lt @TEE_HELD@ ] && return 0
+  # Stalled (or slow for long): stop if something the job left holds it.
+  lb_heldopen "$1" && return 1
+  lb_cfree=1
   return 0
 }
 lb_held_note() {
@@ -1610,27 +1689,126 @@ mod tests {
     #[test]
     fn a_process_that_keeps_the_output_open_is_given_up_on() {
         // setsid puts it out of reach of the job's group kill (once it has
-        // run: the job waits for that).
+        // run: the job waits for that). The worker stops waiting once the
+        // copy has been idle for TEE_IDLE_SECS: well before the process
+        // ends, or TEE_HELD_SECS.
+        std::thread::scope(|s| {
+            for os in [Os::Linux, Os::Windows] {
+                s.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let start = std::time::Instant::now();
+                    let out = run_worker_with(
+                        os,
+                        true,
+                        &base(&dir),
+                        &[
+                            job_line(&job(
+                                "h1",
+                                "setsid sh -c ': > up; exec sleep 30' & until [ -e up ]; do sleep 0.01; done; echo first",
+                            )),
+                            job_line(&job("h2", "echo second")),
+                        ],
+                    );
+                    let took = start.elapsed().as_secs_f64();
+                    assert!(
+                        (f64::from(TEE_IDLE_SECS)..f64::from(TEE_HELD_SECS) - 1.0)
+                            .contains(&took),
+                        "{os:?} {took} {out}"
+                    );
+                    assert!(out.contains("still holds its output"), "{os:?} {out}");
+                    assert_eq!(
+                        text_of(&out).matches("second").count(),
+                        1,
+                        "{os:?} {out}"
+                    );
+                    assert_eq!(exit_codes(&out), vec![0, 0], "{os:?} {out}");
+                });
+            }
+        });
+    }
+
+    /// run_worker_no_gc_on with `from` in the worker script replaced by `to`.
+    fn run_patched_worker(os: Os, base: &str, from: &str, to: &str, lines: &[String]) -> String {
+        let mut script = worker_script(&WorkerScript {
+            host: "h1",
+            os,
+            base_dir: base,
+            wid: "w1",
+            low_cpu_priority: false,
+            cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1 << 30,
+            prune_mirrors_days: 14,
+        });
+        assert_eq!(script.matches(from).count(), 1, "{from}");
+        script = script.replace(from, to);
+        for l in lines {
+            script += l;
+        }
+        run_bash(&script)
+    }
+
+    /// `n` bytes of lines of "abcdefghi".
+    fn lines_of(n: usize) -> String {
+        "abcdefghi\n".repeat(n.div_ceil(10))[..n].to_string()
+    }
+
+    #[test]
+    fn a_slow_copy_of_the_output_is_waited_for() {
+        // The copy kept on the host takes 0.3 s per part, as on a busy host:
+        // 20 parts of 10 kB take seconds after the job ended, while tee
+        // waits for lb_keep. Both OSes see it make progress.
+        std::thread::scope(|s| {
+            for os in [Os::Linux, Os::Windows] {
+                s.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let line = job_line(&JobLine {
+                        out_cap: 40_000,
+                        ..job("s1", "yes abcdefghi | head -c 200000")
+                    });
+                    let out = run_patched_worker(
+                        os,
+                        &base(&dir),
+                        "      head -c $((lb_seg - 1))",
+                        "      sleep 0.3; head -c $((lb_seg - 1))",
+                        &[line],
+                    );
+                    let all = lines_of(200_000);
+                    assert!(!out.contains("still holds"), "{os:?} {out}");
+                    assert!(text_of(&out) == all, "{os:?}: output differs");
+                    assert_eq!(exit_codes(&out), vec![0], "{os:?}");
+                    let kept: Vec<u8> = kept_parts(dir.path(), "s1")
+                        .into_iter()
+                        .flat_map(|p| p.1)
+                        .collect();
+                    assert!(
+                        kept == all.as_bytes()[160_000..],
+                        "{os:?}: kept parts differ"
+                    );
+                });
+            }
+        });
+        // A copy that stalls for longer than TEE_IDLE_SECS (here lb_keep,
+        // before it takes anything: tee waits for it with the job's last
+        // output) is waited for on Linux, which sees that nothing but tee
+        // holds the job's output.
         let dir = tempfile::tempdir().unwrap();
         let start = std::time::Instant::now();
-        let out = run_worker(
+        let out = run_patched_worker(
+            Os::Linux,
             &base(&dir),
-            &[
-                job_line(&job(
-                    "h1",
-                    "setsid sh -c ': > up; exec sleep 6' & until [ -e up ]; do sleep 0.01; done; echo first",
-                )),
-                job_line(&job("h2", "echo second")),
-            ],
+            "  head -c \"$lb_seg\" 2>/dev/null >> \"$lb_out.0\" || return\n",
+            "  sleep 4\n  head -c \"$lb_seg\" 2>/dev/null >> \"$lb_out.0\" || return\n",
+            &[job_line(&job("s2", "yes abcdefghi | head -c 100000"))],
         );
-        let took = start.elapsed().as_secs_f64();
-        assert!(
-            (f64::from(TEE_WAIT_SECS) - 0.5..5.0).contains(&took),
-            "{took} {out}"
-        );
-        assert!(out.contains("still holds its output"), "{out}");
-        assert_eq!(text_of(&out).matches("second").count(), 1, "{out}");
-        assert_eq!(exit_codes(&out), vec![0, 0], "{out}");
+        assert!(start.elapsed().as_secs_f64() >= 4.0);
+        assert!(!out.contains("still holds"), "{out}");
+        assert!(text_of(&out) == lines_of(100_000), "output differs");
+        assert_eq!(exit_codes(&out), vec![0]);
+        let kept: Vec<u8> = kept_parts(dir.path(), "s2")
+            .into_iter()
+            .flat_map(|p| p.1)
+            .collect();
+        assert!(kept == lines_of(100_000).as_bytes(), "kept output differs");
     }
 
     /// Per-job cost of the worker script (`cargo test --release -- --ignored
