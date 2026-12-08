@@ -20,6 +20,7 @@ probe_interval_secs = 10
 # max_log_mb = 100            # largest log one job may write; keeps its first and last output
 # min_free_disk_mb = 1024      # hosts with less free disk get no new jobs
 # prune_mirrors_days = 14      # delete --repo mirrors no job has used for this long (0: never)
+# snapshot_max_gb = 5          # --here snapshots kept on the daemon and on each host
 # tools = ["cargo", "go", "python3", "node", "docker", "blender"]  # on PATH -> a tag (--requires cargo)
 
 # The machine the daemon runs on: always on. No `ssh` line, so jobs run locally.
