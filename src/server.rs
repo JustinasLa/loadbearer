@@ -180,8 +180,17 @@ async fn submit_batch(
     Ok((StatusCode::CREATED, Json(d.submit_many(specs)?)))
 }
 
-async fn list_jobs(State(d): D) -> Json<Vec<Job>> {
-    Json(d.jobs())
+#[derive(Deserialize)]
+struct ListQuery {
+    /// Only the last this many jobs.
+    last: Option<usize>,
+}
+
+async fn list_jobs(State(d): D, Query(q): Query<ListQuery>) -> Json<Vec<Job>> {
+    Json(match q.last {
+        Some(n) => d.last_jobs(n),
+        None => d.jobs(),
+    })
 }
 
 /// Long-poll state: wakes on any job change until `wait_ms` has passed.

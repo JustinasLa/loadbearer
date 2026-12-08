@@ -1647,7 +1647,11 @@ async fn status(ctx: &Ctx, a: StatusArgs) -> R<i32> {
         }
         return Ok(exit::OK);
     }
-    let mut jobs = c.jobs().await?;
+    let mut jobs = if a.all {
+        c.jobs().await?
+    } else {
+        c.last_jobs(30).await?
+    };
     if !a.all && jobs.len() > 30 {
         jobs.drain(..jobs.len() - 30);
     }

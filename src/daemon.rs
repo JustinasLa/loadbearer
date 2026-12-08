@@ -23,8 +23,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-/// Finished jobs kept in memory and in jobs.json.
-const KEEP_FINISHED: usize = 2000;
+/// Most finished jobs kept, however recent (`history_hours` is the usual
+/// limit): a day of a sweep that runs 2,000 jobs an hour. About 1 KB each
+/// in `history.jsonl`, which only grows by the jobs that finish.
+const KEEP_FINISHED: usize = 50_000;
+/// Most bytes the logs and `--out` files of finished jobs take together;
+/// past it the oldest of those jobs are forgotten.
+const KEEP_FINISHED_BYTES: u64 = 10 << 30;
+/// Finished jobs, one JSON line each, appended as they finish (jobs.json
+/// holds the others).
+const HISTORY: &str = "history.jsonl";
 /// How long to wait for a job to exit after asking the host to kill it.
 const KILL_GRACE: Duration = Duration::from_secs(30);
 const MAX_LOG_CHUNK: usize = 256 * 1024;
@@ -688,6 +696,16 @@ struct Inner {
     setup_deadline: Option<Instant>,
     /// Shut down: jobs.json has its final state and is not written again.
     stopped: bool,
+    /// Finished jobs already in history.jsonl.
+    in_history: std::collections::HashSet<String>,
+    /// Lines in history.jsonl of jobs no longer kept.
+    history_dead: usize,
+    /// history.jsonl is written whole at the next save.
+    history_rewrite: bool,
+    /// Finished jobs to forget at the next save, over `KEEP_FINISHED_BYTES`.
+    evict: std::collections::HashSet<String>,
+    /// When finished jobs were last checked for expiry (unix ms).
+    history_checked: u64,
     /// Hosts drained with `lb drain`, saved in drained.json so they stay
     /// drained across restarts until `lb enable`.
     drained: BTreeSet<String>,
@@ -744,6 +762,28 @@ impl Inner {
             .filter_map(|id| self.jobs.get(id).cloned())
             .collect()
     }
+
+    /// Finished jobs to forget at `now`: those that finished more than
+    /// `keep_ms` ago, the oldest past `KEEP_FINISHED`, and those in `evict`.
+    fn expired(&mut self, now: u64, keep_ms: u64) -> Vec<String> {
+        let evict = std::mem::take(&mut self.evict);
+        let finished: Vec<(&String, &Job)> = self
+            .order
+            .iter()
+            .filter_map(|id| Some((id, self.jobs.get(id)?)))
+            .filter(|(_, j)| j.state.is_done())
+            .collect();
+        let excess = finished.len().saturating_sub(KEEP_FINISHED);
+        finished
+            .into_iter()
+            .enumerate()
+            .filter(|(i, (id, j))| {
+                let ended = j.finished_at.unwrap_or(j.submitted_at);
+                *i < excess || now.saturating_sub(ended) > keep_ms || evict.contains(*id)
+            })
+            .map(|(_, (id, _))| id.clone())
+            .collect()
+    }
 }
 
 type DiskCache = Option<(Instant, Option<(u64, u64)>)>;
@@ -787,6 +827,10 @@ pub struct Daemon {
     /// Held while writing `attempts.json`; holds the `attempts_seq` of the
     /// copy on disk. Taken after `inner`, never before it.
     attempts_io: Mutex<u64>,
+    /// Held through a save of jobs.json and history.jsonl, so a rewrite of
+    /// history.jsonl never drops lines appended meanwhile. Taken before
+    /// `inner`.
+    history_io: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -898,6 +942,11 @@ impl Daemon {
             setup_deadline: None,
             stopped: false,
             drained,
+            in_history: Default::default(),
+            history_dead: 0,
+            history_rewrite: false,
+            evict: Default::default(),
+            history_checked: 0,
         };
         let kept = store.as_ref().map(SecretStore::load).unwrap_or_default();
         let secrets_lost = format!(
@@ -919,6 +968,7 @@ impl Daemon {
             secret_store: store,
             started_ms: now_ms(),
             attempts_io: Mutex::new(0),
+            history_io: Mutex::new(()),
             secrets_lost,
         }))
     }
@@ -985,6 +1035,9 @@ impl Daemon {
                         ds.sweep_snapshots(SNAPSHOT_TTL, max).await
                     });
                     d.sweep_out(OUT_TTL);
+                    // Two stats per finished job: off the runtime's threads.
+                    let d = d.clone();
+                    tokio::task::spawn_blocking(move || d.sweep_history_bytes(KEEP_FINISHED_BYTES));
                 }
             }
         });
@@ -1455,6 +1508,16 @@ impl Daemon {
 
     pub fn jobs(&self) -> Vec<Job> {
         self.lock().all_jobs()
+    }
+
+    /// The last `n` jobs submitted, oldest first.
+    pub fn last_jobs(&self, n: usize) -> Vec<Job> {
+        let inner = self.lock();
+        let from = inner.order.len().saturating_sub(n);
+        inner.order[from..]
+            .iter()
+            .filter_map(|id| inner.jobs.get(id).cloned())
+            .collect()
     }
 
     pub fn job(&self, id: &str) -> Result<Job, ApiErr> {
@@ -3046,26 +3109,33 @@ impl Daemon {
     // ---------- persistence ----------
 
     fn persist(&self) {
+        let _io = self.history_io.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_attempts();
-        let (jobs, dropped, secrets) = {
+        let keep_ms = self.cfg.history_hours.saturating_mul(3_600_000);
+        let (mut jobs, done, rewrite, dropped, secrets) = {
             let mut inner = self.lock();
             if !inner.dirty || inner.stopped {
                 return;
             }
             inner.dirty = false;
-            let finished: Vec<String> = inner
-                .order
-                .iter()
-                .filter(|id| inner.jobs.get(*id).is_some_and(|j| j.state.is_done()))
-                .cloned()
-                .collect();
-            let excess = finished.len().saturating_sub(KEEP_FINISHED);
-            let dropped = finished[..excess].to_vec();
+            // At most once a minute (a scan of every finished job), or at
+            // once when `sweep_history_bytes` picked some.
+            let now = now_ms();
+            let dropped =
+                if now.saturating_sub(inner.history_checked) >= 60_000 || !inner.evict.is_empty() {
+                    inner.history_checked = now;
+                    inner.expired(now, keep_ms)
+                } else {
+                    Vec::new()
+                };
             for id in &dropped {
                 inner.jobs.remove(id);
                 inner.log_len.remove(id);
                 inner.submit_seq.remove(id);
                 inner.job_events.remove(id);
+                if inner.in_history.remove(id) {
+                    inner.history_dead += 1;
+                }
             }
             let Inner {
                 jobs,
@@ -3074,7 +3144,9 @@ impl Daemon {
                 secrets_dirty,
                 ..
             } = &mut *inner;
-            order.retain(|id| jobs.contains_key(id));
+            if !dropped.is_empty() {
+                order.retain(|id| jobs.contains_key(id));
+            }
             let had = secrets.len();
             secrets.retain(|id, _| jobs.get(id).is_some_and(|j| !j.state.is_done()));
             *secrets_dirty |= secrets.len() != had;
@@ -3083,7 +3155,33 @@ impl Daemon {
                 _ => None,
             };
             inner.secrets_dirty = false;
-            (inner.all_jobs(), dropped, secrets)
+            // A finished job is appended to history.jsonl once; the file is
+            // written whole only once half its lines are of jobs it no
+            // longer keeps (and at the first save, which tidies it up).
+            let rewrite =
+                inner.history_rewrite || inner.history_dead >= inner.in_history.len().max(1000);
+            if rewrite {
+                inner.in_history.clear();
+                inner.history_dead = 0;
+                inner.history_rewrite = false;
+            }
+            let (mut active, mut done) = (Vec::new(), Vec::new());
+            let Inner {
+                jobs,
+                order,
+                in_history,
+                ..
+            } = &mut *inner;
+            for id in order.iter() {
+                let j = &jobs[id];
+                if !j.state.is_done() {
+                    active.push(j.clone());
+                } else if !in_history.contains(id) {
+                    in_history.insert(id.clone());
+                    done.push(j.clone());
+                }
+            }
+            (active, done, rewrite, dropped, secrets)
         };
         // Before jobs.json: a job saved there has its values kept.
         if let (Ok(store), Some(secrets)) = (&self.secret_store, secrets)
@@ -3095,6 +3193,17 @@ impl Daemon {
             let _ = std::fs::remove_file(self.log_path(&id));
             let _ = std::fs::remove_file(self.out_path(&id));
         }
+        if !self.save_history(&done, rewrite) {
+            // They stay in jobs.json until history.jsonl takes them.
+            let mut inner = self.lock();
+            for j in &done {
+                inner.in_history.remove(&j.id);
+            }
+            inner.history_rewrite = true;
+            inner.dirty = true;
+            drop(inner);
+            jobs.extend(done);
+        }
         let tmp = self.state_dir.join("jobs.json.tmp");
         match serde_json::to_vec(&jobs) {
             Ok(bytes) => {
@@ -3103,6 +3212,67 @@ impl Daemon {
                 }
             }
             Err(e) => warn!("cannot serialize jobs: {e}"),
+        }
+    }
+
+    /// Add finished jobs to history.jsonl, or write it with just `jobs`
+    /// when `whole`. False if that failed: the file must then be written
+    /// whole, since an append may have left half a line.
+    fn save_history(&self, jobs: &[Job], whole: bool) -> bool {
+        if jobs.is_empty() && !whole {
+            return true;
+        }
+        let path = self.state_dir.join(HISTORY);
+        let mut bytes = Vec::new();
+        for j in jobs {
+            if let Err(e) = serde_json::to_writer(&mut bytes, j) {
+                warn!("cannot serialize job {}: {e}", j.id);
+                return false;
+            }
+            bytes.push(b'\n');
+        }
+        let res = if whole {
+            let tmp = self.state_dir.join(format!("{HISTORY}.tmp"));
+            write_private(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &path))
+        } else {
+            private_file()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&bytes))
+        };
+        if let Err(e) = &res {
+            warn!("cannot save finished jobs in {}: {e}", path.display());
+        }
+        res.is_ok()
+    }
+
+    /// Forget the oldest finished jobs once their logs and `--out` files
+    /// take more than `budget` bytes together.
+    pub fn sweep_history_bytes(&self, budget: u64) {
+        let done: Vec<String> = {
+            let inner = self.lock();
+            inner
+                .order
+                .iter()
+                .rev()
+                .filter(|id| inner.jobs.get(*id).is_some_and(|j| j.state.is_done()))
+                .cloned()
+                .collect()
+        };
+        let len = |p: PathBuf| std::fs::metadata(p).map_or(0, |m| m.len());
+        let mut total = 0u64;
+        let over: Vec<String> = done
+            .into_iter()
+            .filter(|id| {
+                total += len(self.log_path(id)) + len(self.out_path(id));
+                total > budget
+            })
+            .collect();
+        if !over.is_empty() {
+            let mut inner = self.lock();
+            inner.evict.extend(over);
+            inner.dirty = true;
         }
     }
 
@@ -4041,6 +4211,8 @@ fn state_entries(state_dir: &Path) -> Vec<(PathBuf, bool)> {
     for f in [
         "jobs.json",
         "jobs.json.tmp",
+        HISTORY,
+        "history.jsonl.tmp",
         "drained.json",
         "drained.json.tmp",
         "left_behind.json",
@@ -4340,6 +4512,48 @@ fn read_jobs(state_dir: &Path) -> Vec<Job> {
     jobs
 }
 
+/// Read the finished jobs in history.jsonl, one per line; of a job saved
+/// twice, the later line counts. A line this version can't read is skipped
+/// and the file as it was is kept as `history.jsonl.unreadable-<ms>`, as
+/// with jobs.json, unless it is only a last line a crash cut short.
+fn read_history(state_dir: &Path) -> Vec<Job> {
+    let Ok(bytes) = std::fs::read(state_dir.join(HISTORY)) else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut bad = 0;
+    let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    for (i, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice::<Job>(line) {
+            Ok(j) => match at.get(&j.id) {
+                Some(&k) => jobs[k] = j,
+                None => {
+                    at.insert(j.id.clone(), jobs.len());
+                    jobs.push(j);
+                }
+            },
+            // The last line has no newline only if its write was cut short.
+            Err(_) if i == lines.len() - 1 => {}
+            Err(e) => {
+                warn!("skipping a job in {HISTORY} that this version can't read: {e}");
+                bad += 1;
+            }
+        }
+    }
+    if bad > 0 {
+        let keep = state_dir.join(format!("{HISTORY}.unreadable-{}", now_ms()));
+        match write_private(&keep, &bytes) {
+            Ok(()) => warn!("kept the original {HISTORY} as {}", keep.display()),
+            Err(e) => warn!("cannot keep a copy of {HISTORY} at {}: {e}", keep.display()),
+        }
+    }
+    jobs
+}
+
 /// Hosts `lb drain` drained, from drained.json: a JSON list of host names.
 /// A missing or unreadable file means none; names not in the config are
 /// dropped (and left out the next time the file is written).
@@ -4412,10 +4626,24 @@ fn save_drained(state_dir: &Path, drained: &BTreeSet<String>) -> std::io::Result
     std::fs::rename(&tmp, state_dir.join("drained.json"))
 }
 
-/// Read jobs.json. `kept` are the `--secret` values the secret store kept
-/// from the last daemon; `secrets_lost` is the error for a job they lack.
+/// Read history.jsonl and jobs.json. `kept` are the `--secret` values the
+/// secret store kept from the last daemon; `secrets_lost` is the error for a
+/// job they lack.
 fn load_jobs(state_dir: &Path, inner: &mut Inner, mut kept: Secrets, secrets_lost: &str) {
-    for mut job in read_jobs(state_dir) {
+    let mut all = read_history(state_dir);
+    let finished: std::collections::HashSet<String> = all.iter().map(|j| j.id.clone()).collect();
+    // A job in both was saved in jobs.json before it finished.
+    all.extend(
+        read_jobs(state_dir)
+            .into_iter()
+            .filter(|j| !finished.contains(&j.id)),
+    );
+    all.sort_by_key(|j| j.submitted_at);
+    // The first save writes history.jsonl whole: without the jobs that
+    // expired meanwhile, a line cut short or a job saved twice.
+    inner.history_rewrite = true;
+    inner.dirty = true;
+    for mut job in all {
         let mut queue_it = false;
         if !job.spec.secrets.is_empty() && !job.state.is_done() {
             match kept.remove(&job.id) {
@@ -4798,13 +5026,170 @@ mod tests {
         assert_eq!(names(&again), names(&d));
     }
 
+    /// A daemon on a fresh state dir with `history_hours = 1`, and a way to
+    /// add a job that finished `ago_ms` ago, with a log and `--out` file.
+    fn history_daemon(dir: &Path) -> (Config, Arc<Daemon>) {
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\nhistory_hours = 1\n[[host]]\nname = \"h\"\nslots = 1\n",
+            dir.display()
+        ))
+        .unwrap();
+        let d = Daemon::new(cfg.clone()).unwrap();
+        (cfg, d)
+    }
+
+    fn finished_job(d: &Daemon, ago_ms: u64) -> String {
+        let id = d
+            .submit(JobSpec {
+                command: "true".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        // Distinct submit times, so the order after a restart is known.
+        std::thread::sleep(Duration::from_millis(2));
+        {
+            let mut inner = d.lock();
+            inner.dequeue(&id);
+            let j = inner.jobs.get_mut(&id).unwrap();
+            j.state = JobState::Succeeded;
+            j.finished_at = Some(now_ms() - ago_ms);
+            inner.dirty = true;
+        }
+        std::fs::write(d.log_path(&id), "output\n").unwrap();
+        std::fs::write(d.out_path(&id), "tar").unwrap();
+        id
+    }
+
+    fn history_lines(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join(HISTORY))
+            .unwrap()
+            .lines()
+            .count()
+    }
+
+    /// Finished jobs stay for `history_hours`, then go with their log and
+    /// `--out` file. jobs.json holds only unfinished jobs; finished ones are
+    /// appended to history.jsonl once, and both come back after a restart.
+    #[test]
+    fn history_is_kept_by_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, d) = history_daemon(dir.path());
+        let hour = 3_600_000;
+        let old = finished_job(&d, hour + 60_000);
+        let recent = finished_job(&d, hour - 60_000);
+        let queued = d
+            .submit(JobSpec {
+                command: "true".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        std::thread::sleep(Duration::from_millis(2));
+        d.flush();
+        let ids = |d: &Daemon| d.jobs().into_iter().map(|j| j.id).collect::<Vec<_>>();
+        assert_eq!(ids(&d), [recent.clone(), queued.clone()]);
+        assert!(!d.log_path(&old).exists() && !d.out_path(&old).exists());
+        assert!(d.log_path(&recent).exists() && d.out_path(&recent).exists());
+        let saved: Vec<Job> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, queued);
+        assert_eq!(history_lines(dir.path()), 1);
+        // A job that finishes later is appended, not the file written again.
+        let newer = finished_job(&d, 0);
+        d.flush();
+        assert_eq!(history_lines(dir.path()), 2);
+        let again = Daemon::new(cfg).unwrap();
+        assert_eq!(ids(&again), [recent.clone(), queued, newer]);
+        assert_eq!(again.lock().queue.len(), 1);
+        // `?last=N` gives the newest ones.
+        assert_eq!(again.last_jobs(1)[0].id, again.jobs()[2].id);
+        assert_eq!(again.last_jobs(10).len(), 3);
+        // The next daemon forgets `recent` once it is past the hour too.
+        again.lock().jobs.get_mut(&recent).unwrap().finished_at = Some(now_ms() - 2 * hour);
+        again.flush();
+        assert!(!again.lock().jobs.contains_key(&recent));
+        assert!(!again.log_path(&recent).exists() && !again.out_path(&recent).exists());
+        assert_eq!(history_lines(dir.path()), 1);
+    }
+
+    /// A last line a crash cut short is dropped quietly and tidied away by
+    /// the next save; a bad line elsewhere keeps a copy of the file.
+    #[test]
+    fn history_survives_a_cut_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, d) = history_daemon(dir.path());
+        let a = finished_job(&d, 0);
+        d.flush();
+        let path = dir.path().join(HISTORY);
+        let line = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{line}{}", &line[..20])).unwrap();
+        let again = Daemon::new(cfg.clone()).unwrap();
+        assert_eq!(again.jobs().len(), 1);
+        again.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), line);
+        let copies = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+                .count()
+        };
+        assert_eq!(copies(dir.path()), 0);
+        // The same job twice (saved again after a failed append): one job.
+        std::fs::write(&path, format!("{{oops\n{line}{line}")).unwrap();
+        let again = Daemon::new(cfg).unwrap();
+        assert_eq!(again.jobs().len(), 1);
+        assert_eq!(again.jobs()[0].id, a);
+        assert_eq!(copies(dir.path()), 1);
+    }
+
+    /// Past the byte budget, the oldest finished jobs go first.
+    #[test]
+    fn history_is_capped_by_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, d) = history_daemon(dir.path());
+        let ids: Vec<String> = (0..3).map(|_| finished_job(&d, 0)).collect();
+        d.flush();
+        // Each job has 7 log bytes and 3 --out bytes: room for two.
+        d.sweep_history_bytes(25);
+        d.persist();
+        let kept: Vec<String> = d.jobs().into_iter().map(|j| j.id).collect();
+        assert_eq!(kept, ids[1..]);
+        assert!(!d.log_path(&ids[0]).exists() && !d.out_path(&ids[0]).exists());
+    }
+
+    /// Past `KEEP_FINISHED`, the oldest go whatever their age.
+    #[test]
+    fn history_is_capped_by_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, d) = history_daemon(dir.path());
+        let mut inner = d.lock();
+        let now = now_ms();
+        for i in 0..KEEP_FINISHED + 2 {
+            let id = format!("{i:08x}");
+            let mut j: Job = serde_json::from_value(serde_json::json!({
+                "id": id, "spec": {"command": "true"}, "state": "succeeded",
+                "host": "h", "attempts": 1, "exit_code": 0, "error": null,
+                "submitted_at": now, "started_at": now, "finished_at": now,
+            }))
+            .unwrap();
+            j.submitted_at += i as u64;
+            inner.order.push(id.clone());
+            inner.jobs.insert(id, j);
+        }
+        assert_eq!(inner.expired(now, 3_600_000), ["00000000", "00000001"]);
+    }
+
     /// A daemon must start on the jobs.json an older version saved: this
     /// file is in the 0.1.0 format. Keep it as it is when adding fields.
     #[test]
     fn loads_jobs_json_from_0_1() {
         let dir = tempfile::tempdir().unwrap();
+        // Its jobs finished long ago: keep them anyway.
         let cfg = Config::parse(&format!(
-            "state_dir = \"{}\"\n[[host]]\nname = \"pc\"\nslots = 1\n",
+            "state_dir = \"{}\"\nhistory_hours = 1000000\n[[host]]\nname = \"pc\"\nslots = 1\n",
             dir.path().display()
         ))
         .unwrap();
@@ -4847,6 +5232,10 @@ mod tests {
         d.flush();
         let again = Daemon::new(cfg).unwrap();
         assert_eq!(again.lock().jobs.len(), 8);
+        // Its finished jobs moved to history.jsonl.
+        let saved: Vec<Job> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("jobs.json")).unwrap()).unwrap();
+        assert_eq!(saved.len(), 2);
     }
 
     #[test]
