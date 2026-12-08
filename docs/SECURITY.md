@@ -79,7 +79,7 @@ Jobs that run on a Colab host run on Google's machines: their snapshot, `--env` 
 
 - `jobs.json` holds every job's spec: the command, the `--env` values, the repo URL. Anyone who can submit jobs can also read them through the API (`lb status --json`).
 - `logs/<id>.log` holds each job's output, up to `max_log_mb`.
-- The last 2000 finished jobs are kept; older ones and their logs are deleted.
+- Finished jobs are kept for `history_hours` (24 h; at most 50,000 of them, or 10 GB of their logs and `--out` files); then they, their logs and their `--out` files are deleted.
 
 ## `--secret`
 

@@ -1332,12 +1332,12 @@ async fn secrets_reach_the_job_and_nothing_else() {
         assert!(!o.contains(SECRET), "CLI output leaks the secret: {o}");
     }
 
-    // On disk: jobs.json (once the persister has run) and everything else.
+    // On disk: history.jsonl (once the persister has run) and everything else.
     let t = Instant::now();
-    while !std::fs::read_to_string(state.join("jobs.json")).is_ok_and(|j| j.contains(&id)) {
+    while !std::fs::read_to_string(state.join("history.jsonl")).is_ok_and(|j| j.contains(&id)) {
         assert!(
             t.elapsed() < Duration::from_secs(10),
-            "jobs.json never written"
+            "history.jsonl never written"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -1429,8 +1429,17 @@ fn pgrep(pattern: &str) -> bool {
     !ps.stdout.is_empty()
 }
 
+/// The jobs saved in jobs.json, then the finished ones in history.jsonl.
 fn saved_jobs(dir: &Path) -> Vec<Job> {
-    serde_json::from_slice(&std::fs::read(dir.join("state/jobs.json")).unwrap()).unwrap()
+    let mut jobs: Vec<Job> =
+        serde_json::from_slice(&std::fs::read(dir.join("state/jobs.json")).unwrap()).unwrap();
+    let history = std::fs::read_to_string(dir.join("state/history.jsonl")).unwrap_or_default();
+    jobs.extend(
+        history
+            .lines()
+            .map(|l| serde_json::from_str::<Job>(l).unwrap()),
+    );
+    jobs
 }
 
 #[tokio::test(flavor = "multi_thread")]

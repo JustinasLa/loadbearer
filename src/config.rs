@@ -252,6 +252,10 @@ pub struct Config {
     /// it the log keeps the job's first and last output.
     #[serde(default = "default_max_log_mb")]
     pub max_log_mb: u64,
+    /// How long finished jobs (with their logs and `--out` files) are
+    /// kept, in hours.
+    #[serde(default = "default_history_hours")]
+    pub history_hours: u64,
     /// A host with less free space than this (MB) on its `base_dir`
     /// filesystem gets no new jobs.
     #[serde(default = "default_min_free_disk_mb")]
@@ -317,6 +321,9 @@ fn default_unreachable_grace() -> u64 {
 }
 fn default_max_log_mb() -> u64 {
     100
+}
+fn default_history_hours() -> u64 {
+    24
 }
 fn default_min_free_disk_mb() -> u64 {
     1024
@@ -445,6 +452,9 @@ impl Config {
         if !(self.snapshot_max_gb >= 0.0 && self.snapshot_max_gb.is_finite()) {
             bail!("snapshot_max_gb must be 0 or more");
         }
+        if self.history_hours == 0 {
+            bail!("history_hours must be at least 1");
+        }
         for t in self.tools.iter().flatten() {
             if !is_safe_name(t) {
                 bail!("tool {t:?} must use only [A-Za-z0-9_.-]");
@@ -545,6 +555,8 @@ mod tests {
         assert_eq!(cfg.probe_interval_secs, 10);
         assert_eq!(cfg.reconnect_secs, 600);
         assert_eq!(cfg.unreachable_grace_secs, 1800);
+        assert_eq!(cfg.history_hours, 24);
+        assert!(Config::parse("history_hours = 0\n[[host]]\nname = \"a\"\n").is_err());
         assert!(cfg.token.is_none());
         let h = &cfg.hosts[0];
         assert_eq!(h.os, Os::Linux);

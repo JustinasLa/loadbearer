@@ -264,6 +264,11 @@ impl Client {
         self.get("/jobs").await
     }
 
+    /// The last `n` jobs (all of them from a daemon older than `?last`).
+    pub async fn last_jobs(&self, n: usize) -> Result<Vec<Job>> {
+        self.get(&format!("/jobs?last={n}")).await
+    }
+
     pub async fn job(&self, id: &str) -> Result<Job> {
         self.get(&format!("/jobs/{id}")).await
     }
