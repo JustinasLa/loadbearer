@@ -52,6 +52,8 @@ pub struct WorkerScript<'a> {
     pub low_cpu_priority: bool,
     /// Size cap for the job caches (`LB_CACHE`) on this host, in KiB.
     pub cache_max_kb: u64,
+    /// Size cap for the host's `--here` snapshot store, in KiB.
+    pub snapshot_max_kb: u64,
     /// Delete `--repo` mirrors no job has used for this many days (0: never).
     pub prune_mirrors_days: u32,
 }
@@ -269,7 +271,10 @@ pub fn worker_script(p: &WorkerScript) -> String {
         ansi_quote(p.host),
         ansi_quote(p.wid)
     );
-    s += &format!("lb_cache_max={}\n", p.cache_max_kb);
+    s += &format!(
+        "lb_cache_max={}\nlb_snap_max={}\n",
+        p.cache_max_kb, p.snapshot_max_kb
+    );
     s += "lb_run=\"$lb_base/run\"\nlb_jc=\"$lb_base/jobcache\"\nlb_store=\"$lb_base/cache/here/store.git\"\nlb_n=0\nlb_pool=()\nlb_trash=()\nlb_last=()\nlb_lastout=\nlb_lockdir=\nlb_used=\nlb_held=\nlb_pruned=0\n";
     s += match p.os {
         Os::Linux => "lb_alt=\"$lb_store/objects\"\n",
@@ -813,6 +818,37 @@ lb_attach() {
   [ -n "$lb_outs" ] && [ ! -e "$lb_cancel" ] && [ -n "$lb_cd" ] && lb_collect </dev/null
   return "$lb_rc"
 }
+# Cached snapshots: drop those unused for two days, then, while the store
+# takes more than lb_snap_max KiB, the least recently used ones, except those
+# used in the last hour or checked out in a work dir. Under the store's lock
+# (skipped if busy), since the repack would also drop a pack being unpacked.
+lb_store_clean() {
+  [ -d "$lb_store/refs/lb" ] && mkdir "$lb_store.lock" 2>/dev/null || return 0
+  local lb_gc= lb_k lb_per lb_t lb_f lb_h
+  local -A lb_live=()
+  # A plain git gc (older workers) moved the refs here, where nothing looks.
+  [ -e "$lb_store/packed-refs" ] && rm -f "$lb_store/packed-refs" && lb_gc=1
+  [ -n "$(find "$lb_store/refs/lb" -type f -mmin +2880 -print -delete)" ] && lb_gc=1
+  lb_k=$(du -sk "$lb_store"); lb_k=${lb_k%%[!0-9]*}
+  if [ "${lb_k:-0}" -gt "$lb_snap_max" ]; then
+    for lb_f in "$lb_base"/work/*/src/.git/HEAD; do
+      lb_h=
+      [ -r "$lb_f" ] && read -r lb_h < "$lb_f"
+      [ -n "$lb_h" ] && lb_live[$lb_h]=1
+    done
+    # Snapshots share objects: count each as an equal part of the store.
+    lb_per=$(find "$lb_store/refs/lb" -type f | wc -l)
+    lb_per=$((lb_k / (lb_per > 0 ? lb_per : 1)))
+    while read -r lb_t lb_f; do
+      [ "$lb_k" -gt $((lb_snap_max / 5 * 4)) ] || break
+      [ -n "${lb_live[$lb_f]}" ] && continue
+      rm -f "$lb_store/refs/lb/$lb_f" && lb_gc=1 && lb_k=$((lb_k - lb_per))
+    done < <(find "$lb_store/refs/lb" -type f -mmin +60 -printf '%T@ %f\n' | sort -n)
+  fi
+  # Refs stay files: lb looks for each snapshot's ref by its path.
+  [ -n "$lb_gc" ] && git -C "$lb_store" -c gc.packRefs=false gc --prune=now -q
+  rmdir "$lb_store.lock"
+}
 lb_startup_clean() {
   local lb_now lb_last=
   printf -v lb_now '%(%s)T' -1
@@ -830,10 +866,7 @@ lb_startup_clean() {
       rm -f "$lb_j.pid" "$lb_j.out" "$lb_j.out".[0-9]* "$lb_j.out.pid" "$lb_j.cancel" "$lb_f"
       case "$lb_w" in "$lb_base/work/"?*) rm -rf "$lb_w" ;; esac
     done
-    if [ -d "$lb_store/refs/lb" ]; then
-      lb_old=$(find "$lb_store/refs/lb" -type f -mmin +2880 -print -delete 2>/dev/null)
-      [ -n "$lb_old" ] && git -C "$lb_store" gc --prune=now -q 2>/dev/null
-    fi
+    lb_store_clean
   ) </dev/null >/dev/null 2>&1 &
 }
 # Our output has nowhere to go (the daemon let go of this session, as a
@@ -1161,6 +1194,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority,
             cache_max_kb,
+            snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         });
         assert!(script.starts_with("main() {\n"));
@@ -1343,6 +1377,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority: false,
             cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         });
         let out = run_bash(&format!(
@@ -1416,6 +1451,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority,
             cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         });
         for l in lines {
@@ -1637,6 +1673,7 @@ mod tests {
                     wid: "w1",
                     low_cpu_priority: false,
                     cache_max_kb: 1 << 30,
+                    snapshot_max_kb: 1 << 30,
                     prune_mirrors_days: 14,
                 }) + line)
                     .as_bytes(),
@@ -1943,6 +1980,7 @@ mod tests {
             wid: "w1",
             low_cpu_priority: true,
             cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         })
         .replace(kill_fn(Os::Windows), kill_fn(Os::Linux));
@@ -2116,6 +2154,102 @@ mod tests {
         assert!(out.contains("lb snapshot of "), "{out}");
         assert_eq!(entries(&dir.path().join("lb/cache/here")), 1);
         assert_eq!(entries(&dir.path().join("lb/work")), 0);
+    }
+
+    #[test]
+    fn cached_snapshots_stay_under_the_cap() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        crate::snapshot::tests::repo(&src);
+        let b = dir.path().join("lb");
+        let store = b.join("cache/here/store.git");
+        std::fs::create_dir_all(store.join("refs/lb")).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "--bare"]).wait().unwrap().success());
+        // Five snapshots, each with 64 KiB of its own that doesn't compress.
+        let mut ids = Vec::new();
+        let mut x: u64 = 88172645463325252;
+        for _ in 0..5 {
+            let noise: Vec<u8> = (0..65536)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            std::fs::write(src.join("noise.bin"), noise).unwrap();
+            let snap = crate::snapshot::take(&src).unwrap();
+            let mut c = git(&["index-pack", "--stdin"]);
+            c.stdin.take().unwrap().write_all(&snap.pack).unwrap();
+            assert!(c.wait().unwrap().success());
+            ids.push(snap.commit);
+        }
+        // Last used 3 days ago (expired), 3 h ago, 2 h ago but checked out
+        // in a work dir, 30 minutes ago, and one an older worker's `git gc`
+        // moved to packed-refs.
+        for (id, ago) in ids[..4].iter().zip([3 * 86400, 3 * 3600, 2 * 3600, 1800]) {
+            let p = store.join("refs/lb").join(id);
+            std::fs::write(&p, format!("{id}\n")).unwrap();
+            let f = std::fs::File::options().append(true).open(p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(ago))
+                .unwrap();
+        }
+        std::fs::write(
+            store.join("packed-refs"),
+            format!("{} refs/lb/{}\n", ids[4], ids[4]),
+        )
+        .unwrap();
+        let head = b.join("work/w0.1/src/.git");
+        std::fs::create_dir_all(&head).unwrap();
+        std::fs::write(head.join("HEAD"), format!("{}\n", ids[2])).unwrap();
+        let mut script = worker_script(&WorkerScript {
+            host: "h1",
+            os: Os::Linux,
+            base_dir: b.to_str().unwrap(),
+            wid: "w1",
+            low_cpu_priority: true,
+            cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1,
+            prune_mirrors_days: 14,
+        });
+        script += &gc_line();
+        let out = run_bash(&script);
+        assert!(out.contains("\x1eLB-READY"), "{out}");
+        // The cleanup runs in the background.
+        let has = |id: &str| {
+            let mut c = git(&["cat-file", "-e", &format!("{id}^{{commit}}")]);
+            drop(c.stdin.take());
+            c.wait().unwrap().success()
+        };
+        let t = std::time::Instant::now();
+        while (has(&ids[1]) || store.join("refs/lb").join(&ids[1]).exists())
+            && t.elapsed().as_secs() < 30
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        while store.with_extension("git.lock").exists() && t.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let refs: Vec<_> = [0, 1, 2, 3, 4]
+            .map(|i| store.join("refs/lb").join(&ids[i]).is_file())
+            .into();
+        assert_eq!(refs, [false, false, true, true, false]);
+        assert!(!store.join("packed-refs").exists());
+        let objs: Vec<_> = ids.iter().map(|id| has(id)).collect();
+        assert_eq!(objs, [false, false, true, true, false]);
     }
 
     #[test]
@@ -2460,6 +2594,7 @@ mod tests {
                 wid: "w1",
                 low_cpu_priority: false,
                 cache_max_kb: 1 << 30,
+                snapshot_max_kb: 1 << 30,
                 prune_mirrors_days: days,
             });
             for l in lines {
@@ -2568,6 +2703,7 @@ mod tests {
                 wid: "w1",
                 low_cpu_priority: false,
                 cache_max_kb: 1 << 30,
+                snapshot_max_kb: 1 << 30,
                 prune_mirrors_days: 14,
             });
             stdin.write_all((script + &line).as_bytes()).unwrap();

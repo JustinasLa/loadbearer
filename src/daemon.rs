@@ -48,6 +48,12 @@ const PING_SETTLE: Duration = Duration::from_millis(300);
 const GC_AFTER_IDLE: Duration = Duration::from_millis(200);
 /// Uploaded snapshots no queued or running job needs are deleted after this long.
 const SNAPSHOT_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Snapshots used this recently stay even over `snapshot_max_gb`: the client
+/// that just found or uploaded one is about to submit jobs that need it.
+const SNAPSHOT_GRACE: Duration = Duration::from_secs(600);
+/// Snapshots that expired are freed from `store.git` (a repack) at most this
+/// often; going over `snapshot_max_gb` repacks at the next sweep.
+const SNAPSHOT_GC_EVERY: Duration = Duration::from_secs(1800);
 /// `--out` files nobody fetched are deleted after this long.
 const OUT_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Idle workers beyond a host's `warm_sessions` close after this long.
@@ -742,6 +748,14 @@ impl Inner {
 
 type DiskCache = Option<(Instant, Option<(u64, u64)>)>;
 
+/// When `store.git` was last repacked, and whether snapshots were dropped
+/// from it since (their objects stay until the next repack).
+#[derive(Debug, Default, Clone, Copy)]
+struct SnapshotGc {
+    pending: bool,
+    last: Option<Instant>,
+}
+
 struct SpawnAttempt {
     id: String,
     hi: usize,
@@ -762,7 +776,7 @@ pub struct Daemon {
     /// Cached `df` result for `state_dir` so `/health` doesn't fork on every call.
     disk_cache: Mutex<DiskCache>,
     /// Serializes writes into the shared snapshot bare git store.
-    snapshot_lock: tokio::sync::Mutex<()>,
+    snapshot_lock: tokio::sync::Mutex<SnapshotGc>,
     /// Where `--secret` values outlive the daemon (systemd's fd store), or
     /// why they can't.
     secret_store: Keeping,
@@ -901,7 +915,7 @@ impl Daemon {
             seq: AtomicU64::new(0),
             events: watch::channel(0).0,
             disk_cache: Mutex::new(None),
-            snapshot_lock: tokio::sync::Mutex::new(()),
+            snapshot_lock: tokio::sync::Mutex::new(SnapshotGc::default()),
             secret_store: store,
             started_ms: now_ms(),
             attempts_io: Mutex::new(0),
@@ -965,7 +979,11 @@ impl Daemon {
                 d.persist();
                 if swept.elapsed() > Duration::from_secs(600) {
                     swept = Instant::now();
-                    d.sweep_snapshots(SNAPSHOT_TTL);
+                    let ds = d.clone();
+                    tokio::spawn(async move {
+                        let max = ds.cfg.snapshot_max_kb() * 1024;
+                        ds.sweep_snapshots(SNAPSHOT_TTL, max).await
+                    });
                     d.sweep_out(OUT_TTL);
                 }
             }
@@ -1294,9 +1312,27 @@ impl Daemon {
         }
     }
 
-    /// Delete snapshots older than `ttl` that no queued or running job needs.
-    pub fn sweep_snapshots(&self, ttl: Duration) {
+    /// Delete snapshots no queued or running job needs: those unused for
+    /// `ttl`, then, while the snapshots take more than `max_bytes`, the least
+    /// recently used ones (down to 80% of it, so the next sweeps have room).
+    /// Snapshots dropped from `store.git` are freed by a repack, which runs
+    /// at once after going over the cap and otherwise at most every
+    /// `SNAPSHOT_GC_EVERY`. Uploads wait for the sweep.
+    pub async fn sweep_snapshots(self: &Arc<Self>, ttl: Duration, max_bytes: u64) {
+        let mut gc = self.snapshot_lock.lock().await;
+        let d = self.clone();
+        let was = *gc;
+        let swept =
+            tokio::task::spawn_blocking(move || d.sweep_snapshots_now(ttl, max_bytes, was)).await;
+        if let Ok(now) = swept {
+            *gc = now;
+        }
+    }
+
+    fn sweep_snapshots_now(&self, ttl: Duration, max_bytes: u64, mut gc: SnapshotGc) -> SnapshotGc {
         let dir = self.state_dir.join("snapshots");
+        let store = self.snapshot_store_dir();
+        let refs = store.join("refs/lb");
         let wanted: std::collections::HashSet<String> = self
             .lock()
             .jobs
@@ -1304,51 +1340,105 @@ impl Daemon {
             .filter(|j| !j.state.is_done())
             .filter_map(|j| j.spec.snapshot.clone())
             .collect();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().into_owned();
-                let id = name.split('.').next().unwrap_or("");
-                let old = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > ttl);
-                if old && !wanted.contains(id) {
-                    let _ = std::fs::remove_file(e.path());
-                }
+        let idle = |m: &std::fs::Metadata| {
+            m.modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .unwrap_or_default()
+        };
+        // A plain `git gc` (older daemons) moved the refs into packed-refs,
+        // where nothing looks for them, so their objects stayed for good.
+        if std::fs::remove_file(store.join("packed-refs")).is_ok() {
+            gc.pending = true;
+        }
+        // Per snapshot nothing needs: how long since it was last used, the
+        // size of its full pack (if kept), and whether store.git has it.
+        #[derive(Default)]
+        struct Unused {
+            idle: Option<Duration>,
+            pack: Option<u64>,
+            in_store: bool,
+        }
+        let mut unused: HashMap<String, Unused> = HashMap::new();
+        let mut packs: u64 = 0;
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.split('.').next().unwrap_or("");
+            if !wanted.contains(id) && idle(&m) > ttl {
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
+            packs += m.len();
+            if !wanted.contains(id) && name == format!("{id}.pack") {
+                let u = unused.entry(id.to_string()).or_default();
+                u.idle = Some(u.idle.map_or(idle(&m), |i| i.min(idle(&m))));
+                u.pack = Some(m.len());
             }
         }
-        let store = self.snapshot_store_dir();
-        let refs = store.join("refs/lb");
-        let mut pruned = false;
-        if let Ok(entries) = std::fs::read_dir(&refs) {
-            for e in entries.flatten() {
-                let id = e.file_name().to_string_lossy().into_owned();
-                let old = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > ttl);
-                if old && !wanted.contains(&id) && std::fs::remove_file(e.path()).is_ok() {
-                    pruned = true;
+        let mut in_store = 0u64;
+        for e in std::fs::read_dir(&refs).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            let id = e.file_name().to_string_lossy().into_owned();
+            if !wanted.contains(&id) && idle(&m) > ttl {
+                if std::fs::remove_file(e.path()).is_ok() {
+                    gc.pending = true;
                 }
+                continue;
+            }
+            in_store += 1;
+            if !wanted.contains(&id) {
+                let u = unused.entry(id).or_default();
+                u.idle = Some(u.idle.map_or(idle(&m), |i| i.min(idle(&m))));
+                u.in_store = true;
             }
         }
-        if pruned {
-            let _ = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&store)
-                .args(["gc", "--prune=now", "-q"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+        let mut total = packs + dir_bytes(&store);
+        if total > max_bytes && gc.pending {
+            // What expired may be enough once it is really gone.
+            gc = gc_snapshot_store(&store);
+            total = packs + dir_bytes(&store);
         }
+        let over = total > max_bytes;
+        if over {
+            // store.git shares objects between snapshots: count each one as
+            // an equal part of it, until a repack shows what was freed.
+            let share = dir_bytes(&store) / in_store.max(1);
+            let goal = max_bytes / 5 * 4;
+            let mut order: Vec<_> = unused
+                .into_iter()
+                .filter(|(_, u)| u.idle.is_some_and(|i| i >= SNAPSHOT_GRACE))
+                .collect();
+            order.sort_by_key(|(_, u)| std::cmp::Reverse(u.idle));
+            for (id, u) in order {
+                if total <= goal {
+                    break;
+                }
+                if let Some(n) = u.pack
+                    && std::fs::remove_file(dir.join(format!("{id}.pack"))).is_ok()
+                {
+                    total = total.saturating_sub(n);
+                }
+                if u.in_store && std::fs::remove_file(refs.join(&id)).is_ok() {
+                    total = total.saturating_sub(share);
+                    gc.pending = true;
+                }
+            }
+            if total > max_bytes {
+                warn!(
+                    "--here snapshots take about {} MB, over snapshot_max_gb, and the rest are in use or were used in the last {} minutes",
+                    total >> 20,
+                    SNAPSHOT_GRACE.as_secs() / 60
+                );
+            }
+        }
+        if gc.pending && (over || gc.last.is_none_or(|t| t.elapsed() >= SNAPSHOT_GC_EVERY)) {
+            gc = gc_snapshot_store(&store);
+        }
+        gc
     }
 
     fn new_id(&self, inner: &Inner) -> String {
@@ -2211,6 +2301,7 @@ impl Daemon {
             wid: &format!("w{:x}-{wid}", now_ms()),
             low_cpu_priority: cfg.low_cpu_priority,
             cache_max_kb: cfg.cache_max_kb(),
+            snapshot_max_kb: self.cfg.snapshot_max_kb(),
             prune_mirrors_days: self.cfg.prune_mirrors_days,
         });
         let spawn = |launch: Launch| {
@@ -3811,6 +3902,38 @@ impl Daemon {
     }
 }
 
+/// Total size of the files under `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
+        .sum()
+}
+
+/// Repack the snapshot store, dropping objects no snapshot ref reaches. The
+/// caller holds `snapshot_lock`: with `--prune=now`, a pack being indexed
+/// would go too.
+fn gc_snapshot_store(store: &Path) -> SnapshotGc {
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(store)
+        // Refs stay files: lb looks for each snapshot's ref by its path.
+        .args(["-c", "gc.packRefs=false", "gc", "--prune=now", "-q"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    SnapshotGc {
+        pending: false,
+        last: Some(Instant::now()),
+    }
+}
+
 /// A span of seconds for people: `45s`, `30m`, `1h30m`, `2d3h`.
 fn fmt_span(secs: u64) -> String {
     let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
@@ -4786,6 +4909,100 @@ mod tests {
             let e = validate_spec(&bad).unwrap_err();
             assert!(!e.msg.contains("hunter2"), "{}", e.msg);
         }
+    }
+
+    #[tokio::test]
+    async fn snapshots_over_the_cap_go_least_recently_used_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "state_dir = \"{}\"\n[[host]]\nname = \"h\"\nslots = 1\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let d = Daemon::new(cfg).unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        crate::snapshot::tests::repo(&src);
+        // Four snapshots, each with 64 KiB of its own that doesn't compress.
+        let mut ids = Vec::new();
+        let mut x: u64 = 88172645463325252;
+        for _ in 0..4 {
+            let noise: Vec<u8> = (0..65536)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            std::fs::write(src.join("noise.bin"), noise).unwrap();
+            let snap = crate::snapshot::take(&src).unwrap();
+            let tmp = dir.path().join("upload.pack");
+            std::fs::write(&tmp, &snap.pack).unwrap();
+            d.store_snapshot(&snap.commit, &tmp, None, None)
+                .await
+                .unwrap();
+            ids.push(snap.commit);
+        }
+        // Last used 3 h, 2 h and 1 h ago, and just now; a queued job needs
+        // the second.
+        let used = |id: &str, ago: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(ago);
+            for p in [d.snapshot_path(id).unwrap(), d.snapshot_ref_path(id)] {
+                let f = std::fs::File::options().append(true).open(p).unwrap();
+                f.set_modified(t).unwrap();
+            }
+        };
+        used(&ids[0], 3 * 3600);
+        used(&ids[1], 2 * 3600);
+        used(&ids[2], 3600);
+        d.submit(JobSpec {
+            command: "true".into(),
+            snapshot: Some(ids[1].clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let store = d.snapshot_store_dir();
+        let in_store = |id: &str| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&store)
+                .args(["cat-file", "-e", &format!("{id}^{{commit}}")])
+                .status()
+                .unwrap()
+                .success()
+        };
+        let kept =
+            |id: &str| d.snapshot_path(id).unwrap().exists() && d.snapshot_ref_path(id).exists();
+        let gone =
+            |id: &str| !d.snapshot_path(id).unwrap().exists() && !d.snapshot_ref_path(id).exists();
+        // An older daemon's `git gc` packed the refs, where nothing reads them.
+        std::fs::write(
+            store.join("packed-refs"),
+            format!("{} refs/lb/{}\n", ids[0], "f".repeat(40)),
+        )
+        .unwrap();
+        let day = Duration::from_secs(24 * 3600);
+        d.sweep_snapshots(day, u64::MAX).await;
+        assert!(!store.join("packed-refs").exists());
+        assert!(ids.iter().all(|id| kept(id) && in_store(id)));
+        // Over the cap: the least recently used one goes, which is enough.
+        let total = dir_bytes(&d.state_dir.join("snapshots"));
+        d.sweep_snapshots(day, total - 1).await;
+        assert!(gone(&ids[0]) && !in_store(&ids[0]));
+        assert!(ids[1..].iter().all(|id| kept(id) && in_store(id)));
+        assert!(dir_bytes(&d.state_dir.join("snapshots")) < total / 5 * 4);
+        // One that expires is freed from store.git at the next repack, not
+        // right after the last one...
+        d.sweep_snapshots(Duration::from_secs(1800), u64::MAX).await;
+        assert!(gone(&ids[2]) && in_store(&ids[2]));
+        // ...or once the store is over the cap. In use (queued, or used in
+        // the last 10 minutes), the rest stay even then.
+        d.sweep_snapshots(day, 0).await;
+        assert!(!in_store(&ids[2]));
+        assert!([&ids[1], &ids[3]].iter().all(|id| kept(id) && in_store(id)));
+        // The refs are still files after every repack.
+        assert!(store.join("refs/lb").join(&ids[3]).is_file());
     }
 
     #[tokio::test]

@@ -299,6 +299,7 @@ mod tests {
             wid: "w",
             low_cpu_priority: true,
             cache_max_kb: 1 << 30,
+            snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
         });
         s.send(&script).await.unwrap();

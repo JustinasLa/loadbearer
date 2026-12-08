@@ -260,6 +260,10 @@ pub struct Config {
     /// this many days (0: keep them all).
     #[serde(default = "default_prune_mirrors_days")]
     pub prune_mirrors_days: u32,
+    /// Size cap, in GB, for the `--here` snapshots kept on the daemon and
+    /// for those cached on each host; least recently used ones go first.
+    #[serde(default = "default_snapshot_max_gb")]
+    pub snapshot_max_gb: f64,
     /// Keys and files for Colab hosts. Defaults to `colab/` next to the config.
     #[serde(default)]
     pub colab_dir: Option<String>,
@@ -320,6 +324,9 @@ fn default_min_free_disk_mb() -> u64 {
 fn default_prune_mirrors_days() -> u32 {
     14
 }
+fn default_snapshot_max_gb() -> f64 {
+    5.0
+}
 
 impl Default for Config {
     fn default() -> Self {
@@ -361,6 +368,11 @@ pub fn is_safe_name(s: &str) -> bool {
 }
 
 impl Config {
+    /// `snapshot_max_gb` in KiB, as `du -k` counts.
+    pub fn snapshot_max_kb(&self) -> u64 {
+        (self.snapshot_max_gb.max(0.0) * 1024.0 * 1024.0) as u64
+    }
+
     pub fn parse(text: &str) -> Result<Config> {
         Config::parse_at(text, &default_config_path())
     }
@@ -429,6 +441,9 @@ impl Config {
         }
         if self.probe_interval_secs == 0 {
             bail!("probe_interval_secs must be at least 1");
+        }
+        if !(self.snapshot_max_gb >= 0.0 && self.snapshot_max_gb.is_finite()) {
+            bail!("snapshot_max_gb must be 0 or more");
         }
         for t in self.tools.iter().flatten() {
             if !is_safe_name(t) {
@@ -545,6 +560,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.hosts[0].cache_max_kb(), 5 * 1024 * 1024);
         assert_eq!(c.hosts[1].cache_max_kb(), 512 * 1024);
+        assert_eq!(c.snapshot_max_kb(), 5 * 1024 * 1024);
+        let c = Config::parse("snapshot_max_gb=0.5\n").unwrap();
+        assert_eq!(c.snapshot_max_kb(), 512 * 1024);
+        assert!(Config::parse("snapshot_max_gb=-1\n").is_err());
         assert_eq!(h.all_tags(), vec!["linux".to_string(), "a".to_string()]);
         let g = Config::parse("[[host]]\nname='g'\ngpus=1\n").unwrap();
         assert!(g.hosts[0].all_tags().contains(&"gpu".to_string()));
