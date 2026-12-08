@@ -1876,6 +1876,7 @@ mod tests {
             cache_max_kb: 1 << 30,
             snapshot_max_kb: 1 << 30,
             prune_mirrors_days: 14,
+            nonce: NONCE,
         });
         assert_eq!(script.matches(from).count(), 1, "{from}");
         script = script.replace(from, to);
