@@ -812,10 +812,12 @@ async fn serve(ctx: &Ctx) -> R<i32> {
             "lb serve (the daemon) needs Linux; on Windows run it in WSL or on another machine.\nFix: point this client at it with --url or LB_URL (and --token or LB_TOKEN).".to_string(),
         ));
     }
+    // No colour codes in the journal, so `grep job=ID` finds a job's lines.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .try_init();
     let cfg = ctx.load_config()?.ok_or_else(|| {
         Fail::new(
